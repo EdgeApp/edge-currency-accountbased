@@ -36,6 +36,8 @@
     "/node-monero.js",
     "/node-zano.d.ts",
     "/node-zano.js",
+    "/node-zcash.d.ts",
+    "/node-zcash.js",
     "/rn-monero.d.ts",
     "/rn-monero.js",
     "/rn-piratechain.d.ts",
@@ -127,7 +129,8 @@
     "url-parse": "^1.4.1",
     "ws": "^7.5.10",
     "xrpl": "^2.10.0",
-    "yaob": "^0.4.0"
+    "yaob": "^0.4.0",
+    "zcash-native": "^0.2.0"
   },
   "devDependencies": {
     "@babel/core": "^7.17.8",
