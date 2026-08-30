@@ -1,6 +1,6 @@
 import { mkdirSync } from 'fs'
-import type { WalletEventData } from 'react-native-monero'
-import { makeNodeMoneroModule } from 'react-native-monero/node'
+import type { WalletEventData } from 'monero-native/node'
+import { makeNodeMoneroModule } from 'monero-native/node'
 
 import type { MoneroIo } from './moneroTypes'
 

@@ -73,7 +73,7 @@ These chains only work on React Native. To use them, first install the following
 
 - [react-native-piratechain](https://www.npmjs.com/package/react-native-piratechain)
 - [react-native-file-access](https://www.npmjs.com/package/react-native-file-access) (Piratechain on Android downloads its Sapling spend parameters with it)
-- [react-native-zano](https://www.npmjs.com/package/react-native-zano)
+- [zano-native](https://www.npmjs.com/package/zano-native)
 - [zcash-native](https://www.npmjs.com/package/zcash-native)
 
 Then, add the correct IO objects to the core:

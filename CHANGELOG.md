@@ -2,10 +2,8 @@
 
 ## Unreleased
 
-- added: Node Zcash native IO for CLI wallets, auto-injecting `nativeIo.zcash` from `io.path/native/zcash` via `zcash-native/node`.
-- added: `edge-currency-accountbased/node-zcash` `makeZcashIo` for Node, wrapping the zcash-native N-API addon. The React Native `rn-zcash` entry is unchanged.
-- added: `edge-currency-accountbased/node-monero` `makeMoneroIo` for Node, wrapping the react-native-monero N-API addon. The React Native `rn-monero` entry is unchanged.
-- added: `edge-currency-accountbased/node-zano` `makeZanoIo` for Node, wrapping the react-native-zano N-API addon. The React Native `rn-zano` entry is unchanged.
+- changed: Use `monero-native` and `zano-native` for React Native and Node IO instead of `react-native-monero` and `react-native-zano`.
+- added: Node Zcash/Monero/Zano native IO for CLI wallets, auto-injecting `nativeIo.*` from `io.path/native/<asset>` via `zcash-native`, `monero-native`, and `zano-native`.
 
 ## 4.111.0 (2026-12-16)
 
