@@ -219,7 +219,7 @@ async function makeFakeSui(opts: {
     log: fakeLog,
     seenTxCheckpoint: '0',
     userSettings: {},
-    walletLocalDisklet: io.disklet,
+    legacyDisklet: io.disklet,
     walletLocalEncryptedDisklet: io.disklet,
     walletSettings: {}
   }

@@ -15,6 +15,7 @@ import fetch from 'node-fetch'
 
 import edgeCorePlugins from '../../src/index'
 import { fakeLog } from '../fake/fakeLog'
+import { makeMemoryPluginStore } from '../fake/fakeStorage'
 
 describe(`EOS activation`, function () {
   let engine: EdgeCurrencyEngine
@@ -31,6 +32,7 @@ describe(`EOS activation`, function () {
     },
     nativeIo: {},
     log: fakeLog,
+    pluginDatabase: makeMemoryPluginStore(),
     pluginDisklet: fakeIo.disklet
   }
   const factory = edgeCorePlugins.eos
@@ -89,7 +91,7 @@ describe(`EOS activation`, function () {
     log: fakeLog,
     userSettings: {},
     walletSettings: {},
-    walletLocalDisklet,
+    legacyDisklet: walletLocalDisklet,
     walletLocalEncryptedDisklet: walletLocalDisklet,
     customTokens: {},
     enabledTokenIds: []

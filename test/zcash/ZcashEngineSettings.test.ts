@@ -118,7 +118,7 @@ async function makeEngine(
     enabledTokenIds: [],
     log,
     userSettings,
-    walletLocalDisklet: fakeIo.disklet,
+    legacyDisklet: fakeIo.disklet,
     walletLocalEncryptedDisklet: fakeIo.disklet,
     walletSettings: {}
   }

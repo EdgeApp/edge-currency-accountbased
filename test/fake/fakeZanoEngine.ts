@@ -26,7 +26,7 @@ export const FAKE_ZANO_ADDRESS = 'ZxTestAddress'
 export async function makeFakeZanoEngine(
   opts: {
     /** Wallet-local storage, shared to model the same wallet across launches. */
-    disklet?: EdgeCurrencyEngineOptions['walletLocalDisklet']
+    disklet?: EdgeCurrencyEngineOptions['legacyDisklet']
     /** Receives every balance the engine reports to the core. */
     onTokenBalanceChanged?: EdgeCurrencyEngineCallbacks['onTokenBalanceChanged']
     /** Receives every transaction event the engine hands to the core. */
@@ -59,7 +59,7 @@ export async function makeFakeZanoEngine(
     log: fakeLog,
     seenTxCheckpoint: '0',
     userSettings: {},
-    walletLocalDisklet: disklet,
+    legacyDisklet: disklet,
     walletLocalEncryptedDisklet: disklet,
     walletSettings: {}
   }

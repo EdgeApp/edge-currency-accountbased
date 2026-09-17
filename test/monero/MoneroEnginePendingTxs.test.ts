@@ -140,7 +140,7 @@ async function makeEngine(chain: FakeChain): Promise<TestEngine> {
     // new-transaction notifications are armed:
     seenTxCheckpoint: '0',
     userSettings: {},
-    walletLocalDisklet: fakeIo.disklet,
+    legacyDisklet: fakeIo.disklet,
     walletLocalEncryptedDisklet: fakeIo.disklet,
     walletSettings: {}
   }

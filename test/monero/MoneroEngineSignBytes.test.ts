@@ -63,7 +63,7 @@ async function makeEngine(calls: SignCall[]): Promise<MoneroEngine> {
     enabledTokenIds: [],
     log: fakeLog,
     userSettings: {},
-    walletLocalDisklet: fakeIo.disklet,
+    legacyDisklet: fakeIo.disklet,
     walletLocalEncryptedDisklet: fakeIo.disklet,
     walletSettings: {}
   }

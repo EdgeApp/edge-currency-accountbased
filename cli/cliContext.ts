@@ -16,6 +16,7 @@ import { green } from 'nanocolors'
 import { base64 } from 'rfc4648'
 
 import { CliSettings } from './cliSettings'
+import { makeMemoryPluginStore } from './memoryPluginStore'
 
 type EdgeCorePluginFactory = (env: EdgeCorePluginOptions) => EdgeCurrencyPlugin
 
@@ -59,6 +60,7 @@ export async function restoreContext(context: CurrencyContext): Promise<void> {
     io: context,
     log,
     nativeIo: {},
+    pluginDatabase: makeMemoryPluginStore(),
     pluginDisklet: navigateDisklet(disklet, lastPluginId)
   })
   const tools = await plugin.makeCurrencyTools()
@@ -165,7 +167,7 @@ export async function makeCliEngine(
       log,
       userSettings: {},
       walletSettings: {},
-      walletLocalDisklet: navigateDisklet(disklet, pluginId),
+      legacyDisklet: navigateDisklet(disklet, pluginId),
       walletLocalEncryptedDisklet: navigateDisklet(
         disklet,
         `${pluginId}-encrypted`

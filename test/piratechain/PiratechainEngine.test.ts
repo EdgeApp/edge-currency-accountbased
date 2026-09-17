@@ -98,7 +98,7 @@ async function makeEngine(
     log: fakeLog,
     seenTxCheckpoint: '0',
     userSettings: {},
-    walletLocalDisklet: fakeIo.disklet,
+    legacyDisklet: fakeIo.disklet,
     walletLocalEncryptedDisklet: fakeIo.disklet,
     walletSettings: {}
   }

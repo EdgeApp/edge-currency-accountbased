@@ -23,6 +23,7 @@ import {
 import { asWalletLocalData, SafeCommonWalletInfo } from '../../src/common/types'
 import edgeCorePlugins from '../../src/index'
 import { fakeLog } from '../fake/fakeLog'
+import { makeMemoryPluginStore } from '../fake/fakeStorage'
 import { FakeTools } from '../fake/FakeTools'
 import { engineTestTxs } from './engine.txs'
 import fixtures from './fixtures'
@@ -35,6 +36,7 @@ describe('Engine', function () {
     io: { ...fakeIo, fetch, fetchCors: fetch },
     log: fakeLog,
     nativeIo: {},
+    pluginDatabase: makeMemoryPluginStore(),
     pluginDisklet: fakeIo.disklet
   }
 
@@ -104,7 +106,7 @@ describe('Engine', function () {
       log: fakeLog,
       userSettings: {},
       walletSettings: {},
-      walletLocalDisklet,
+      legacyDisklet: walletLocalDisklet,
       walletLocalEncryptedDisklet: walletLocalDisklet,
       customTokens: {},
       enabledTokenIds: []
@@ -298,7 +300,7 @@ describe('Engine', function () {
     log: fakeLog,
     userSettings: {},
     walletSettings: {},
-    walletLocalDisklet,
+    legacyDisklet: walletLocalDisklet,
     walletLocalEncryptedDisklet: walletLocalDisklet,
     customTokens: {},
     enabledTokenIds: []
@@ -309,6 +311,7 @@ describe('Engine', function () {
     io: {} as any,
     log: {} as any,
     nativeIo: {} as any,
+    pluginDatabase: makeMemoryPluginStore(),
     pluginDisklet: {} as any,
 
     builtinTokens: {},
