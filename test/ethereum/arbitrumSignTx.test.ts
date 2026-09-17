@@ -93,7 +93,7 @@ describe('EthereumEngine.signTx on an Arbitrum rollup', function () {
       enabledTokenIds: [],
       log: fakeLog,
       userSettings: {},
-      walletLocalDisklet: fakeIo.disklet,
+      legacyDisklet: fakeIo.disklet,
       walletLocalEncryptedDisklet: fakeIo.disklet,
       walletSettings: {}
     }

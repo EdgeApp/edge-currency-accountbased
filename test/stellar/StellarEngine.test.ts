@@ -17,6 +17,7 @@ import {
 } from '../../src/stellar/stellarTypes'
 import { expectRejection } from '../expectRejection'
 import { fakeLog } from '../fake/fakeLog'
+import { makeMemoryPluginStore } from '../fake/fakeStorage'
 
 // A fixed test key (the raw seed is 32 bytes of 0x07), plus an address to pay:
 const SECRET = 'SADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP54X'
@@ -97,6 +98,7 @@ async function makeEngine(
     io,
     log: fakeLog,
     nativeIo: {},
+    pluginDatabase: makeMemoryPluginStore(),
     pluginDisklet: io.disklet
   }
   const callbacks: EdgeCurrencyEngineCallbacks = {
@@ -123,7 +125,7 @@ async function makeEngine(
     log: fakeLog,
     seenTxCheckpoint: '0',
     userSettings: {},
-    walletLocalDisklet: io.disklet,
+    legacyDisklet: io.disklet,
     walletLocalEncryptedDisklet: io.disklet,
     walletSettings: {}
   }

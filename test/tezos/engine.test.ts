@@ -16,6 +16,7 @@ import fetch from 'node-fetch'
 import edgeCorePlugins from '../../src/index'
 import { TezosEngine } from '../../src/tezos/TezosEngine'
 import { fakeLog } from '../fake/fakeLog'
+import { makeMemoryPluginStore } from '../fake/fakeStorage'
 
 describe(`Tezos engine`, function () {
   const fakeIo = makeFakeIo()
@@ -30,6 +31,7 @@ describe(`Tezos engine`, function () {
     },
     log: fakeLog,
     nativeIo: {},
+    pluginDatabase: makeMemoryPluginStore(),
     pluginDisklet: fakeIo.disklet
   }
   const factory = edgeCorePlugins.tezos
@@ -85,7 +87,7 @@ describe(`Tezos engine`, function () {
     log: fakeLog,
     userSettings: {},
     walletSettings: {},
-    walletLocalDisklet,
+    legacyDisklet: walletLocalDisklet,
     walletLocalEncryptedDisklet: walletLocalDisklet,
     customTokens: {},
     enabledTokenIds: []

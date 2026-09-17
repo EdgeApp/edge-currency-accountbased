@@ -16,6 +16,7 @@ import { PolkadotEngine } from '../../src/polkadot/PolkadotEngine'
 import { PolkadotTools } from '../../src/polkadot/PolkadotTools'
 import type { PolkadotNetworkInfo } from '../../src/polkadot/polkadotTypes'
 import { fakeLog } from '../fake/fakeLog'
+import { makeMemoryPluginStore } from '../fake/fakeStorage'
 
 const RELAY_URL = 'https://relay.subscan.test/api'
 const ASSET_HUB_URL = 'https://assethub.subscan.test/api'
@@ -104,6 +105,7 @@ async function makeFakePolkadot(
     io,
     log: fakeLog,
     nativeIo: {},
+    pluginDatabase: makeMemoryPluginStore(),
     pluginDisklet: io.disklet
   })
 
@@ -154,7 +156,7 @@ async function makeFakePolkadot(
     log: fakeLog,
     seenTxCheckpoint: '0',
     userSettings: {},
-    walletLocalDisklet: io.disklet,
+    legacyDisklet: io.disklet,
     walletLocalEncryptedDisklet: io.disklet,
     walletSettings: {}
   }
