@@ -4,6 +4,7 @@ import { JsonObject } from 'edge-core-js'
 
 import { CurrencyContext } from '../cliContext'
 import { saveCliSettings } from '../cliSettings'
+import { makeMemoryPluginStore } from '../memoryPluginStore'
 
 export class SelectPlugin extends Command<CurrencyContext> {
   static paths = [['select-plugin']]
@@ -40,6 +41,7 @@ export class SelectPlugin extends Command<CurrencyContext> {
       io: this.context,
       log,
       nativeIo: {},
+      pluginDatabase: makeMemoryPluginStore(),
       pluginDisklet: navigateDisklet(disklet, pluginId)
     })
     const tools = await plugin.makeCurrencyTools()

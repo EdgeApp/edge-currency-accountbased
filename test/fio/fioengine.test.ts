@@ -1,14 +1,69 @@
+import { Transactions } from '@fioprotocol/fiosdk/lib/transactions/Transactions'
 import { assert } from 'chai'
 import { EdgeTokenId, EdgeTransaction } from 'edge-core-js'
 import { describe, it } from 'mocha'
 
 import {
   FindTransaction,
+  FioEngine,
   GetTransactionList,
   parseAction
 } from '../../src/fio/FioEngine'
 import { asFioHistoryNodeAction } from '../../src/fio/fioSchema'
 import fioactions from '../fixtures/fioactions.json'
+
+describe('FioEngine.signTx', function () {
+  const { createRawTransaction } = Transactions.prototype
+  afterEach(function () {
+    Transactions.prototype.createRawTransaction = createRawTransaction
+  })
+
+  /** The tpid an engine with no balance signs with. */
+  async function signedTpid(
+    transactionList: Record<string, unknown[]>,
+    stored: Record<string, unknown[]>
+  ): Promise<unknown> {
+    let tpid: unknown
+    Transactions.prototype.createRawTransaction = async opts => {
+      tpid = opts.data.tpid
+      throw new Error('captured')
+    }
+    const engine = Object.assign(Object.create(FioEngine.prototype), {
+      getBalance: () => '0',
+      async loadTransactions() {
+        this.transactionList = stored
+      },
+      networkInfo: { apiUrls: ['https://fio.test/v1/'] },
+      tpid: 'finance@edge',
+      transactionList,
+      walletInfo: { keys: { publicKey: 'FIO5' } }
+    })
+    let error: unknown
+    await engine
+      .signTx(
+        {
+          otherParams: {
+            txParams: { action: 'trnsfiopubky', account: 'fio.token', data: {} }
+          }
+        },
+        { fioKey: '5' }
+      )
+      .catch((e: unknown) => {
+        error = e
+      })
+    assert.include(String(error), 'captured')
+    return tpid
+  }
+
+  it('signs for a wallet with no history in memory', async function () {
+    assert.equal(await signedTpid({}, {}), undefined)
+  })
+
+  it('reads the stored history to decide on the tpid', async function () {
+    const stored = { '': [{ nativeAmount: '5' }] }
+    assert.equal(await signedTpid({ '': [] }, stored), 'finance@edge')
+  })
+})
 
 describe(`Fio engine`, function () {
   it('parseAction', function () {

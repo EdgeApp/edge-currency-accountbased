@@ -339,6 +339,12 @@ export class ZanoEngine extends CurrencyEngine<
     this.otherData = asZanoWalletOtherData(raw)
   }
 
+  protected keepImportedOtherData(otherData: unknown): JsonObject | undefined {
+    // Without its epoch, a wallet already on this chain would be rebuilt:
+    const clean = asMaybe(asZanoWalletOtherData)(otherData)
+    if (clean != null) return { chainEpoch: clean.chainEpoch }
+  }
+
   async loadEngine(): Promise<void> {
     await super.loadEngine()
 
@@ -350,10 +356,6 @@ export class ZanoEngine extends CurrencyEngine<
         `Resyncing wallet from chain epoch ${this.otherData.chainEpoch} to ${ZANO_CHAIN_EPOCH}`
       )
       this.needsNativeStorageClear = true
-      // A wallet with a seen-tx checkpoint has not read its transaction
-      // files yet, and the save inside the clear would read them back in,
-      // so load them first for the clear to drop:
-      await this.loadTransactions()
       await this.clearBlockchainCache()
       // The base load already reported the cached balance, which belongs to
       // the abandoned chain, so report the cleared one in its place:
@@ -843,23 +845,22 @@ export class ZanoEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async resyncBlockchain(): Promise<void> {
-    this.needsNativeStorageClear = true
-    // The rebuilt wallet re-earns every height, so the store gates must not
-    // carry over: left in place they would skip the first store at the
-    // re-reached tip, and a kill in that window re-pays the full rescan.
-    this.lastStoreTime = 0
-    this.lastStoreHeight = 0
-    this.resetCatchupState()
-    this.storeGeneration += 1
-    this.nativeId.stop()
-    this.unlockedBalanceMap.clear()
-    try {
-      await this.killEngine()
-      this.syncTracker.resetSync()
-      await this.clearBlockchainCache()
-    } finally {
-      await this.startEngine()
-    }
+    await this.runRestartQueued(async () => {
+      this.needsNativeStorageClear = true
+      // The rebuilt wallet re-earns every height, so the store gates must not
+      // carry over: left in place they would skip the first store at the
+      // re-reached tip, and a kill in that window re-pays the full rescan.
+      this.lastStoreTime = 0
+      this.lastStoreHeight = 0
+      this.resetCatchupState()
+      this.storeGeneration += 1
+      this.nativeId.stop()
+      this.unlockedBalanceMap.clear()
+      await this.restartAround(async () => {
+        this.syncTracker.resetSync()
+        await this.clearBlockchainCache()
+      })
+    })
   }
 
   async killEngine(): Promise<void> {

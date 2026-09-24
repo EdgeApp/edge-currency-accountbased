@@ -18,7 +18,8 @@ import { base16, base64 } from 'rfc4648'
 
 import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
-import { cleanTxLogs, normalizeAddress } from '../common/utils'
+import { DATA_STORE_FILE, TRANSACTION_STORE_FILE } from '../common/types'
+import { cleanTxLogs } from '../common/utils'
 import type {
   PiratechainIo,
   PiratechainSpendability,
@@ -37,6 +38,9 @@ import {
   PiratechainWalletOtherData,
   SafePiratechainWalletInfo
 } from './piratechainTypes'
+
+/** The longest a resync waits for the SDK to accept or refuse a rescan. */
+const RESCAN_ANSWER_MILLISECONDS = 10000
 
 export class PiratechainEngine extends CurrencyEngine<
   PiratechainTools,
@@ -72,6 +76,10 @@ export class PiratechainEngine extends CurrencyEngine<
     makeSynchronizer: PiratechainIo['makeSynchronizer']
   ) {
     super(env, tools, walletInfo, opts, makePiratechainSyncTracker)
+    // Earlier builds wrote the viewing key into both files, as each incoming
+    // transaction's receive address and as the wallet's public key. Once they
+    // are rows, they go:
+    this.deleteAfterImport = [DATA_STORE_FILE, TRANSACTION_STORE_FILE]
     const { networkInfo } = env
     this.pluginId = this.currencyInfo.pluginId
     this.networkInfo = networkInfo
@@ -132,28 +140,16 @@ export class PiratechainEngine extends CurrencyEngine<
     this.queryMutex = false
   }
 
-  protected async loadTransactions(): Promise<void> {
-    const alreadyLoaded = this.transactionsLoaded
-    await super.loadTransactions()
-    if (!alreadyLoaded) this.scrubReceiveAddresses()
-  }
-
   /**
    * Earlier builds stored the wallet's viewing key as the receive address
-   * of every incoming transaction. Reprocessing a confirmed transaction does
-   * not rewrite its stored copy, so clear the field here. The engine never
-   * records receive addresses, so any entry is the leaked key.
+   * of every incoming transaction. The engine never records receive
+   * addresses, so any entry in the old file is the leaked key, and leaving
+   * them out here keeps it from ever reaching a row.
    */
-  scrubReceiveAddresses(): void {
-    for (const tokenId of Object.keys(this.transactionList)) {
-      for (const edgeTransaction of this.transactionList[tokenId]) {
-        if (edgeTransaction.ourReceiveAddresses.length === 0) continue
-        edgeTransaction.ourReceiveAddresses = []
-        this.transactionListDirty = true
-        // The database saves only the transactions named here:
-        this.dirtyTxids.add(normalizeAddress(edgeTransaction.txid))
-      }
-    }
+  protected prepareImportedTransaction(
+    transaction: EdgeTransaction
+  ): EdgeTransaction {
+    return { ...transaction, ourReceiveAddresses: [] }
   }
 
   async startEngine(): Promise<void> {
@@ -331,8 +327,16 @@ export class PiratechainEngine extends CurrencyEngine<
       await this.stopSyncing(1000)
       this.stopSyncing = undefined
     }
-    await this.synchronizer?.stop()
+    const { synchronizer } = this
+    // The next start makes a new one, and nothing may use this one until then:
+    this.synchronizer = undefined
+    await synchronizer?.stop()
     await super.killEngine()
+  }
+
+  /** The public key is the viewing key, which must not leave the device. */
+  protected getDumpPublicKey(): string {
+    return '***'
   }
 
   async clearBlockchainCache(): Promise<void> {
@@ -340,21 +344,57 @@ export class PiratechainEngine extends CurrencyEngine<
   }
 
   async resyncBlockchain(): Promise<void> {
-    // Don't bother stopping and restarting the synchronizer for a resync
-    try {
-      await super.killEngine()
-      await this.clearBlockchainCache()
-    } finally {
-      await this.startEngine()
+    await this.runRestartQueued(async () => {
+      let rescanning: Promise<void> | undefined
+      try {
+        // Don't bother stopping and restarting the synchronizer for a resync
+        await this.restartAround(
+          async () => await this.clearBlockchainCache(),
+          async () => await super.killEngine()
+        )
+      } finally {
+        // A clear that fails has emptied the memory by then, so the history
+        // has to be read again either way:
+        rescanning = this.startRescan()
+        rescanning.catch((error: unknown) =>
+          this.log.error('resyncBlockchain failed:', error)
+        )
+        this.initData()
+        this.syncTracker.resetSync()
+        this.synchronizerStatus = 'SYNCING'
+      }
+      await rescanning
+    })
+  }
+
+  /**
+   * Has the SDK read the chain again from the birthday height. Rejects when
+   * the SDK refuses. With no synchronizer yet, the rescan waits for the next
+   * one without holding up the caller, since it may never start.
+   */
+  private async startRescan(): Promise<void> {
+    const { synchronizer } = this
+    if (synchronizer == null) {
+      this.synchronizerPromise
+        .then(async started => await started.rescan(this.birthdayHeight))
+        .catch((error: unknown) =>
+          this.log.error('resyncBlockchain failed:', error)
+        )
+      return
     }
-    this.synchronizerPromise
-      .then(async synchronizer => {
-        await synchronizer.rescan(this.birthdayHeight)
-      })
-      .catch((e: any) => this.warn('resyncBlockchain failed: ', e))
-    this.initData()
-    this.syncTracker.resetSync()
-    this.synchronizerStatus = 'SYNCING'
+
+    // The limit only stops the wait. The rescan itself goes on:
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        synchronizer.rescan(this.birthdayHeight),
+        new Promise<void>(resolve => {
+          timeout = setTimeout(resolve, RESCAN_ANSWER_MILLISECONDS)
+        })
+      ])
+    } finally {
+      clearTimeout(timeout)
+    }
   }
 
   async getMaxSpendable(): Promise<string> {

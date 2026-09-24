@@ -3,12 +3,14 @@ import {
   EdgeCurrencyEngineCallbacks,
   EdgeCurrencyEngineOptions,
   EdgeTransaction,
-  makeFakeIo
+  makeFakeIo,
+  makeMemoryTxDatabase
 } from 'edge-core-js'
 import { describe, it } from 'mocha'
 import type { TransactionInfo, TransactionsPage } from 'react-native-monero'
 
 import { PluginEnvironment } from '../../src/common/innerPlugin'
+import { TRANSACTION_STORE_FILE } from '../../src/common/types'
 import {
   DROPPED_TX_GRACE_MS,
   MoneroEngine
@@ -21,6 +23,7 @@ import {
   SafeMoneroWalletInfo
 } from '../../src/monero/moneroTypes'
 import { fakeLog } from '../fake/fakeLog'
+import { makeReadOnlyDisklet } from '../fake/fakeStorage'
 
 const WALLET_ID = 'native-wallet-id'
 
@@ -107,8 +110,17 @@ interface TestEngine {
   storedTx: (txid: string) => EdgeTransaction | undefined
 }
 
-async function makeEngine(chain: FakeChain): Promise<TestEngine> {
+async function makeEngine(
+  chain: FakeChain,
+  storedTxs?: EdgeTransaction[]
+): Promise<TestEngine> {
   const fakeIo = makeFakeIo()
+  if (storedTxs != null) {
+    await fakeIo.disklet.setText(
+      TRANSACTION_STORE_FILE,
+      JSON.stringify({ '': storedTxs })
+    )
+  }
   const events: Array<{ isNew: boolean; transaction: EdgeTransaction }> = []
 
   const callbacks: EdgeCurrencyEngineCallbacks = {
@@ -140,7 +152,11 @@ async function makeEngine(chain: FakeChain): Promise<TestEngine> {
     // new-transaction notifications are armed:
     seenTxCheckpoint: '0',
     userSettings: {},
-    walletLocalDisklet: fakeIo.disklet,
+    legacyDisklet: makeReadOnlyDisklet(fakeIo.disklet),
+    txDatabase: await makeMemoryTxDatabase({
+      walletId: 'wallet-1',
+      pluginId: 'monero'
+    }),
     walletLocalEncryptedDisklet: fakeIo.disklet,
     walletSettings: {}
   }
@@ -184,6 +200,7 @@ async function makeEngine(chain: FakeChain): Promise<TestEngine> {
   // queryTransactions refuses to run on a stopped engine; the tests drive it
   // directly without the full startEngine plumbing:
   ;(engine as any).engineOn = true
+  ;(engine as any).startRequested = true
 
   return {
     engine,
@@ -194,6 +211,140 @@ async function makeEngine(chain: FakeChain): Promise<TestEngine> {
     storedTx: (txid: string) => (engine as any).storedTransaction(txid)
   }
 }
+
+describe('MoneroEngine transaction keys', function () {
+  it('saves the key it copies into otherParams', async function () {
+    const stored: EdgeTransaction = {
+      blockHeight: 100,
+      currencyCode: 'XMR',
+      date: 1750000000,
+      isSend: true,
+      memos: [],
+      nativeAmount: '-1000000000000',
+      networkFee: '50000000',
+      networkFees: [],
+      ourReceiveAddresses: [],
+      signedTx: '',
+      tokenId: null,
+      txid: 'c1',
+      txSecret: 'secret',
+      walletId: 'wallet-1'
+    }
+    const { engine } = await makeEngine({ confirmed: [], pending: [] }, [
+      stored
+    ])
+    const [tx] = await engine.getTransactions({ tokenId: null })
+    assert.equal(tx.otherParams?.txSecret, 'secret')
+    assert.deepEqual([...engine.dirtyTxids], ['c1'])
+  })
+
+  it('starts again when a resync fails', async function () {
+    const { engine } = await makeEngine({ confirmed: [], pending: [] })
+    const raw = engine as any
+    let starts = 0
+    raw.startEngine = async () => {
+      starts++
+    }
+    raw.walletId = Buffer.alloc(32, 0x11).toString('base64')
+    raw.tools.cppBridge.deleteWallet = async () => {
+      throw new Error('EIO')
+    }
+    let error: unknown
+    await engine.resyncBlockchain().catch((e: unknown) => {
+      error = e
+    })
+    assert.include(String(error), 'EIO')
+    assert.equal(starts, 1)
+  })
+})
+
+describe('MoneroEngine resync', function () {
+  it('keeps the transaction keys when the wallet cannot be deleted', async function () {
+    const { engine, queryTransactions, storedTx } = await makeEngine({
+      confirmed: [makeTx('c1', 100)],
+      pending: []
+    })
+    const raw = engine as any
+    await queryTransactions()
+    const stored = storedTx('c1')
+    if (stored == null) throw new Error('Missing transaction')
+    stored.txSecret = 'secret'
+    raw.dirtyTxids.add('c1')
+    await raw.saveWalletLoop()
+
+    raw.startEngine = async () => {}
+    raw.walletId = Buffer.alloc(32, 0x11).toString('base64')
+    raw.tools.cppBridge.deleteWallet = async () => {
+      throw new Error('EIO')
+    }
+    let error: unknown
+    await engine.resyncBlockchain().catch((e: unknown) => {
+      error = e
+    })
+    assert.include(String(error), 'EIO')
+    await raw.loadTransactions()
+    assert.equal(storedTx('c1')?.txSecret, 'secret')
+  })
+})
+
+describe('MoneroEngine restarts', function () {
+  it('runs a settings change only after a resync has finished', async function () {
+    const { engine } = await makeEngine({ confirmed: [], pending: [] })
+    const raw = engine as any
+    const events: string[] = []
+    raw.walletId = Buffer.alloc(32, 0x11).toString('base64')
+    raw.startEngine = async () => {
+      events.push('start')
+      engine.engineOn = true
+      raw.startRequested = true
+    }
+    raw.killEngine = async () => {
+      events.push('kill')
+      ++engine.killCount
+      engine.engineOn = false
+      raw.startRequested = false
+    }
+    raw.clearBlockchainCache = async (clearMore: () => Promise<void>) => {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      events.push('clear')
+      await clearMore()
+    }
+    raw.tools.cppBridge.deleteWallet = async () => {
+      events.push('delete')
+    }
+
+    await Promise.all([
+      engine.resyncBlockchain(),
+      engine.changeUserSettings({
+        enableCustomServers: true,
+        moneroLightwalletServer: 'https://example.com'
+      })
+    ])
+    assert.deepEqual(events, [
+      'kill',
+      'clear',
+      'delete',
+      'start',
+      'kill',
+      'start'
+    ])
+  })
+
+  it('stays off when the core stops the engine during a resync', async function () {
+    const { engine } = await makeEngine({ confirmed: [], pending: [] })
+    const raw = engine as any
+    let starts = 0
+    raw.walletId = Buffer.alloc(32, 0x11).toString('base64')
+    raw.startEngine = async () => {
+      ++starts
+    }
+    raw.tools.cppBridge.deleteWallet = async () => {
+      await engine.killEngine()
+    }
+    await engine.resyncBlockchain()
+    assert.equal(starts, 0)
+  })
+})
 
 describe('MoneroEngine pending transactions', function () {
   it('surfaces pending txs during the ascending backfill and anchors only on confirmed txs', async function () {

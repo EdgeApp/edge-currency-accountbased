@@ -2,6 +2,7 @@ import { assert } from 'chai'
 import { EdgeTokenId, EdgeTransaction } from 'edge-core-js/types'
 import { describe, it } from 'mocha'
 
+import { normalizeAddress } from '../../../src/common/utils'
 import { EthereumEngine } from '../../../src/ethereum/EthereumEngine'
 import {
   EdgeTransactionsBlockHeightTuple,
@@ -51,6 +52,8 @@ function makeFakeEngine(): {
   added: EdgeTransaction[]
   syncedTokenIds: EdgeTokenId[][]
   state: FakeEngineState
+  /** The engine itself, for a test that replaces one of its members. */
+  engine: any // A partial fake, so it has no engine type
 } {
   const added: EdgeTransaction[] = []
   const syncedTokenIds: EdgeTokenId[][] = []
@@ -82,6 +85,7 @@ function makeFakeEngine(): {
     get walletLocalData() {
       return state.walletLocalData
     },
+    killCount: 0,
     walletLocalDataDirty: false,
     addTransaction(tokenId: EdgeTokenId, tx: EdgeTransaction) {
       added.push(tx)
@@ -91,6 +95,7 @@ function makeFakeEngine(): {
     log: Object.assign(() => {}, { warn: () => {} }),
     networkInfo: { networkAdapterConfigs: [] },
     sendTransactionEvents() {},
+    transactionsLoaded: true,
     syncTracker: {
       setHistoryRatios(tokenIds: EdgeTokenId[]) {
         syncedTokenIds.push(tokenIds)
@@ -103,7 +108,7 @@ function makeFakeEngine(): {
   }
 
   const network = new EthereumNetwork(engine as unknown as EthereumEngine)
-  return { network, added, syncedTokenIds, state }
+  return { network, added, syncedTokenIds, state, engine }
 }
 
 const makeUpdate = (
@@ -196,5 +201,53 @@ describe('processEthereumNetworkUpdate with a failed internal-tx source', functi
     assert.deepEqual(syncedTokenIds, [[null]])
     assert.lengthOf(added, 1)
     assert.equal(state.walletLocalData.lastTransactionQueryHeight[''], 400)
+  })
+})
+
+describe('a partial pass on a wallet that has not read its history', function () {
+  it('leaves a stored confirmed transaction alone', async function () {
+    const { network, added, state, engine } = makeFakeEngine()
+    engine.transactionsLoaded = false
+    let sends = 0
+    engine.sendTransactionEvents = () => ++sends
+    engine.loadTransactions = async () => {
+      await Promise.resolve()
+      state.transactionList[''] = [makeTx({ nativeAmount: '5000' })]
+      state.txIdMap[''] = { [normalizeAddress(txid)]: 0 }
+      engine.transactionsLoaded = true
+    }
+
+    network.processEthereumNetworkUpdate(
+      makeUpdate({
+        blockHeight: 400,
+        edgeTransactions: [makeTx(), makeTx({ txid: otherTxid })],
+        partial: true
+      })
+    )
+    assert.deepEqual(added, [])
+    sends = 0
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.deepEqual(
+      added.map(tx => tx.txid),
+      [otherTxid]
+    )
+    assert.equal(sends, 1)
+  })
+})
+
+describe('a history pass that a resync overtakes', function () {
+  it('writes neither its rows nor its query height', async function () {
+    const { network, added, state, engine } = makeFakeEngine()
+    engine.networkInfo.addressQueryLookbackBlocks = 0
+    const raw = network as any
+    raw.qualifyNetworkAdapters = () => [{}]
+    raw.mergeInternalTxs = async () => {}
+    raw.check = async () => {
+      ++engine.killCount
+      return makeUpdate({ blockHeight: 400, edgeTransactions: [makeTx()] })
+    }
+    await network.acquireTxs(null)
+    assert.deepEqual(added, [])
+    assert.deepEqual(state.walletLocalData.lastTransactionQueryHeight, {})
   })
 })

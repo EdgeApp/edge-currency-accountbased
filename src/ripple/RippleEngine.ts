@@ -548,11 +548,11 @@ export class XrpEngine extends CurrencyEngine<
             log(`Unknown denom ${currency}`)
             continue
           }
-          const nativeAmount = mul(value, denom.multiplier)
+          const nativeAmount = toFixed(mul(value, denom.multiplier), 0, 0)
           let isSend = false
           let networkFee = '0'
           const ourReceiveAddresses: string[] = []
-          if (lt(nativeAmount, '0')) {
+          if (lt(value, '0')) {
             isSend = true
             networkFee = Fee ?? '0'
           } else {
@@ -592,11 +592,13 @@ export class XrpEngine extends CurrencyEngine<
           const denom = this.getDenomination(tokenId)
           if (denom == null) continue
 
-          const nativeAmount = mul(value, denom.multiplier)
+          // An issued currency can have more decimals than its denomination,
+          // and a native amount is whole:
+          const nativeAmount = toFixed(mul(value, denom.multiplier), 0, 0)
           let isSend = false
           const ourReceiveAddresses: string[] = []
 
-          if (lt(nativeAmount, '0')) {
+          if (lt(value, '0')) {
             isSend = true
           } else {
             ourReceiveAddresses.push(publicAddress)
@@ -770,6 +772,7 @@ export class XrpEngine extends CurrencyEngine<
   // ****************************************************************************
 
   async startEngine(): Promise<void> {
+    this.startRequested = true
     try {
       await this.tools.connectApi(this.walletId)
     } catch (e: unknown) {
@@ -1162,7 +1165,7 @@ export class XrpEngine extends CurrencyEngine<
             `SUCCESS activateWallet.approve()\n${cleanTxLogs(edgeTransaction)}`
           )
           transactions.push(edgeTransaction)
-          await this.saveTx(edgeTransaction)
+          await wallet.saveTx(edgeTransaction)
         }
         return { transactions }
       },

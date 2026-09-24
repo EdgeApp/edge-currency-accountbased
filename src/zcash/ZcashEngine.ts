@@ -110,13 +110,6 @@ export class ZcashEngine extends CurrencyEngine<
    */
   private synchronizerStartFailures = 0
   /**
-   * Runs settings changes and resyncs one at a time. A resync stops the
-   * engine without stopping the synchronizer, so a settings change landing
-   * in that window would read the engine as off and skip the restart onto
-   * the new server.
-   */
-  private restartQueue: Promise<void> = Promise.resolve()
-  /**
    * True for the span of `resyncBlockchain`, from before it tears the engine
    * down until the rewind has happened. While set, progress reports describe
    * the wallet the resync is discarding and must not reach the sync tracker,
@@ -615,16 +608,6 @@ export class ZcashEngine extends CurrencyEngine<
   }
 
   /**
-   * Runs `task` after every earlier settings change or resync has finished,
-   * surfacing its error to this caller only.
-   */
-  private async runRestartQueued(task: () => Promise<void>): Promise<void> {
-    const run = this.restartQueue.then(task)
-    this.restartQueue = run.catch(() => {})
-    await run
-  }
-
-  /**
    * Parks the sync task for `delay` ms, or until a restart releases it, so a
    * restart onto another server tries that server at once. The timer
    * resolves with 0 so the sync task retries right away, where a restart
@@ -706,6 +689,11 @@ export class ZcashEngine extends CurrencyEngine<
     })
   }
 
+  /** The public key is the viewing key, which must not leave the device. */
+  protected getDumpPublicKey(): string {
+    return '***'
+  }
+
   async clearBlockchainCache(): Promise<void> {
     await super.clearBlockchainCache()
   }
@@ -747,12 +735,10 @@ export class ZcashEngine extends CurrencyEngine<
         // reads the cleared cache and rebuilds from the seed:
         if (this.synchronizerStarting != null) this.bumpSynchronizerGeneration()
         // Don't bother stopping and restarting the synchronizer for a resync
-        try {
-          await super.killEngine()
-          await this.clearBlockchainCache()
-        } finally {
-          await this.startEngine()
-        }
+        await this.restartAround(
+          async () => await this.clearBlockchainCache(),
+          async () => await super.killEngine()
+        )
         synchronizer = this.synchronizer
         try {
           await synchronizer?.rescan()

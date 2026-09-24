@@ -4,7 +4,7 @@
 
 Plugins for [edge-core-js](https://github.com/EdgeApp/edge-core-js), handling many networks not derived from Bitcoin.
 
-These are compatible with edge-core-js v0.21.2 or later.
+These are compatible with edge-core-js v2.57.0 or later.
 
 ## Installing
 

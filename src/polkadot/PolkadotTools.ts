@@ -197,7 +197,8 @@ export class PolkadotTools implements EdgeCurrencyTools {
 
   async disconnectApi(walletId: string): Promise<void> {
     this.polkadotApiSubscribers.delete(walletId)
-    if (this.polkadotApiSubscribers.size === 0) {
+    // There is no api after a failed connect:
+    if (this.polkadotApiSubscribers.size === 0 && this.polkadotApi != null) {
       await this.polkadotApi.disconnect()
       // @ts-expect-error
       this.polkadotApi = undefined
