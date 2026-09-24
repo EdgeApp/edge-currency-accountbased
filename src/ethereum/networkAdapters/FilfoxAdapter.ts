@@ -269,7 +269,7 @@ export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
           const progress = transfersChecked / tokenTransferCount
 
           // Trigger scan progress event
-          onScan({ tx, progress, tokenId: tokenTransfer.token })
+          onScan({ tx, progress, tokenId: tx.tokenId })
         }
       }
       // Mark all enabled tokens as complete
