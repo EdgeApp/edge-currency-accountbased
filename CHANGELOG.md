@@ -5,6 +5,7 @@
 - changed: Store wallet transactions and engine state in the core's transaction database
 - changed: Import existing wallet files into the database on first start
 - changed: Require edge-core-js v2.57.0 or later
+- fixed: (Pirate, Zcash) Leave the viewing key out of log exports
 
 ## 4.111.1 (2026-12-26)
 

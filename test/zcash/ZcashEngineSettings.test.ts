@@ -1024,6 +1024,16 @@ describe('ZcashEngine custom lightwalletd server', function () {
     })
   })
 
+  it('leaves the viewing key out of a log export', async function () {
+    const { engine } = await makeEngine(
+      customOff,
+      async () => makeFakeSynchronizer().synchronizer
+    )
+    const dump = await engine.dumpData()
+    expect(JSON.stringify(dump)).not.includes('zcash-viewing-key')
+    expect(engine.walletLocalData.publicKey).equals('zcash-viewing-key')
+  })
+
   describe('resyncBlockchain', function () {
     it('stays off when the core stops the engine during the clear', async function () {
       const fake = makeFakeSynchronizer()

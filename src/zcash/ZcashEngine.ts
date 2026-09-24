@@ -689,6 +689,11 @@ export class ZcashEngine extends CurrencyEngine<
     })
   }
 
+  /** The public key is the viewing key, which must not leave the device. */
+  protected getDumpPublicKey(): string {
+    return '***'
+  }
+
   async clearBlockchainCache(): Promise<void> {
     await super.clearBlockchainCache()
   }

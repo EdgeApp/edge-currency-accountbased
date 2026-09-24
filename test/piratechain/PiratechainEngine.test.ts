@@ -271,6 +271,15 @@ describe('PiratechainEngine getFreshAddress', function () {
   })
 })
 
+describe('PiratechainEngine log export', function () {
+  it('leaves the viewing key out, and keeps it in the engine', async function () {
+    const { engine } = await makeEngine()
+    const dump = await engine.dumpData()
+    expect(JSON.stringify(dump)).not.includes(VIEWING_KEY)
+    expect(engine.walletLocalData.publicKey).equals(VIEWING_KEY)
+  })
+})
+
 describe('PiratechainEngine resync', function () {
   it('reads the history again when the clear fails', async function () {
     const { engine } = await makeEngine()

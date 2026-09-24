@@ -334,6 +334,11 @@ export class PiratechainEngine extends CurrencyEngine<
     await super.killEngine()
   }
 
+  /** The public key is the viewing key, which must not leave the device. */
+  protected getDumpPublicKey(): string {
+    return '***'
+  }
+
   async clearBlockchainCache(): Promise<void> {
     await super.clearBlockchainCache()
   }

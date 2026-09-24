@@ -1598,13 +1598,24 @@ export class CurrencyEngine<
     return false
   }
 
+  /**
+   * The public key as a log export may show it. For a chain whose public key
+   * reveals the wallet's history, this has to return something else.
+   */
+  protected getDumpPublicKey(): string {
+    return this.walletLocalData.publicKey
+  }
+
   async dumpData(): Promise<EdgeDataDump> {
     const dataDump: EdgeDataDump = {
       walletId: this.walletId.split(' - ')[0],
       walletType: this.walletInfo.type,
       data: {
         pluginType: { pluginId: this.currencyInfo.pluginId },
-        walletLocalData: this.walletLocalData
+        walletLocalData: {
+          ...this.walletLocalData,
+          publicKey: this.getDumpPublicKey()
+        }
       }
     }
     return dataDump
