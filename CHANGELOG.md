@@ -6,6 +6,7 @@
 - changed: Import existing wallet files into the database on first start
 - changed: Require edge-core-js v2.57.0 or later
 - fixed: (Pirate, Zcash) Leave the viewing key out of log exports
+- fixed: (Ripple) Report whole native amounts for token transactions
 
 ## 4.111.1 (2026-12-26)
 
