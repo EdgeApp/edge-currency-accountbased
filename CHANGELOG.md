@@ -6,6 +6,7 @@
 - changed: Import existing wallet files into the database on first start
 - changed: Require edge-core-js v2.57.0 or later
 - changed: (Pirate, Zcash) Data dumps mask the public key
+- fixed: (Ripple) Report whole native amounts for token transactions
 
 ## 4.111.1 (2026-12-26)
 
