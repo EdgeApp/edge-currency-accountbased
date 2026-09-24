@@ -1,9 +1,14 @@
+import { asJSON, asMaybe, asObject, asString, Cleaner } from 'cleaners'
 import {
   EdgeConfirmationState,
+  EdgeLog,
+  EdgeMemo,
   EdgeTableSpec,
   EdgeTokenId,
   EdgeTransaction,
   EdgeTx,
+  EdgeTxDatabase,
+  EdgeTxTokenData,
   fromEdgeTx,
   JsonObject,
   toEdgeTx
@@ -33,7 +38,7 @@ import {
 export const txStoreTables: EdgeTableSpec = {
   version: 1,
   tables: {
-    /** One row, holding the wallet state that used to be a JSON file. */
+    /** The wallet state that used to be a JSON file, and the import's own. */
     meta: { key: ['id'] },
     txDetail: { key: ['txid'] }
   }
@@ -56,6 +61,18 @@ export interface TxAssetDetail {
   confirmations?: EdgeConfirmationState
 
   otherParams?: JsonObject
+
+  /**
+   * `EdgeTx` keeps one copy of these for the whole transaction, but the two
+   * sides of a token transfer can differ: receiving a token in a transaction
+   * this wallet paid the fee for is a send on one asset and a receive on the
+   * other. `isSend` is always written, so a row without it was not written
+   * by this engine and leaves all four to the shared copy.
+   */
+  isSend?: boolean
+  memos?: EdgeMemo[]
+  ourReceiveAddresses?: string[]
+  signedTx?: string
 }
 
 /**
@@ -74,14 +91,50 @@ export interface TxDetail {
 
 /** The residue of one asset's view of a transaction. */
 export function assetDetail(tx: EdgeTransaction): TxAssetDetail {
-  const out: TxAssetDetail = { currencyCode: tx.currencyCode }
+  const out: TxAssetDetail = {
+    currencyCode: tx.currencyCode,
+    isSend: tx.isSend
+  }
   if (tx.confirmations != null) out.confirmations = tx.confirmations
   if (tx.otherParams != null) out.otherParams = tx.otherParams
+  if (tx.memos.length > 0) out.memos = tx.memos
+  if (tx.ourReceiveAddresses.length > 0) {
+    out.ourReceiveAddresses = tx.ourReceiveAddresses
+  }
+  if (tx.signedTx !== '') out.signedTx = tx.signedTx
   return out
 }
 
 /**
- * One transaction, as the database takes it.
+ * A stored row with a newer one on top. A report leaves out the fields it
+ * does not know, so those keep their stored values.
+ */
+export function mergeTxDetail(
+  old: TxDetail | undefined,
+  detail: TxDetail
+): TxDetail {
+  const assets = { ...old?.assets }
+  for (const [safeTokenId, asset] of Object.entries(detail.assets)) {
+    const oldAsset = assets[safeTokenId]
+    assets[safeTokenId] = { ...oldAsset, ...asset }
+    if (oldAsset?.otherParams != null) {
+      assets[safeTokenId].otherParams = {
+        ...oldAsset.otherParams,
+        ...asset.otherParams
+      }
+    }
+  }
+  return { ...detail, assets }
+}
+
+/** One transaction, as the database takes it. */
+export interface SplitTransaction {
+  txs: EdgeTx[]
+  detail: TxDetail
+}
+
+/**
+ * Turns one transaction into what the database takes.
  *
  * Every asset becomes its own `EdgeTx`; the write path merges them back into
  * one document under the txid, which is the same merge that lets two separate
@@ -90,7 +143,7 @@ export function assetDetail(tx: EdgeTransaction): TxAssetDetail {
 export function splitTransaction(
   assets: Array<[string, EdgeTransaction]>,
   pluginId: string
-): { txs: EdgeTx[]; detail: TxDetail } {
+): SplitTransaction {
   const txs: EdgeTx[] = []
 
   /*
@@ -129,10 +182,194 @@ export function joinTransaction(
   const out = fromEdgeTx(tx, tokenId, currencyCode)
   if (asset?.confirmations != null) out.confirmations = asset.confirmations
   if (asset?.otherParams != null) out.otherParams = asset.otherParams
+  if (asset?.isSend != null) {
+    out.isSend = asset.isSend
+    out.memos = asset.memos ?? []
+    out.ourReceiveAddresses = asset.ourReceiveAddresses ?? []
+    out.signedTx = asset.signedTx ?? ''
+  }
   return out
 }
 
-/** The one row the `meta` table holds. */
+/** A `Map` keyed by token id, from the JSON object the document holds. */
+function asTokenMap<T>(asValue: Cleaner<T>): Cleaner<Map<EdgeTokenId, T>> {
+  const asEntries = asObject(asValue)
+  return raw =>
+    new Map(
+      Object.entries(asEntries(raw)).map(([key, value]) => [
+        key === '' ? null : key,
+        value
+      ])
+    )
+}
+
+/**
+ * A `tx_chain` document. The core checked every field as it was written, so
+ * this only turns the per-asset objects back into the maps `EdgeTx` has.
+ */
+const asChainDocument = asJSON(
+  asObject({
+    txid: asString,
+    nativeAmounts: asTokenMap(asString),
+    networkFees: asTokenMap(asString),
+    tokenData: asTokenMap<EdgeTxTokenData>(asObject(raw => raw))
+  }).withRest
+)
+
+interface ChainRow {
+  txid: string
+  date: number
+  doc: string
+}
+
+/** Transactions read from the database at once. */
+const PAGE_SIZE = 500
+
+function parseChainRows(rows: ChainRow[], log: EdgeLog): EdgeTx[] {
+  const out: EdgeTx[] = []
+  for (const { doc, txid } of rows) {
+    try {
+      out.push(asChainDocument(doc) as unknown as EdgeTx)
+    } catch (error: unknown) {
+      log.error(`Could not read stored transaction ${txid}:`, error)
+    }
+  }
+  return out
+}
+
+/** Where a page of the chain's transactions ended. */
+export interface ChainCursor {
+  date: number
+  txid: string
+}
+
+/** What a walk needs to choose the transactions it reads in full. */
+export interface ChainIndexEntry {
+  txid: string
+  blockHeight: number
+  /** As this engine spells them in JSON. Empty when the row is damaged. */
+  safeTokenIds: string[]
+}
+
+interface ChainIndexRow {
+  txid: string
+  date: number
+  blockHeight: number
+  nativeAmounts: string | null
+}
+
+const asNativeAmounts = asMaybe(asJSON(asObject(asString)), () => ({}))
+
+/**
+ * Lists this wallet's transactions, newest first, without their documents.
+ */
+export async function readChainIndex(
+  db: EdgeTxDatabase,
+  after: ChainCursor = { date: Number.MAX_SAFE_INTEGER, txid: '' }
+): Promise<{ entries: ChainIndexEntry[]; cursor?: ChainCursor }> {
+  const rows = await db.runSql<ChainIndexRow>`
+    SELECT txid, date, block_height AS blockHeight,
+      json_extract(doc, '$.nativeAmounts') AS nativeAmounts
+    FROM ${db.tx_chain}
+    WHERE date < ${after.date}
+      OR (date = ${after.date} AND txid < ${after.txid})
+    ORDER BY date DESC, txid DESC
+    LIMIT ${PAGE_SIZE}`
+  const last = rows[rows.length - 1]
+  return {
+    entries: rows.map(({ txid, blockHeight, nativeAmounts }) => ({
+      txid,
+      blockHeight,
+      safeTokenIds: Object.keys(asNativeAmounts(nativeAmounts))
+    })),
+    cursor:
+      rows.length < PAGE_SIZE ? undefined : { date: last.date, txid: last.txid }
+  }
+}
+
+/**
+ * Reads transactions as the chain reported them, newest first.
+ *
+ * The core's own queries put the user's metadata, saved action and date on
+ * top of these. An engine compares what it loads with the network and writes
+ * it back, so it needs the document without them.
+ */
+export async function readChainTransactions(
+  db: EdgeTxDatabase,
+  log: EdgeLog,
+  txids: string[]
+): Promise<EdgeTx[]> {
+  if (txids.length === 0) return []
+  const rows = await db.runSql<ChainRow>`
+    SELECT txid, date, json(doc) AS doc FROM ${db.tx_chain}
+    WHERE txid IN (SELECT value FROM json_each(${JSON.stringify(txids)}))
+    ORDER BY date DESC, txid DESC`
+  return parseChainRows(rows, log)
+}
+
+/**
+ * This wallet's transactions with no block, and those at or above a height,
+ * as the chain reported them.
+ */
+export async function readUnsettledChain(
+  db: EdgeTxDatabase,
+  log: EdgeLog,
+  minBlockHeight: number
+): Promise<EdgeTx[]> {
+  const rows = await db.runSql<ChainRow>`
+    SELECT txid, date, json(doc) AS doc FROM ${db.tx_chain}
+    WHERE block_height <= 0 OR block_height >= ${minBlockHeight}
+    ORDER BY date DESC, txid DESC`
+  return parseChainRows(rows, log)
+}
+
+/** A transaction the database will not take, and why. */
+export interface RefusedTransaction {
+  txid: string
+  error: unknown
+}
+
+/**
+ * Writes transactions together, and one at a time when that fails.
+ *
+ * The core checks every transaction in a batch, so a single malformed one
+ * refuses all of them. Returns the ones it refuses alone. Throws when the
+ * database itself is failing, which says nothing about any transaction: a
+ * plain write to `meta` tells the two apart.
+ */
+export async function writeTransactions(
+  db: EdgeTxDatabase,
+  items: SplitTransaction[],
+  write: (items: SplitTransaction[]) => Promise<void>
+): Promise<RefusedTransaction[]> {
+  if (items.length === 0) return []
+  try {
+    await write(items)
+    return []
+  } catch (error: unknown) {
+    const refused: RefusedTransaction[] = []
+    for (const item of items) {
+      try {
+        await write([item])
+      } catch (error: unknown) {
+        await db.putRows([{ table: 'meta', rows: [{ id: PROBE_KEY }] }])
+        // The database works now, so a failure that has passed gets the
+        // transaction another chance:
+        try {
+          await write([item])
+        } catch (error: unknown) {
+          refused.push({ txid: item.detail.txid, error })
+        }
+      }
+    }
+    return refused
+  }
+}
+
+/** The `meta` row written only to see whether the database takes a write. */
+const PROBE_KEY = 'probe'
+
+/** The `meta` row that holds the engine's own state. */
 export const WALLET_META_KEY = 'wallet'
 
 /**

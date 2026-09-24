@@ -10,7 +10,8 @@ import {
   EdgeLog,
   EdgeTransaction,
   EdgeWalletInfo,
-  JsonObject
+  JsonObject,
+  makeMemoryTxDatabase
 } from 'edge-core-js'
 import { green } from 'nanocolors'
 import { base64 } from 'rfc4648'
@@ -142,38 +143,42 @@ export async function makeCliEngine(
   const { disklet, log, settings } = context
   const { pluginId } = plugin.currencyInfo
 
-  const engine = await plugin.makeCurrencyEngine(
-    makeCliWalletInfo(plugin, publicKey),
-    {
-      callbacks: {
-        onAddressChanged: () => log('onAddressChanged'),
-        onAddressesChecked: () => log('onAddressesChecked'),
-        onBalanceChanged: () => log('onBalanceChanged'),
-        onBlockHeightChanged: () => log('onBlockHeightChanged'),
-        onNewTokens: () => log('onNewTokens'),
-        onSeenTxCheckpoint: () => log('onSeenTxCheckpoint'),
-        onStakingStatusChanged: () => log('onStakingStatusChanged'),
-        onSubscribeAddresses: () => log('onSubscribeAddresses'),
-        onSyncStatusChanged: () => log('onSyncStatusChanged'),
-        onTokenBalanceChanged: () => log('onTokenBalanceChanged'),
-        onTransactions: () => log('onTransactionsChanged'),
-        onTransactionsChanged: () => log('onTransactionsChanged'),
-        onTxidsChanged: () => log('onTxidsChanged'),
-        onUnactivatedTokenIdsChanged: () => log('onUnactivatedTokenIdsChanged'),
-        onWcNewContractCall: () => log('onWcNewContractCall')
-      },
-      customTokens: settings.customTokens[pluginId] ?? {},
-      enabledTokenIds: settings.enabledTokens[pluginId] ?? [],
-      log,
-      userSettings: {},
-      walletSettings: {},
-      legacyDisklet: navigateDisklet(disklet, pluginId),
-      walletLocalEncryptedDisklet: navigateDisklet(
-        disklet,
-        `${pluginId}-encrypted`
-      )
-    }
-  )
+  const walletInfo = makeCliWalletInfo(plugin, publicKey)
+  const engine = await plugin.makeCurrencyEngine(walletInfo, {
+    callbacks: {
+      onAddressChanged: () => log('onAddressChanged'),
+      onAddressesChecked: () => log('onAddressesChecked'),
+      onBalanceChanged: () => log('onBalanceChanged'),
+      onBlockHeightChanged: () => log('onBlockHeightChanged'),
+      onNewTokens: () => log('onNewTokens'),
+      onSeenTxCheckpoint: () => log('onSeenTxCheckpoint'),
+      onStakingStatusChanged: () => log('onStakingStatusChanged'),
+      onSubscribeAddresses: () => log('onSubscribeAddresses'),
+      onSyncStatusChanged: () => log('onSyncStatusChanged'),
+      onTokenBalanceChanged: () => log('onTokenBalanceChanged'),
+      onTransactions: () => log('onTransactionsChanged'),
+      onTransactionsChanged: () => log('onTransactionsChanged'),
+      onTxidsChanged: () => log('onTxidsChanged'),
+      onUnactivatedTokenIdsChanged: () => log('onUnactivatedTokenIdsChanged'),
+      onWcNewContractCall: () => log('onWcNewContractCall')
+    },
+    customTokens: settings.customTokens[pluginId] ?? {},
+    enabledTokenIds: settings.enabledTokens[pluginId] ?? [],
+    log,
+    userSettings: {},
+    walletSettings: {},
+    // Files an older CLI left behind, imported once into this process's
+    // memory database:
+    legacyDisklet: navigateDisklet(disklet, pluginId),
+    txDatabase: await makeMemoryTxDatabase({
+      walletId: walletInfo.id,
+      pluginId
+    }),
+    walletLocalEncryptedDisklet: navigateDisklet(
+      disklet,
+      `${pluginId}-encrypted`
+    )
+  })
   await engine.startEngine()
   return engine
 }

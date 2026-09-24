@@ -11,7 +11,7 @@
 | Supersedes | - |
 | Related | [PirateNetwork/Pirate-Unified-Light-Wallet#19](https://github.com/PirateNetwork/Pirate-Unified-Light-Wallet/pull/19), Asana 1216926437132721 |
 
-<!-- tdd-code-fingerprint: d2e33fa2a867b3de1f8e32f61bd61e68ce25024e -->
+<!-- tdd-code-fingerprint: 2ef7ddee0e3855e51f8b616139d6837fde5eeac0 -->
 
 Branch references point at `agent/1214721783909451` in both Edge repos. Direction came from Asana task 1216926437132721 (reconcile the open rewrite PRs with the released v1.1.5 and confirm it removes the piratechain crash workaround) and the recorded review thread with the Pirate Chain team.
 
@@ -205,7 +205,7 @@ The package's own `index.d.ts` declares `Balance`, `TransactionInfo` and `Transa
 
 `processTransaction` reports `ourReceiveAddresses: []` for every transaction, as the Zcash engine has since 2023. Before this, every incoming transaction carried `walletInfo.keys.publicKey`, and for this plugin that key is the wallet's extended viewing key (`derivePublicKey` returns `publicKey: viewingKey`), not an address. The GUI prints the field in Advanced Details, writes it to the `OUR_RECEIVE_ADDRESSES` column of a transaction export and uses its first entry as the export's `toAddress`, and hands it to EdgeProvider plugins, so a routine export wrote the key that reveals the wallet's whole history to a file. The current `zs1` address is not a substitute: the SDK's `TransactionInfo` names no recipient, and with diversified addresses from `next_receive_address` the current address is a guess about which one received the funds.
 
-Stopping the push does not repair wallets that already saved history. `CurrencyEngine.addTransaction` rewrites a stored transaction only when its height, fee, amount, `lastSeenTime` or date changes, so reprocessing a confirmed incoming transaction leaves the saved copy, key included, as it was. edge-core-js keeps no copy of the field, which makes the engine's `transactionList.json` the only persisted one. The engine therefore overrides `loadTransactions`: on the first load it clears `ourReceiveAddresses` on every stored transaction that has entries and marks the list dirty, and the next save loop writes the clean list. Since the engine now records no receive addresses at all, any entry it finds is the leaked key, whatever its shape: current builds derive `zxviews1...` keys, and history saved by earlier builds also carries `uview1...` ones.
+Stopping the push does not repair wallets that already saved history. `CurrencyEngine.addTransaction` rewrites a stored transaction only when its height, fee, amount, `lastSeenTime` or date changes, so reprocessing a confirmed incoming transaction would leave the saved copy, key included, as it was. The saved copy is the engine's old `transactionList.json`, which the first start imports into the core's transaction database. The engine overrides `prepareImportedTransaction` to clear `ourReceiveAddresses` on every transaction before it is stored, so the key never reaches a row, and lists the file in `deleteAfterImport`, so it is deleted once the import is complete. `walletLocalData.json` holds the same key as the wallet's public key, so it is deleted too. The engine records no receive addresses at all, so any entry in the file is the leaked key, whatever its shape: current builds derive `zxviews1...` keys, and history saved by earlier builds also carries `uview1...` ones.
 
 ### Sends
 

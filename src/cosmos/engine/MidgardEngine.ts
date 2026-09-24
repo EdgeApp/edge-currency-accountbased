@@ -139,6 +139,8 @@ export function midgardActionToCoinEvents(
  */
 export class MidgardEngine extends CosmosEngine {
   networkInfo: MidgardNetworkInfo
+  /** Its own transaction query does not make that check. */
+  protected readonly dropsStalePasses = false
   otherData!: MidgardWalletOtherData & CosmosWalletOtherData
 
   constructor(

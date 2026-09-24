@@ -141,7 +141,6 @@ export class MoneroEngine extends CurrencyEngine<
   private unsubscribeWalletEvent?: () => void
   private unsubscribeNymFetch?: () => Promise<void>
   private abortKeysWait?: () => void
-  private settingsChangeQueue: Promise<void> = Promise.resolve()
   private lastSyncLogPhase: string | undefined
   private lastSyncLogMs = 0
   private lastRegressionLogHeight: number | undefined
@@ -757,17 +756,6 @@ export class MoneroEngine extends CurrencyEngine<
   private mirrorStoredTxSecrets(): void {
     if (this.txSecretsMirrored) return
 
-    // loadTransactions marks itself loaded at the START of its disk reads, so
-    // a caller racing the first load can arrive here with a still-empty list
-    // even though the store has transactions. Latching the session flag on
-    // that walk would skip the real copy until the next launch, so leave the
-    // flag unset and let the caller that ran after the load finish the job.
-    // The load fills the list in one assignment, so empty-while-racing is the
-    // only shape this needs to guard:
-    const storedCount = this.walletLocalData.numTransactions[''] ?? 0
-    const loadedCount = this.transactionList['']?.length ?? 0
-    if (loadedCount === 0 && storedCount > 0) return
-
     this.txSecretsMirrored = true
 
     let count = 0
@@ -778,11 +766,11 @@ export class MoneroEngine extends CurrencyEngine<
         ...transaction.otherParams,
         txSecret: transaction.txSecret
       }
+      this.dirtyTxids.add(normalizeAddress(transaction.txid))
       count++
     }
     if (count > 0) {
-      this.transactionListDirty = true
-      this.warn(`sync: mirrored the transaction key of ${count} tx(s)`)
+      this.log(`sync: mirrored the transaction key of ${count} tx(s)`)
     }
   }
 
@@ -1248,16 +1236,17 @@ export class MoneroEngine extends CurrencyEngine<
 
   async resyncBlockchain(): Promise<void> {
     this.warn('init: resyncBlockchain: deleting the native wallet')
-    try {
-      await this.killEngine()
-      await this.clearBlockchainCache()
-      await this.tools.cppBridge.deleteWallet(
-        asNativeWalletId(this.walletId),
-        this.currentWalletSettings.backend
-      )
-    } finally {
-      await this.startEngine()
-    }
+    await this.runRestartQueued(
+      async () =>
+        await this.restartAround(async () => {
+          await this.clearBlockchainCache(async () => {
+            await this.tools.cppBridge.deleteWallet(
+              asNativeWalletId(this.walletId),
+              this.currentWalletSettings.backend
+            )
+          })
+        })
+    )
   }
 
   async changeUserSettings(userSettings: JsonObject): Promise<void> {
@@ -1271,15 +1260,10 @@ export class MoneroEngine extends CurrencyEngine<
         `customLws=${String(newSettings.enableCustomServers)} ` +
         `customMonerod=${String(newSettings.enableCustomMonerod)}); restarting`
     )
-    const run = this.settingsChangeQueue.then(async () => {
+    await this.runRestartQueued(async () => {
       this.currentSettings = newSettings
-      await this.killEngine()
-      await this.startEngine()
+      await this.restartAround(async () => {})
     })
-    // Keep the queue usable for later changes even if this one throws, while
-    // still surfacing the error to this caller:
-    this.settingsChangeQueue = run.catch(() => {})
-    await run
   }
 
   async changeWalletSettings(walletSettings: JsonObject): Promise<void> {
@@ -1296,14 +1280,10 @@ export class MoneroEngine extends CurrencyEngine<
         `${this.currentWalletSettings.backend} -> ${newSettings.backend}); ` +
         'clearing the cache and restarting'
     )
-    const run = this.settingsChangeQueue.then(async () => {
+    await this.runRestartQueued(async () => {
       this.currentWalletSettings = newSettings
-      await this.killEngine()
-      await this.clearBlockchainCache()
-      await this.startEngine()
+      await this.restartAround(async () => await this.clearBlockchainCache())
     })
-    this.settingsChangeQueue = run.catch(() => {})
-    await run
   }
 
   async getMaxSpendable(edgeSpendInfo: EdgeSpendInfo): Promise<string> {

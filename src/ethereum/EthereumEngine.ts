@@ -141,6 +141,7 @@ export class EthereumEngine extends CurrencyEngine<
   externalFeeProviders: FeeProviderFunction[]
   optimismRollupParams?: OptimismRollupParams
   private syncNetworkAbortController?: AbortController
+  protected readonly dropsStalePasses = true
 
   constructor(
     env: PluginEnvironment<EthereumNetworkInfo>,

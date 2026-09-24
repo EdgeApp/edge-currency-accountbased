@@ -382,3 +382,48 @@ describe('queryTransactionsInner page retries', function () {
     assert.equal(pageRequests.filter(page => page === 2).length, 2)
   })
 })
+
+describe('queryTransactionsInner across a resync', function () {
+  it('records nothing from a page that arrives after the resync', async function () {
+    const processed: unknown[][] = []
+    const engine = makeEngine(processed, [], { watermark: 'old' })
+    engine.killCount = 0
+    const clients = makeClients({
+      txSearch: async page => {
+        if (page > 1) return { totalCount: 51, txs: makeEmptyRows(1) }
+        // What a resync does to the state while the request is out:
+        ++engine.killCount
+        engine.otherData['coin_received.receiver'] = { newestTxid: undefined }
+        return { totalCount: 51, txs: makeEmptyRows(50) }
+      }
+    })
+    await syncQuery(engine, clients)
+    assert.deepEqual(processed, [])
+    assert.equal(
+      engine.otherData['coin_received.receiver']?.newestTxid,
+      undefined
+    )
+  })
+
+  it('leaves the watermarks alone when the pass is out of date', async function () {
+    const engine = {
+      killCount: 0,
+      enabledTokenIds: [],
+      networkInfo: {},
+      otherData: { archivedTxLastCheckTime: 0 },
+      walletLocalDataDirty: false,
+      getClients: () => ({}),
+      sendTransactionEvents: () => {},
+      syncTracker: { setHistoryRatios: () => {} },
+      queryTransactionsInner: async () => {
+        ++engine.killCount
+        return { newestTxid: 'late', lastTimestamp: 5 }
+      }
+    }
+    await CosmosEngine.prototype.queryTransactions.call(
+      engine as unknown as CosmosEngine
+    )
+    assert.deepEqual(engine.otherData, { archivedTxLastCheckTime: 0 })
+    assert.equal(engine.walletLocalDataDirty, false)
+  })
+})

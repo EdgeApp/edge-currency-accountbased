@@ -1,4 +1,5 @@
 import { abs, add, div, eq, gt, gte, lt, sub } from 'biggystring'
+import { asJSON, asUnknown } from 'cleaners'
 import { Disklet } from 'disklet'
 import {
   EdgeCurrencyEngine,
@@ -30,31 +31,36 @@ import {
   SpendToSelfError
 } from 'edge-core-js/types'
 
+import { deleteLegacyFiles, importFromDisklet } from './importFromDisklet'
 import { PluginEnvironment } from './innerPlugin'
 import { makePeriodicTask, PeriodicTask } from './periodicTask'
 import type { SyncEngine, SyncTracker } from './SyncTracker'
 import { makeMetaTokens, validateToken } from './tokenHelpers'
 import {
+  ChainCursor,
   joinTransaction,
+  mergeTxDetail,
+  readChainIndex,
+  readChainTransactions,
+  readUnsettledChain,
+  RefusedTransaction,
+  SplitTransaction,
   splitTransaction,
   TxDetail,
-  txStoreTables,
   WALLET_META_KEY,
-  WalletMetaRow
+  WalletMetaRow,
+  writeTransactions
 } from './txStore'
 import {
   asMaybeOtherParamsLastSeenTime,
   asWalletLocalData,
-  DATA_STORE_FILE,
   EdgeTransactionHelperAmounts,
   SafeCommonWalletInfo,
-  TRANSACTION_STORE_FILE,
-  TXID_LIST_FILE,
-  TXID_MAP_FILE,
   WalletLocalData
 } from './types'
 import {
   cleanTxLogs,
+  makeMutex,
   matchJson,
   normalizeAddress,
   safeErrorMessage
@@ -65,6 +71,8 @@ const SAVE_DATASTORE_MILLISECONDS = 10000
 const MAX_TRANSACTIONS = 2500
 const SAVE_BATCH_SIZE = 250
 const DROPPED_TX_TIME_GAP = 3600 * 24 // 1 Day
+
+const SETTLE_TIMEOUT_MILLISECONDS = 30000
 
 interface TxidList {
   [tokenId: string]: string[]
@@ -88,7 +96,20 @@ export class CurrencyEngine<
   tools: Tools
   walletInfo: SafeWalletInfo
   currencyEngineCallbacks: EdgeCurrencyEngineCallbacks
-  walletLocalDisklet: Disklet
+
+  /**
+   * The JSON files this engine kept before the database, read-only.
+   *
+   * Read once, by the import, and deleted by a resync. Nothing writes them.
+   */
+  legacyDisklet: Disklet
+
+  /**
+   * Legacy files the import deletes as soon as it is done, rather than
+   * leaving them for a resync. For files holding something that must not
+   * stay on disk.
+   */
+  protected deleteAfterImport: string[] = []
   engineOn: boolean
   syncComplete: boolean
   syncTracker: SyncTrackerT
@@ -105,17 +126,84 @@ export class CurrencyEngine<
    */
   highestSeenCheckpoint: string | undefined
 
-  transactionListDirty: boolean
+  /**
+   * True once memory holds the wallet's history. Until then it holds only
+   * the transactions that can still change, and what the network reported.
+   */
   transactionsLoaded: boolean
+  private transactionsLoading: Promise<void> | undefined
+
+  /**
+   * Transactions the network reported before the history was loaded, by
+   * asset, so nothing has compared them with a stored copy yet.
+   */
+  private readonly uncomparedTxids: Map<string, Set<string>> = new Map()
+
+  /** Transactions the database refused this session, each logged once. */
+  private readonly refusedTxids: Set<string> = new Set()
+
+  /**
+   * Transactions by asset that are stored but not in memory, because the list
+   * is full. A network that reports the whole history on every pass would
+   * otherwise make each of them look new every time.
+   */
+  private readonly storedOnlyTxids: Map<string, Set<string>> = new Map()
+
+  /**
+   * The length at which a list that could not be trimmed to its limit is
+   * worth trimming again, by asset.
+   */
+  private readonly trimLimits: Map<string, number> = new Map()
+
+  /** Transactions a save is writing, which have to stay in memory for it. */
+  private savingTxids: Set<string> = new Set()
+
+  /** The save failure last logged, so a lasting one is logged only once. */
+  private lastSaveError: string | undefined
+  private failedSaves = 0
+
+  /** Runs saves and resyncs one at a time, so neither lands inside another. */
+  private readonly runStoreTask = makeMutex()
+
+  /**
+   * Runs resyncs and settings changes one at a time. Both stop the engine and
+   * start it again, and the core deletes the stored transactions before each
+   * resync it asks for, so a second one has to run in full after the first.
+   */
+  protected readonly runRestartQueued = makeMutex()
+
+  /**
+   * True from a start until the next kill, even when the start fails. An
+   * engine that connects before it calls `super.startEngine` sets this first,
+   * so a resync can tell a failed start from a stop the core asked for.
+   */
+  startRequested = false
+
+  /**
+   * How many times this engine has been killed. Work that awaits compares it
+   * before and after: a different count means the state it started from may
+   * have been cleared, so what it holds must not be written.
+   */
+  killCount = 0
+
+  /** The longest a resync waits for sync passes that are still running. */
+  protected settleTimeout = SETTLE_TIMEOUT_MILLISECONDS
+
+  /**
+   * True for an engine whose sync passes compare `killCount` before they
+   * write, so that one still running at a resync cannot affect the new state.
+   */
+  protected readonly dropsStalePasses: boolean = false
+
   transactionList: TransactionList
   txIdMap: TxidMap // Maps txid to index of tx in
   txIdList: TxidList // Map of array of txids in chronological order
 
   /**
-   * This wallet's own storage, where the platform has one.
+   * This wallet's own storage.
    *
-   * Undefined on a platform with no database, or while the feature is off, so
-   * every use of it is guarded and the disklet path below still works.
+   * Required: `loadEngine` refuses to start without one. The type allows
+   * undefined only because the core's option does; read it through `db`.
    */
   txDatabase: EdgeTxDatabase | undefined
 
@@ -165,13 +253,8 @@ export class CurrencyEngine<
     makeSyncTracker: (engine: SyncEngine) => SyncTrackerT
   ) {
     const { builtinTokens, currencyInfo } = env
-    const {
-      callbacks,
-      customTokens,
-      enabledTokenIds,
-      log,
-      legacyDisklet
-    } = opts
+    const { callbacks, customTokens, enabledTokenIds, legacyDisklet, log } =
+      opts
 
     this.tools = tools
     this.log = log
@@ -185,7 +268,6 @@ export class CurrencyEngine<
     // Sync in-memory decoy addresses with what core has saved
     this.subscribedAddresses = opts.subscribedAddresses ?? []
     this.transactionEvents = []
-    this.transactionListDirty = false
     this.txDatabase = opts.txDatabase
     this.dirtyTxids = new Set()
     this.transactionsLoaded = false
@@ -212,7 +294,7 @@ export class CurrencyEngine<
     }
 
     this.currencyEngineCallbacks = callbacks
-    this.walletLocalDisklet = legacyDisklet
+    this.legacyDisklet = legacyDisklet
 
     if (typeof this.walletInfo.keys.publicKey !== 'string') {
       this.walletInfo.keys.publicKey = walletInfo.keys.publicKey
@@ -341,333 +423,309 @@ export class CurrencyEngine<
   protected setOtherData(raw: any): void {}
 
   /**
-   * Migrates transaction data from currency code keys to tokenId keys, if necessary.
-   * Old format: keyed by currency codes (e.g., "ETH", "USDC")
-   * New format: keyed by tokenIds (e.g., "", "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
+   * The token id an old file's currency code stands for, as this engine
+   * spells it in JSON: `''` for the chain's own asset, and nothing for a code
+   * with no token here.
    */
-  private migrateCurrencyCodeToTokenId<T>(
-    data: Record<string, T> | undefined
-  ): Record<string, T> | undefined {
-    if (data == null) {
-      return data
-    }
-
-    // Check if migration is needed - if data already has empty string key, it's already migrated
-    if (data[''] != null) {
-      return data
-    }
-
-    const migrated: Record<string, T> = {}
-
-    for (const [currencyCode, value] of Object.entries(data)) {
-      let newKey: string
-
-      // Native currency maps to empty string
-      if (currencyCode === this.currencyInfo.currencyCode) {
-        newKey = ''
-      } else {
-        // Find tokenId in allTokensMap that matches this currency code
-        const tokenId = Object.keys(this.allTokensMap).find(
-          tid => this.allTokensMap[tid]?.currencyCode === currencyCode
-        )
-
-        if (tokenId != null) {
-          newKey = tokenId
-        } else {
-          // No matching token found
-          continue
-        }
-      }
-
-      migrated[newKey] = value
-    }
-
-    return migrated
+  protected tokenKeyFor(currencyCode: string): string | undefined {
+    if (currencyCode === this.currencyInfo.currencyCode) return ''
+    return Object.keys(this.allTokensMap).find(
+      tokenId => this.allTokensMap[tokenId]?.currencyCode === currencyCode
+    )
   }
 
-  protected async loadTransactions(): Promise<void> {
-    if (this.transactionsLoaded) {
-      this.log('Transactions already loaded')
-      return
-    }
-    this.transactionsLoaded = true
-
+  /** The wallet's database, which this engine cannot run without. */
+  protected get db(): EdgeTxDatabase {
     const { txDatabase } = this
-    if (txDatabase != null) {
-      await txDatabase.defineTables(txStoreTables)
-      if (await this.loadTransactionsFromDatabase(txDatabase)) return
-
-      /*
-       * Nothing stored yet, so fall through to the files and write what they
-       * hold back through the database on the next save. There is no marker
-       * saying the import happened: a wallet with transactions in the
-       * database never takes this branch again, and one with none has
-       * nothing to import twice.
-       */
-      this.log('No stored transactions. Importing from disk...')
+    if (txDatabase == null) {
+      throw new Error(
+        'This wallet needs a transaction database, and the core gave it none.'
+      )
     }
-
-    await this.loadTransactionsFromDisklet()
-
-    if (txDatabase != null) {
-      for (const safeTokenId of Object.keys(this.txIdList)) {
-        for (const txid of this.txIdList[safeTokenId]) {
-          this.dirtyTxids.add(txid)
-        }
-      }
-      if (this.dirtyTxids.size > 0) this.transactionListDirty = true
-    }
+    return txDatabase
   }
 
-  /**
-   * Reads this wallet's transactions back out of the database.
-   *
-   * False when it holds none, which is what sends the caller to the files.
-   */
+  // Called by EthereumNetwork
+  async loadTransactions(): Promise<void> {
+    if (this.transactionsLoaded) return
+    // Everyone who asks during the load waits for the same one, and a load
+    // that fails runs again for the next caller:
+    this.transactionsLoading ??= this.loadTransactionsFromDatabase(this.db)
+      .then(() => {
+        this.transactionsLoaded = true
+      })
+      .finally(() => {
+        this.transactionsLoading = undefined
+      })
+    await this.transactionsLoading
+  }
+
+  /** Reads this wallet's transactions back out of the database. */
   protected async loadTransactionsFromDatabase(
     txDatabase: EdgeTxDatabase
-  ): Promise<boolean> {
-    let loaded = 0
-    let after: string | undefined
-
+  ): Promise<void> {
     /*
-     * Newest first, and capped: the in-memory list has always been a cache of
-     * the recent history rather than all of it -- `addTransaction` stops
-     * adding at the same bound -- and the database is what holds the rest.
+     * Newest first, and capped for each asset: the in-memory list has always
+     * been a cache of the recent history rather than all of it --
+     * `addTransaction` stops adding at the same bound -- and the database is
+     * what holds the rest. The walk goes on past a full asset, because a
+     * quieter one can have all of its history further back.
      */
-    while (loaded < MAX_TRANSACTIONS) {
-      const page = await txDatabase.getTxPage({ limit: 500, after })
-      if (page.transactions.length === 0) break
+    const stored = new Map<string, EdgeTransaction[]>()
+    const unnamed = new Map<string, number>()
+    const hasRoom = (safeTokenId: string): boolean =>
+      (stored.get(safeTokenId)?.length ?? 0) < MAX_TRANSACTIONS
 
-      // One call for the whole page rather than one per transaction, because
-      // every one of them is a bridge round trip:
-      const [detailRows] = await txDatabase.getRows([
-        {
-          table: 'txDetail',
-          keys: page.transactions.map(tx => tx.txid)
-        }
-      ])
-
-      page.transactions.forEach((tx, i) => {
-        const detail = detailRows.rows[i] as TxDetail | undefined
-
-        // The assets this engine reported, and only those. `networkFees`
-        // names the chain asset for every token transfer, so reading that
-        // too would invent an `EdgeTransaction` the engine never had.
-        for (const tokenId of tx.nativeAmounts.keys()) {
-          const edgeTransaction = joinTransaction(tx, tokenId, detail, id =>
-            this.currencyCodeFor(id)
-          )
-          if (edgeTransaction == null) continue
-
-          const safeTokenId = tokenId ?? ''
-          if (this.transactionList[safeTokenId] == null) {
-            this.transactionList[safeTokenId] = []
-          }
-          if (this.transactionList[safeTokenId].length >= MAX_TRANSACTIONS) {
-            continue
-          }
-          this.transactionList[safeTokenId].push(edgeTransaction)
-          ++loaded
-
-          this.highestSeenCheckpoint = this.selectSeenTxCheckpoint(
-            this.highestSeenCheckpoint,
-            this.getTxCheckpoint(edgeTransaction)
-          )
-        }
-      })
-
+    let after: ChainCursor | undefined
+    do {
+      const page = await readChainIndex(txDatabase, after)
       after = page.cursor
-      if (after == null) break
-    }
 
-    if (loaded === 0) return false
+      const wanted: string[] = []
+      for (const entry of page.entries) {
+        const { safeTokenIds } = entry
+        // A damaged row is read too, which is what logs it:
+        if (safeTokenIds.length === 0 || safeTokenIds.some(hasRoom)) {
+          wanted.push(entry.txid)
+        } else {
+          for (const safeTokenId of safeTokenIds) {
+            this.markStoredOnly(safeTokenId, entry)
+          }
+        }
+      }
+      const transactions = await readChainTransactions(
+        txDatabase,
+        this.log,
+        wanted
+      )
+      await this.collectStored(stored, unnamed, transactions)
+    } while (after != null)
+    this.logUnnamed(unnamed)
 
-    // The page arrived newest first, which is the order the list keeps, but
-    // this is what builds `txIdList` and `txIdMap` from it:
-    for (const safeTokenId of Object.keys(this.transactionList)) {
-      this.sortTransactions(safeTokenId)
+    // The network runs during the walk, so its reports are already in memory.
+    // Merge in one synchronous step, where nothing can be added in between:
+    let loaded = 0
+    for (const [safeTokenId, transactions] of stored) {
+      loaded += transactions.length
+      this.mergeStoredTransactions(safeTokenId, transactions)
       this.walletLocalData.numTransactions[safeTokenId] =
         this.transactionList[safeTokenId].length
     }
-    this.log(`Loaded ${loaded} transactions from the database`)
-    return true
+    this.uncomparedTxids.clear()
+    if (loaded > 0) this.log(`Loaded ${loaded} transactions from the database`)
   }
 
-  /** The currency code an asset goes by, or nothing if it is unknown here. */
-  protected currencyCodeFor(tokenId: EdgeTokenId): string | undefined {
-    if (tokenId == null) return this.currencyInfo.currencyCode
-    return this.allTokensMap[tokenId]?.currencyCode
-  }
+  /**
+   * Reads the transactions that can still change: those with no block, and
+   * those short of the confirmations this chain requires.
+   *
+   * A spend counts its pending transactions, and each new block settles or
+   * drops them, so an engine needs these from the start even when the rest
+   * of its history waits until something asks for it.
+   */
+  protected async loadUnsettledTransactions(): Promise<void> {
+    const { db } = this
+    const { blockHeight } = this.walletLocalData
+    const { requiredConfirmations = 1 } = this.currencyInfo
 
-  protected async loadTransactionsFromDisklet(): Promise<void> {
-    const disklet = this.walletLocalDisklet
-
-    let txIdList: TxidList | undefined
-    try {
-      const result = await disklet.getText(TXID_LIST_FILE)
-      txIdList = JSON.parse(result)
-    } catch (e: any) {
-      this.log('Could not load txidList file. Failure is ok on new device')
-      await disklet.setText(TXID_LIST_FILE, JSON.stringify(this.txIdList))
-    }
-
-    let txIdMap: TxidMap | undefined
-    try {
-      const result = await disklet.getText(TXID_MAP_FILE)
-      txIdMap = JSON.parse(result)
-    } catch (e: any) {
-      this.log('Could not load txidMap file. Failure is ok on new device')
-      await disklet.setText(TXID_MAP_FILE, JSON.stringify(this.txIdMap))
-    }
-
-    let transactionList: TransactionList | undefined
-    try {
-      const result = await disklet.getText(TRANSACTION_STORE_FILE)
-      transactionList = JSON.parse(result)
-    } catch (e: any) {
-      if (e.code === 'ENOENT' || e.message?.includes('No such file') === true) {
-        this.log(
-          'Could not load transactionList file. Failure is ok on new device'
-        )
-        await disklet.setText(
-          TRANSACTION_STORE_FILE,
-          JSON.stringify(this.transactionList)
-        )
-      } else {
-        this.log.crash(e, { currencyPluginId: this.currencyInfo.pluginId })
-      }
-    }
-
-    // Migrate old data from currency codes to tokenIds if needed
-    const needsMigration =
-      (txIdList != null &&
-        Object.keys(txIdList).length > 0 &&
-        txIdList[''] == null) ||
-      (txIdMap != null &&
-        Object.keys(txIdMap).length > 0 &&
-        txIdMap[''] == null) ||
-      (transactionList != null &&
-        Object.keys(transactionList).length > 0 &&
-        transactionList[''] == null)
-
-    if (needsMigration) {
-      this.log.warn(
-        'Migrating transaction data from currency codes to tokenIds'
-      )
-      txIdList = this.migrateCurrencyCodeToTokenId(txIdList) ?? this.txIdList
-      txIdMap = this.migrateCurrencyCodeToTokenId(txIdMap) ?? this.txIdMap
-      transactionList =
-        this.migrateCurrencyCodeToTokenId(transactionList) ??
-        this.transactionList
-      this.transactionListDirty = true
-      this.log.warn('Migration complete')
-    }
-
-    let isEmptyTransactions = true
-    for (const tid of Object.keys(this.transactionList)) {
-      if (
-        this.transactionList[tid] != null &&
-        this.transactionList[tid].length > 0
-      ) {
-        isEmptyTransactions = false
-        break
-      }
-    }
-
-    if (isEmptyTransactions) {
-      // Easy, just copy everything over
-      this.transactionList = transactionList ?? this.transactionList
-      this.txIdList = txIdList ?? this.txIdList
-      this.txIdMap = txIdMap ?? this.txIdMap
-
-      // But we do need to update our checkpoints:
-      for (const tid of Object.keys(this.transactionList)) {
-        for (const tx of this.transactionList[tid]) {
-          this.highestSeenCheckpoint = this.selectSeenTxCheckpoint(
-            this.highestSeenCheckpoint,
-            this.getTxCheckpoint(tx)
-          )
-        }
-      }
-    } else if (transactionList != null) {
-      // Manually add transactions via addTransaction()
-      for (const tokenId of Object.keys(transactionList)) {
-        for (const edgeTransaction of transactionList[tokenId]) {
-          this.addTransaction(tokenId, edgeTransaction)
-        }
-      }
-    }
-    for (const tokenId of Object.keys(this.transactionList)) {
-      this.walletLocalData.numTransactions[tokenId] =
-        this.transactionList[tokenId].length
+    const transactions = await readUnsettledChain(
+      db,
+      this.log,
+      blockHeight > 0
+        ? Math.max(1, blockHeight - requiredConfirmations + 1)
+        : Number.MAX_SAFE_INTEGER
+    )
+    const stored = new Map<string, EdgeTransaction[]>()
+    const unnamed = new Map<string, number>()
+    await this.collectStored(stored, unnamed, transactions)
+    this.logUnnamed(unnamed)
+    for (const [safeTokenId, list] of stored) {
+      this.mergeStoredTransactions(safeTokenId, list)
     }
   }
 
   /**
-   * The engine's own counters and per-chain cursors.
-   *
-   * A row where the platform has a database, and the JSON file otherwise. A
-   * wallet with a file and no row imports from the file once: a row exists
-   * from the first save onwards, so it is never read twice.
+   * Compares what the network reported before the history was loaded with the
+   * stored copies, so a save does not write a report that changes nothing.
    */
-  protected async loadWalletLocalData(): Promise<void> {
-    const { txDatabase } = this
-    if (txDatabase != null) {
-      await txDatabase.defineTables(txStoreTables)
-      const [result] = await txDatabase.getRows([
-        { table: 'meta', keys: [WALLET_META_KEY] }
-      ])
-      const row = result.rows[0] as WalletMetaRow | undefined
-      if (row != null) {
-        this.walletLocalData = asWalletLocalData(row.wallet)
-        this.walletLocalData.publicKey = this.walletInfo.keys.publicKey
-        return
+  private async compareWithStored(): Promise<void> {
+    // The rows have the txid as the transaction spells it, not as the key:
+    const txids = new Map<string, string>()
+    for (const [safeTokenId, keys] of this.uncomparedTxids) {
+      for (const key of keys) {
+        if (txids.size >= SAVE_BATCH_SIZE) break
+        const index = this.txIdMap[safeTokenId]?.[key]
+        if (index == null) keys.delete(key)
+        else txids.set(key, this.transactionList[safeTokenId][index].txid)
       }
-      this.log('No stored walletLocalData. Importing from disk...')
     }
 
-    const disklet = this.walletLocalDisklet
-    try {
-      const result = await disklet.getText(DATA_STORE_FILE)
-      this.walletLocalData = asWalletLocalData(JSON.parse(result))
-      this.walletLocalData.publicKey = this.walletInfo.keys.publicKey
-      // Nothing has written the row yet, so the next save has to:
-      if (txDatabase != null) this.walletLocalDataDirty = true
-      return
-    } catch (err) {
-      this.log('No walletLocalData setup yet: Failure is ok')
+    const transactions = await readChainTransactions(this.db, this.log, [
+      ...txids.values()
+    ])
+    // The full load is what logs the ones nothing names:
+    const stored = new Map<string, EdgeTransaction[]>()
+    await this.collectStored(stored, new Map(), transactions)
+    for (const [safeTokenId, list] of stored) {
+      this.mergeStoredTransactions(safeTokenId, list)
     }
 
-    this.walletLocalData = asWalletLocalData({})
-    this.walletLocalData.publicKey = this.walletInfo.keys.publicKey
-    try {
-      await this.saveWalletLocalData()
-    } catch (e: any) {
-      this.error('Error writing to localDataStore. Engine not started: ', e)
-      throw e
+    for (const [safeTokenId, keys] of this.uncomparedTxids) {
+      for (const key of txids.keys()) keys.delete(key)
+      if (keys.size === 0) this.uncomparedTxids.delete(safeTokenId)
     }
   }
 
-  /** Writes the state, wherever this platform keeps it. */
-  protected async saveWalletLocalData(): Promise<void> {
-    this.walletLocalData.otherData = this.otherData
+  /**
+   * Joins rows into transactions, and files each under its assets. Counts the
+   * ones it has to leave out, which belong to a token nothing names.
+   */
+  private async collectStored(
+    stored: Map<string, EdgeTransaction[]>,
+    unnamed: Map<string, number>,
+    transactions: EdgeTx[]
+  ): Promise<void> {
+    if (transactions.length === 0) return
+    const [detailRows] = await this.db.getRows([
+      { table: 'txDetail', keys: transactions.map(tx => tx.txid) }
+    ])
 
-    const { txDatabase } = this
-    if (txDatabase != null) {
-      await txDatabase.putRows([
-        {
-          table: 'meta',
-          rows: [{ id: WALLET_META_KEY, wallet: this.walletLocalData }]
+    transactions.forEach((tx, i) => {
+      const detail = detailRows.rows[i] as TxDetail | undefined
+
+      // The assets this engine reported, and only those. `networkFees`
+      // names the chain asset for every token transfer, so reading that
+      // too would invent an `EdgeTransaction` the engine never had.
+      for (const tokenId of tx.nativeAmounts.keys()) {
+        const list = stored.get(tokenId ?? '') ?? []
+        if (list.length >= MAX_TRANSACTIONS) {
+          this.markStoredOnly(tokenId ?? '', tx)
+          continue
         }
-      ])
-      return
+        const edgeTransaction = joinTransaction(tx, tokenId, detail, id =>
+          this.getCurrencyCode(id)
+        )
+        if (edgeTransaction == null) {
+          unnamed.set(tokenId ?? '', (unnamed.get(tokenId ?? '') ?? 0) + 1)
+          continue
+        }
+
+        list.push(edgeTransaction)
+        stored.set(tokenId ?? '', list)
+      }
+    })
+  }
+
+  private logUnnamed(unnamed: Map<string, number>): void {
+    for (const [tokenId, count] of unnamed) {
+      this.log.warn(
+        `Left out ${count} stored transactions of ${tokenId}, which is not a token here`
+      )
+    }
+  }
+
+  /** One with no block yet is left out, since its block is still news. */
+  private markStoredOnly(
+    safeTokenId: string,
+    { blockHeight, txid }: { blockHeight: number; txid: string }
+  ): void {
+    if (blockHeight <= 0) return
+    const txids = this.storedOnlyTxids.get(safeTokenId) ?? new Set()
+    txids.add(normalizeAddress(txid))
+    this.storedOnlyTxids.set(safeTokenId, txids)
+  }
+
+  /**
+   * Adds stored transactions to what is already in memory.
+   *
+   * A report that arrived before its stored copy was read is compared with
+   * it now, by the rule `addTransaction` follows: the stored copy stays
+   * unless the report changes something. Any other copy in memory came from
+   * the database, or has been compared, and is the newer one.
+   */
+  private mergeStoredTransactions(
+    safeTokenId: string,
+    stored: EdgeTransaction[]
+  ): void {
+    const list = this.transactionList[safeTokenId] ?? []
+    this.transactionList[safeTokenId] = list
+    const indexes = new Map<string, number>()
+    list.forEach((tx, i) => indexes.set(normalizeAddress(tx.txid), i))
+    const uncompared = this.uncomparedTxids.get(safeTokenId)
+
+    for (const transaction of stored) {
+      this.highestSeenCheckpoint = this.selectSeenTxCheckpoint(
+        this.highestSeenCheckpoint,
+        this.getTxCheckpoint(transaction)
+      )
+
+      const txid = normalizeAddress(transaction.txid)
+      const index = indexes.get(txid)
+      if (index == null) {
+        if (list.length < MAX_TRANSACTIONS) list.push(transaction)
+        else this.markStoredOnly(safeTokenId, transaction)
+      } else if (
+        uncompared?.has(txid) === true &&
+        !hasTransactionChanged(transaction, list[index])
+      ) {
+        list[index] = transaction
+      }
     }
 
-    await this.walletLocalDisklet.setText(
-      DATA_STORE_FILE,
-      JSON.stringify(this.walletLocalData)
-    )
+    // This is what builds `txIdList` and `txIdMap`:
+    this.sortTransactions(safeTokenId)
+  }
+
+  /** The engine's own counters and per-chain cursors, from their row. */
+  protected async loadWalletLocalData(): Promise<void> {
+    const [result] = await this.db.getRows([
+      { table: 'meta', keys: [WALLET_META_KEY] }
+    ])
+    const row = result.rows[0] as WalletMetaRow | undefined
+    this.walletLocalData = asWalletLocalData(row?.wallet ?? {})
+    this.walletLocalData.publicKey = this.walletInfo.keys.publicKey
+    if (row != null) return
+
+    try {
+      await this.saveWalletRow(this.snapshotWalletLocalData())
+    } catch (error: unknown) {
+      this.log.error(
+        'Could not save the first state. Engine not started:',
+        error
+      )
+      throw error
+    }
+  }
+
+  /** The state as it is now, which later changes leave alone. */
+  private snapshotWalletLocalData(): unknown {
+    this.walletLocalData.otherData = this.otherData
+    return asJSON(asUnknown)(JSON.stringify(this.walletLocalData))
+  }
+
+  /** Writes a state to its row. */
+  private async saveWalletRow(wallet: unknown): Promise<void> {
+    const row: WalletMetaRow = { id: WALLET_META_KEY, wallet }
+    await this.db.putRows([{ table: 'meta', rows: [row] }])
+  }
+
+  /**
+   * Changes a transaction from the old files before the import stores it,
+   * for an engine whose files hold something that must not reach the rows.
+   */
+  protected prepareImportedTransaction(
+    transaction: EdgeTransaction
+  ): EdgeTransaction {
+    return transaction
+  }
+
+  /**
+   * The part of an old file's `otherData` that holds no sync progress, for an
+   * engine that needs it even when an entry was lost and the rest of the
+   * state starts over.
+   */
+  protected keepImportedOtherData(otherData: unknown): JsonObject | undefined {
+    return undefined
   }
 
   // Called by engine startup code
@@ -677,6 +735,22 @@ export class CurrencyEngine<
     if (this.walletInfo.keys.publicKey == null) {
       this.walletInfo.keys.publicKey = walletInfo.keys.publicKey
     }
+
+    // First, and outside the checkpoint gate below: the state and the
+    // transactions have to be rows before anything reads them, and a wallet
+    // the core hands a checkpoint never loads its transactions here at all.
+    await importFromDisklet({
+      txDatabase: this.db,
+      legacyDisklet: this.legacyDisklet,
+      log: this.log,
+      pluginId: this.currencyInfo.pluginId,
+      tokenKeyFor: code => this.tokenKeyFor(code),
+      isTokenId: key => this.allTokensMap[key] != null,
+      prepareTransaction: transaction =>
+        this.prepareImportedTransaction(transaction),
+      keepOtherData: otherData => this.keepImportedOtherData(otherData),
+      deleteAfterImport: this.deleteAfterImport
+    })
 
     await this.loadWalletLocalData()
     this.setOtherData(this.walletLocalData.otherData ?? {})
@@ -698,6 +772,8 @@ export class CurrencyEngine<
       if (this.highestSeenCheckpoint == null) {
         this.highestSeenCheckpoint = '0'
       }
+    } else {
+      await this.loadUnsettledTransactions()
     }
   }
 
@@ -723,7 +799,6 @@ export class CurrencyEngine<
     edgeTransaction: EdgeTransaction,
     lastSeenTime?: number
   ): void {
-    this.log('executing addTransaction: ', edgeTransaction.txid)
     // set otherParams if not already set
     if (edgeTransaction.otherParams == null) {
       edgeTransaction.otherParams = {}
@@ -738,63 +813,121 @@ export class CurrencyEngine<
     const idx = this.findTransaction(tokenId, txid)
 
     const safeTokenId = tokenId ?? ''
-    let needsReSort = false
     // if transaction doesn't exist in database
     if (idx === -1) {
-      needsReSort = true
+      if (this.storedOnlyTxids.get(safeTokenId)?.has(txid) === true) return
       // if currency's transactionList is uninitialized then initialize
       if (typeof this.transactionList[safeTokenId] === 'undefined') {
         this.transactionList[safeTokenId] = []
-      } else if (this.transactionList[safeTokenId].length >= MAX_TRANSACTIONS) {
-        return
       }
       // add transaction to list of tx's, and array of changed transactions
       this.transactionList[safeTokenId].push(edgeTransaction)
+      this.dirtyTxids.add(txid)
+      this.placeLastTransaction(safeTokenId)
       this.walletLocalData.numTransactions[safeTokenId] =
         this.transactionList[safeTokenId].length
       this.walletLocalDataDirty = true
 
-      this.transactionListDirty = true
-      this.dirtyTxids.add(txid)
+      if (!this.transactionsLoaded) {
+        const uncompared = this.uncomparedTxids.get(safeTokenId) ?? new Set()
+        uncompared.add(txid)
+        this.uncomparedTxids.set(safeTokenId, uncompared)
+      }
       const isNew = this.isTransactionNew(edgeTransaction)
       this.transactionEvents.push({ isNew, transaction: edgeTransaction })
       this.highestSeenCheckpoint = this.selectSeenTxCheckpoint(
         this.getTxCheckpoint(edgeTransaction),
         this.highestSeenCheckpoint
       )
-      this.warn(`addTransaction new tx: ${edgeTransaction.txid}`)
+      // Before the history is loaded, this may only be new to memory:
+      if (this.transactionsLoaded) {
+        this.log(`addTransaction new tx: ${edgeTransaction.txid}`)
+      }
     } else {
       // Already have this tx in the database. See if anything changed
       const transactionsArray = this.transactionList[safeTokenId]
       const edgeTx = transactionsArray[idx]
 
-      const { otherParams: otherParamsOld = {} } = edgeTx
-      const { otherParams: otherParamsNew = {} } = edgeTransaction
-      if (
-        // if something in the transaction has changed?
-        edgeTx.blockHeight < edgeTransaction.blockHeight ||
-        (edgeTx.blockHeight === 0 && edgeTransaction.blockHeight < 0) ||
-        (edgeTx.blockHeight === edgeTransaction.blockHeight &&
-          (edgeTx.networkFee !== edgeTransaction.networkFee ||
-            edgeTx.nativeAmount !== edgeTransaction.nativeAmount ||
-            otherParamsOld.lastSeenTime !== otherParamsNew.lastSeenTime ||
-            edgeTx.date !== edgeTransaction.date))
-      ) {
-        if (edgeTx.date !== edgeTransaction.date) {
-          needsReSort = true
-        }
-        this.warn(
+      if (hasTransactionChanged(edgeTx, edgeTransaction)) {
+        this.log(
           `addTransaction: update ${edgeTransaction.txid} height:${edgeTransaction.blockHeight}`
         )
         this.walletLocalDataDirty = true
         this.updateTransaction(safeTokenId, edgeTransaction, idx)
-      } else {
-        // this.log(sprintf('Old transaction. No Update: %s', tx.hash))
+        // A list past its limit is put in order when it is trimmed:
+        if (
+          edgeTx.date !== edgeTransaction.date &&
+          transactionsArray.length <= MAX_TRANSACTIONS
+        ) {
+          this.sortTransactions(safeTokenId)
+        }
       }
     }
-    if (needsReSort) {
+  }
+
+  /**
+   * Puts the transaction at the end of a list in its place.
+   *
+   * Sorting and indexing the list for each transaction would make a long
+   * first sync quadratic. So a list past its limit only grows at the end,
+   * where every index stays right, until the next trim puts it in order.
+   */
+  private placeLastTransaction(safeTokenId: string): void {
+    const list = this.transactionList[safeTokenId]
+    const last = list.length - 1
+    if (list.length > (this.trimLimits.get(safeTokenId) ?? MAX_TRANSACTIONS)) {
+      this.trimTransactions(safeTokenId)
+    } else if (
+      list.length > MAX_TRANSACTIONS ||
+      last === 0 ||
+      this.sortTxByDate(list[last - 1], list[last]) <= 0
+    ) {
+      const txid = normalizeAddress(list[last].txid)
+      this.txIdMap[safeTokenId] ??= {}
+      this.txIdMap[safeTokenId][txid] = last
+      this.txIdList[safeTokenId] ??= []
+      this.txIdList[safeTokenId].push(txid)
+    } else {
       this.sortTransactions(safeTokenId)
     }
+  }
+
+  /**
+   * Sorts a list, and makes room in a full one by dropping its oldest
+   * transactions, which stay in the database. One that is not saved, or has
+   * no block, is kept, so the list can pass its limit for a while.
+   */
+  private trimTransactions(safeTokenId: string): void {
+    const list = this.transactionList[safeTokenId]
+    let excess = list.length - MAX_TRANSACTIONS
+
+    list.sort(this.sortTxByDate)
+    const kept: EdgeTransaction[] = []
+    for (let i = list.length - 1; i >= 0; --i) {
+      const { blockHeight, txid } = list[i]
+      const key = normalizeAddress(txid)
+      if (
+        excess <= 0 ||
+        blockHeight <= 0 ||
+        this.dirtyTxids.has(key) ||
+        this.savingTxids.has(key) ||
+        this.refusedTxids.has(txid)
+      ) {
+        kept.push(list[i])
+        continue
+      }
+      this.markStoredOnly(safeTokenId, list[i])
+      --excess
+    }
+    // In place, for a caller that holds the list:
+    list.length = 0
+    for (const tx of kept.reverse()) list.push(tx)
+    this.walletLocalData.numTransactions[safeTokenId] = kept.length
+    this.trimLimits.set(
+      safeTokenId,
+      excess > 0 ? kept.length + MAX_TRANSACTIONS : MAX_TRANSACTIONS
+    )
+    this.sortTransactions(safeTokenId)
   }
 
   protected sortTransactions(tokenId: EdgeTokenId): void {
@@ -804,10 +937,8 @@ export class CurrencyEngine<
     // Add to txidMap
     const txIdList: string[] = []
     let i = 0
+    this.txIdMap[safeTokenId] = {}
     for (const tx of this.transactionList[safeTokenId]) {
-      if (this.txIdMap[safeTokenId] == null) {
-        this.txIdMap[safeTokenId] = {}
-      }
       this.txIdMap[safeTokenId][normalizeAddress(tx.txid)] = i
       txIdList.push(normalizeAddress(tx.txid))
       i++
@@ -931,109 +1062,134 @@ export class CurrencyEngine<
     const safeTokenId = tokenId ?? ''
     // Update the transaction
     this.transactionList[safeTokenId][idx] = edgeTransaction
-    this.transactionListDirty = true
     this.dirtyTxids.add(normalizeAddress(edgeTransaction.txid))
     this.transactionEvents.push({ isNew: false, transaction: edgeTransaction })
-    this.warn(`updateTransaction: ${edgeTransaction.txid}`)
+    this.log(`updateTransaction: ${edgeTransaction.txid}`)
   }
 
   /**
    * Writes the transactions that changed since the last pass.
    *
-   * False when the write failed, which leaves them dirty for the next pass
-   * rather than losing them -- the same thing the disklet path does by
-   * keeping its flag set.
+   * Throws when the database is failing, which leaves them all dirty for the
+   * next pass. One it refuses on its own is set aside instead, so it cannot
+   * hold up the rest: it is tried again when it next changes.
    */
   protected async saveTransactionsToDatabase(
     txDatabase: EdgeTxDatabase
-  ): Promise<boolean> {
+  ): Promise<void> {
     const txids = [...this.dirtyTxids]
+    this.savingTxids = new Set(txids)
     this.dirtyTxids.clear()
-    if (txids.length === 0) return true
 
-    const { pluginId } = this.currencyInfo
     try {
-      // Chunked, because the first pass after an import is the whole wallet
-      // and a batch is one SQL transaction carried across the bridge whole.
+      // Chunked, because a first sync is the whole wallet, and a batch is one
+      // SQL transaction carried across the bridge whole.
       for (let i = 0; i < txids.length; i += SAVE_BATCH_SIZE) {
-        const txs: EdgeTx[] = []
-        const rows: TxDetail[] = []
-
-        for (const txid of txids.slice(i, i + SAVE_BATCH_SIZE)) {
-          // Every asset of this transaction, because the detail row holds
-          // them all and is replaced rather than merged:
-          const assets: Array<[string, EdgeTransaction]> = []
-          for (const safeTokenId of Object.keys(this.transactionList)) {
-            const idx = this.txIdMap[safeTokenId]?.[txid]
-            if (idx == null) continue
-            assets.push([safeTokenId, this.transactionList[safeTokenId][idx]])
-          }
-          if (assets.length === 0) continue
-
-          const split = splitTransaction(assets, pluginId)
-          txs.push(...split.txs)
-          rows.push(split.detail)
-        }
-
-        if (txs.length === 0) continue
-        await txDatabase.batchWrite({
-          saveTxs: txs,
-          putRows: [{ table: 'txDetail', rows }]
-        })
+        await this.saveTransactionBatch(
+          txDatabase,
+          txids.slice(i, i + SAVE_BATCH_SIZE)
+        )
       }
-      return true
-    } catch (e: any) {
-      this.error('Error saving transactions ', e)
+    } catch (error: unknown) {
       for (const txid of txids) this.dirtyTxids.add(txid)
-      return false
+      throw error
+    } finally {
+      this.savingTxids.clear()
+    }
+
+    // What only waited for this save can leave memory now:
+    for (const safeTokenId of Object.keys(this.transactionList)) {
+      if (this.transactionList[safeTokenId].length > MAX_TRANSACTIONS) {
+        this.trimTransactions(safeTokenId)
+      }
     }
   }
 
-  /**
-   * Save the wallet data store.
-   */
-  protected async saveWalletLoop(): Promise<void> {
-    const disklet = this.walletLocalDisklet
-    const promises = []
-    if (this.transactionListDirty) {
-      await this.loadTransactions()
-      this.log('transactionListDirty. Saving...')
-      const { txDatabase } = this
-      if (txDatabase != null) {
-        this.transactionListDirty = !(await this.saveTransactionsToDatabase(
-          txDatabase
-        ))
-      } else {
-        let jsonString = JSON.stringify(this.transactionList)
-        promises.push(
-          disklet.setText(TRANSACTION_STORE_FILE, jsonString).catch(e => {
-            this.error('Error saving transactionList ', e)
-          })
-        )
-        jsonString = JSON.stringify(this.txIdList)
-        promises.push(
-          disklet.setText(TXID_LIST_FILE, jsonString).catch(e => {
-            this.error('Error saving txIdList ', e)
-          })
-        )
-        jsonString = JSON.stringify(this.txIdMap)
-        promises.push(
-          disklet.setText(TXID_MAP_FILE, jsonString).catch(e => {
-            this.error('Error saving txIdMap ', e)
-          })
-        )
-        await Promise.all(promises)
-        this.transactionListDirty = false
+  private async saveTransactionBatch(
+    txDatabase: EdgeTxDatabase,
+    txids: string[]
+  ): Promise<void> {
+    const { pluginId } = this.currencyInfo
+    const items: SplitTransaction[] = []
+
+    for (const txid of txids) {
+      // Every asset of this transaction in memory:
+      const assets: Array<[string, EdgeTransaction]> = []
+      for (const safeTokenId of Object.keys(this.transactionList)) {
+        const idx = this.txIdMap[safeTokenId]?.[txid]
+        if (idx == null) continue
+        assets.push([safeTokenId, this.transactionList[safeTokenId][idx]])
+      }
+      if (assets.length === 0) continue
+
+      try {
+        items.push(splitTransaction(assets, pluginId))
+      } catch (error: unknown) {
+        this.logRefused({ txid: assets[0][1].txid, error })
       }
     }
-    if (this.walletLocalDataDirty) {
-      this.log('walletLocalDataDirty. Saving...')
-      try {
-        await this.saveWalletLocalData()
-        this.walletLocalDataDirty = false
-      } catch (e: any) {
-        this.error('Error saving walletLocalData ', e)
+
+    const refused = await writeTransactions(txDatabase, items, async batch => {
+      // The row is replaced whole, so keep what is stored and not in memory:
+      // assets left out by the limit on their list, and fields the latest
+      // report of an asset does not have.
+      const [stored] = await txDatabase.getRows([
+        { table: 'txDetail', keys: batch.map(item => item.detail.txid) }
+      ])
+      const rows = batch.map(({ detail }, row) => {
+        const old = stored.rows[row] as TxDetail | undefined
+        return mergeTxDetail(old, detail)
+      })
+      await txDatabase.batchWrite({
+        saveTxs: batch.flatMap(item => item.txs),
+        putRows: [{ table: 'txDetail', rows }]
+      })
+    })
+    for (const item of refused) this.logRefused(item)
+  }
+
+  private logRefused({ txid, error }: RefusedTransaction): void {
+    if (this.refusedTxids.has(txid)) return
+    this.refusedTxids.add(txid)
+    this.log.error(`The database refused transaction ${txid}:`, error)
+  }
+
+  /**
+   * Saves what changed: the transactions, then the state.
+   */
+  protected async saveWalletLoop(): Promise<void> {
+    await this.runStoreTask(async () => await this.saveStore())
+  }
+
+  private async saveStore(): Promise<void> {
+    let wallet: unknown
+    try {
+      // Checked right before the snapshot, so nothing is saved uncompared:
+      while (!this.transactionsLoaded && this.uncomparedTxids.size > 0) {
+        await this.compareWithStored()
       }
+
+      // The state holds the query cursors, which must never pass a
+      // transaction that is not stored. So take both in the same step, and
+      // write the state only after the transactions:
+      if (this.walletLocalDataDirty) {
+        wallet = this.snapshotWalletLocalData()
+        this.walletLocalDataDirty = false
+      }
+      await this.saveTransactionsToDatabase(this.db)
+      if (wallet != null) await this.saveWalletRow(wallet)
+      if (this.failedSaves > 0) {
+        this.log(`Saved the wallet after ${this.failedSaves} failed saves`)
+      }
+      this.lastSaveError = undefined
+      this.failedSaves = 0
+    } catch (error: unknown) {
+      if (wallet != null) this.walletLocalDataDirty = true
+      ++this.failedSaves
+      const cause = String(error)
+      if (cause === this.lastSaveError) return
+      this.lastSaveError = cause
+      this.log.error('Could not save the wallet, will retry:', error)
     }
   }
 
@@ -1200,60 +1356,77 @@ export class CurrencyEngine<
     this.currencyEngineCallbacks.onSeenTxCheckpoint(this.seenTxCheckpoint)
   }
 
-  protected async clearBlockchainCache(): Promise<void> {
-    const { txDatabase } = this
-    // As the transactions spell them, which is how the rows are keyed --
-    // `txIdList` holds the engine's own normalized form.
-    const txids =
-      txDatabase == null
-        ? []
-        : [
-            ...new Set(
-              Object.values(this.transactionList)
-                .flat()
-                .map(tx => tx.txid)
-            )
-          ]
+  /**
+   * Forgets everything stored. An engine with storage of its own clears it in
+   * `clearMore`, which runs before any history is deleted.
+   */
+  protected async clearBlockchainCache(
+    clearMore: () => Promise<void> = async () => {}
+  ): Promise<void> {
+    // Queued, so a save already running cannot write back what this clears:
+    await this.runStoreTask(async () => {
+      try {
+        await this.clearStore(clearMore)
+      } catch (error: unknown) {
+        // The history is still stored, and no longer in memory:
+        this.transactionsLoaded = false
+        throw error
+      }
+    })
+  }
+
+  private async clearStore(clearMore: () => Promise<void>): Promise<void> {
+    const { db } = this
+
+    // A load still running would put the old history back into memory. Its
+    // caller gets the error if it fails:
+    while (this.transactionsLoading != null) {
+      await this.transactionsLoading.catch(() => {})
+    }
 
     this.walletLocalData = asWalletLocalData({
       publicKey: this.walletLocalData.publicKey
     })
+    // Stays set, so what a subclass resets after this is saved too:
     this.walletLocalDataDirty = true
     this.syncComplete = false
     this.syncTracker.resetSync()
     this.transactionList = {}
     this.txIdList = {}
     this.txIdMap = {}
-    this.transactionListDirty = true
     this.dirtyTxids.clear()
+    this.uncomparedTxids.clear()
+    this.storedOnlyTxids.clear()
+    this.trimLimits.clear()
+    this.refusedTxids.clear()
+    this.transactionEvents = []
+    // Nothing is stored that memory does not hold:
+    this.transactionsLoaded = true
     this.setOtherData({})
 
-    if (txDatabase != null) {
-      /*
-       * A resync means the chain is the truth again, so the stored copy has
-       * to go. Leaving it would resurrect every transaction on the next
-       * start, since an empty database is what sends the load path to the
-       * files -- and a non-empty one never asks the chain to refill it.
-       *
-       * The view, not the table: it is the only door onto this wallet's own
-       * transactions, and the trigger behind it scopes the delete.
-       */
-      await txDatabase.runSql`DELETE FROM ${txDatabase.tx_chain}`
-      if (txids.length > 0) {
-        await txDatabase.removeRows([{ table: 'txDetail', keys: txids }])
-      }
+    // The reset cursors go first. A kill after this leaves old transactions
+    // that the network reports again; a kill with the transactions gone and
+    // the old cursors in place would lose the history for good.
+    await this.saveWalletRow(this.snapshotWalletLocalData())
 
-      // The files are what a wallet with nothing stored imports from, so a
-      // resync has to empty them too -- otherwise the next start reads the
-      // history it was just told to forget straight back in.
-      await Promise.all([
-        this.walletLocalDisklet.setText(TRANSACTION_STORE_FILE, '{}'),
-        this.walletLocalDisklet.setText(TXID_LIST_FILE, '{}'),
-        this.walletLocalDisklet.setText(TXID_MAP_FILE, '{}')
-      ])
-    }
+    // Then what can fail outside the database, while the history is whole.
+    // The files the import read go too, so they cannot come back --
+    // `walletLocalData.json` most of all, since its query cursors would claim
+    // progress over an empty store:
+    await clearMore()
+    await deleteLegacyFiles(this.legacyDisklet)
 
-    await this.saveWalletLoop()
+    /*
+     * A resync means the chain is the truth again, so the stored copy has
+     * to go, or the next start would load every transaction straight back.
+     *
+     * The view, not the table: it is the only door onto this wallet's own
+     * transactions, and the trigger behind it scopes the delete. The details
+     * go last, because the core puts its own rows back when a resync fails
+     * and cannot do the same for these.
+     */
+    await db.runSql`DELETE FROM ${db.tx_chain}`
+    await db.runSql`DELETE FROM ${db.txDetail}`
   }
 
   // *************************************
@@ -1263,6 +1436,7 @@ export class CurrencyEngine<
   async startEngine(): Promise<void> {
     this.addToLoop('saveWalletLoop', SAVE_DATASTORE_MILLISECONDS)
 
+    this.startRequested = true
     this.engineOn = true
     for (const [, task] of this.tasks) {
       task.start()
@@ -1270,11 +1444,68 @@ export class CurrencyEngine<
   }
 
   async killEngine(): Promise<void> {
+    ++this.killCount
+    this.startRequested = false
     this.engineOn = false
 
     for (const [, task] of this.tasks) {
       task.stop()
     }
+  }
+
+  /**
+   * Stops the engine, runs a task, and starts the engine again, whether or
+   * not the task fails. That includes an engine that is off because its last
+   * start failed. One the core stopped stays stopped, and so does one the
+   * core kills in the meantime, for a pause or a logout.
+   */
+  protected async restartAround(
+    task: () => Promise<void>,
+    kill: () => Promise<void> = async () => await this.killEngine()
+  ): Promise<void> {
+    const { startRequested, killCount } = this
+    const startAgain = async (): Promise<void> => {
+      // The kill below counts for one:
+      if (startRequested && this.killCount - killCount <= 1) {
+        await this.startEngine()
+      }
+    }
+
+    try {
+      await kill()
+      await task()
+    } catch (error: unknown) {
+      // The caller gets the first error, which a failed start must not hide:
+      await startAgain().catch((startError: unknown) => {
+        this.log.error('Could not start the engine again:', startError)
+      })
+      throw error
+    }
+    await startAgain()
+  }
+
+  /**
+   * Waits for the passes a kill left running, which still write what they
+   * find when they finish. A request that hangs holds up a resync no longer
+   * than the limit, and then fails it: the pass would write its old cursor
+   * into the cleared state, and the history before it would never come back.
+   */
+  private async settleTasks(): Promise<void> {
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    const isSettled = await Promise.race([
+      Promise.all(
+        [...this.tasks.values()].map(async task => await task.settled())
+      ).then(() => true),
+      new Promise<boolean>(resolve => {
+        timeout = setTimeout(() => resolve(false), this.settleTimeout)
+      })
+    ])
+    clearTimeout(timeout)
+    if (isSettled) return
+    if (!this.dropsStalePasses) {
+      throw new Error('A sync pass is still running. Try the resync again.')
+    }
+    this.log.warn('A sync pass is still running, so the resync goes on')
   }
 
   async changeUserSettings(userSettings: Object): Promise<void> {
@@ -1453,7 +1684,15 @@ export class CurrencyEngine<
   // called by GUI after sliding to confirm
   async saveTx(edgeTransaction: EdgeTransaction): Promise<void> {
     // add the transaction to disk and fire off callback (alert in GUI)
-    this.addTransaction(edgeTransaction.tokenId, edgeTransaction)
+    this.addTransaction(edgeTransaction.tokenId, {
+      ...edgeTransaction,
+      // The core has saved what the user chose, and puts it back on every
+      // transaction it reads. This engine stores what the chain knows:
+      assetAction: undefined,
+      metadata: undefined,
+      savedAction: undefined,
+      swapData: undefined
+    })
     this.transactionEvents.forEach(txEvent =>
       this.warn(
         `executing back in saveTx and this.transactionsChangedArray is: ${cleanTxLogs(
@@ -1471,13 +1710,13 @@ export class CurrencyEngine<
 
   /** Forgets everything stored, and reads the chain again. */
   async resyncBlockchain(): Promise<void> {
-    try {
-      await this.killEngine()
-      await this.clearBlockchainCache()
-    } finally {
-      // Whatever failed, a wallet that was running keeps running:
-      await this.startEngine()
-    }
+    await this.runRestartQueued(
+      async () =>
+        await this.restartAround(async () => {
+          await this.settleTasks()
+          await this.clearBlockchainCache()
+        })
+    )
   }
 
   async makeSpend(
@@ -1500,4 +1739,25 @@ export class CurrencyEngine<
   ): Promise<EdgeTransaction> {
     throw new Error('not implemented')
   }
+}
+
+/**
+ * True when a report says something about a transaction that the copy already
+ * held does not.
+ */
+function hasTransactionChanged(
+  known: EdgeTransaction,
+  reported: EdgeTransaction
+): boolean {
+  const { otherParams: knownParams = {} } = known
+  const { otherParams: reportedParams = {} } = reported
+  return (
+    known.blockHeight < reported.blockHeight ||
+    (known.blockHeight === 0 && reported.blockHeight < 0) ||
+    (known.blockHeight === reported.blockHeight &&
+      (known.networkFee !== reported.networkFee ||
+        known.nativeAmount !== reported.nativeAmount ||
+        knownParams.lastSeenTime !== reportedParams.lastSeenTime ||
+        known.date !== reported.date))
+  )
 }

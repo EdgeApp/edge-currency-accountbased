@@ -770,6 +770,7 @@ export class XrpEngine extends CurrencyEngine<
   // ****************************************************************************
 
   async startEngine(): Promise<void> {
+    this.startRequested = true
     try {
       await this.tools.connectApi(this.walletId)
     } catch (e: unknown) {
@@ -1162,7 +1163,7 @@ export class XrpEngine extends CurrencyEngine<
             `SUCCESS activateWallet.approve()\n${cleanTxLogs(edgeTransaction)}`
           )
           transactions.push(edgeTransaction)
-          await this.saveTx(edgeTransaction)
+          await wallet.saveTx(edgeTransaction)
         }
         return { transactions }
       },
