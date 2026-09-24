@@ -163,6 +163,8 @@ export class CosmosEngine extends CurrencyEngine<
 > {
   networkInfo: CosmosNetworkInfo
   engineFetch: EdgeFetchFunction
+  /** True while this engine counts as a user of the tools' clients. */
+  private hasClient = false
   accountNumber: number
   sequence: number
   unconfirmedTransactionCache: {
@@ -1166,6 +1168,9 @@ export class CosmosEngine extends CurrencyEngine<
   async startEngine(): Promise<void> {
     this.startRequested = true
     await this.tools.connectClient(this.engineFetch)
+    // The tools count the engines that use their clients, so hold only one:
+    if (this.hasClient) await this.tools.disconnectClient()
+    this.hasClient = true
     this.addToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
     this.addToLoop('queryBlockheight', ACCOUNT_POLL_MILLISECONDS)
     this.addToLoop('queryTransactions', TRANSACTION_POLL_MILLISECONDS)
@@ -1173,7 +1178,10 @@ export class CosmosEngine extends CurrencyEngine<
   }
 
   async killEngine(): Promise<void> {
-    await this.tools.disconnectClient()
+    if (this.hasClient) {
+      this.hasClient = false
+      await this.tools.disconnectClient()
+    }
     await super.killEngine()
   }
 

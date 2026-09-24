@@ -110,7 +110,8 @@ export class RippleTools implements EdgeCurrencyTools {
     // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
     delete this.rippleApiSubscribers[walletId]
     if (Object.keys(this.rippleApiSubscribers).length === 0) {
-      await this.rippleApi.disconnect()
+      // There is no api after a failed connect:
+      if (this.rippleApi != null) await this.rippleApi.disconnect()
       this.rippleApiPromise = new Promise<Client>(resolve => {
         this.rippleApiResolver = resolve
       })
