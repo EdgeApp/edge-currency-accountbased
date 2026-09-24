@@ -689,6 +689,11 @@ export class ZcashEngine extends CurrencyEngine<
     })
   }
 
+  /** A data dump shows this in place of the public key. */
+  protected getDumpPublicKey(): string {
+    return '***'
+  }
+
   async clearBlockchainCache(): Promise<void> {
     await super.clearBlockchainCache()
   }

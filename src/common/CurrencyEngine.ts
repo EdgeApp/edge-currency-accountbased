@@ -1598,13 +1598,23 @@ export class CurrencyEngine<
     return false
   }
 
+  /**
+   * What a data dump shows for the public key. An engine can mask it.
+   */
+  protected getDumpPublicKey(): string {
+    return this.walletLocalData.publicKey
+  }
+
   async dumpData(): Promise<EdgeDataDump> {
     const dataDump: EdgeDataDump = {
       walletId: this.walletId.split(' - ')[0],
       walletType: this.walletInfo.type,
       data: {
         pluginType: { pluginId: this.currencyInfo.pluginId },
-        walletLocalData: this.walletLocalData
+        walletLocalData: {
+          ...this.walletLocalData,
+          publicKey: this.getDumpPublicKey()
+        }
       }
     }
     return dataDump
