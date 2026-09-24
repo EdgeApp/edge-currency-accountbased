@@ -35,18 +35,21 @@ export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
   fetchTokenBalances = null
   subscribeAddressSync = null
 
-  currentScan: Promise<EthereumNetworkUpdate> | undefined
+  currentScan:
+    | { killCount: number; update: Promise<EthereumNetworkUpdate> }
+    | undefined
 
   fetchTxs = async (params: GetTxsParams): Promise<EthereumNetworkUpdate> => {
+    const { killCount } = this.ethEngine
+    // We shouldn't start scanning if scanning is already happening. One from
+    // before the engine was last stopped reports nothing, so it doesn't count:
+    const scan =
+      this.currentScan?.killCount === killCount
+        ? this.currentScan
+        : { killCount, update: this.checkTransactions(params) }
+    this.currentScan = scan
     try {
-      // We shouldn't start scanning if scanning is already happening:
-      if (this.currentScan != null) {
-        return await this.currentScan
-      }
-
-      this.currentScan = this.checkTransactions(params)
-      const update = await this.currentScan
-      return update
+      return await scan.update
     } catch (error) {
       this.logError(
         'FilfoxAdapter fetchTxs failed',
@@ -54,7 +57,7 @@ export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
       )
       throw error
     } finally {
-      this.currentScan = undefined
+      if (this.currentScan === scan) this.currentScan = undefined
     }
   }
 
@@ -62,6 +65,7 @@ export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
     params: GetTxsParams
   ): Promise<EthereumNetworkUpdate> {
     const { startBlock, tokenId } = params
+    const { killCount } = this.ethEngine
     const { publicAddress: addressString } =
       await this.ethEngine.getFreshAddress()
 
@@ -77,6 +81,9 @@ export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
       progress: number
       tokenId: EdgeTokenId
     }): void => {
+      // A resync has cleared what this scan continues from:
+      if (killCount !== this.ethEngine.killCount) return
+
       if (tx != null) {
         this.ethEngine.addTransaction(tokenId, tx)
         this.onUpdateTransactions()
@@ -98,7 +105,7 @@ export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
 
     const scanners = [
       // Scan native FIL transactions
-      this.scanTransactionsFromFilfox(addressString, event =>
+      this.scanTransactionsFromFilfox(addressString, killCount, event =>
         handleScan({
           ...event,
           tokenId: null
@@ -108,6 +115,7 @@ export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
       this.scanTokenTransactionsFromFilfox(
         addressString,
         startBlock,
+        killCount,
         handleScan
       )
     ]
@@ -115,13 +123,16 @@ export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
     // Run scanners:
     await Promise.all(scanners)
 
-    // Save the network height to be leveraged in the next scan
-    this.ethEngine.walletLocalData.lastAddressQueryHeight =
-      this.ethEngine.walletLocalData.blockHeight
-    this.ethEngine.walletLocalDataDirty = true
+    // A stopped scan is incomplete, so it leaves the query height alone:
+    if (killCount === this.ethEngine.killCount) {
+      // Save the network height to be leveraged in the next scan
+      this.ethEngine.walletLocalData.lastAddressQueryHeight =
+        this.ethEngine.walletLocalData.blockHeight
+      this.ethEngine.walletLocalDataDirty = true
 
-    // Make sure the sync progress is 100% for main currency
-    this.ethEngine.syncTracker.updateHistoryRatio(null, 1)
+      // Make sure the sync progress is 100% for main currency
+      this.ethEngine.syncTracker.updateHistoryRatio(null, 1)
+    }
 
     return {
       tokenTxs: new Map([
@@ -150,6 +161,7 @@ export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
   private async scanTokenTransactionsFromFilfox(
     addressString: string,
     startBlock: number,
+    killCount: number,
     onScan: (event: {
       tx: EdgeTransaction | undefined
       progress: number
@@ -200,8 +212,8 @@ export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
         // Process token transfers
         const tokenTransfers = tokenTransfersResponse.transfers
         for (let i = tokenTransfers.length - 1; i >= 0; i--) {
-          // Exit early if the engine has been stopped
-          if (!this.ethEngine.engineOn) return
+          // Exit early if the engine has been stopped since the scan began
+          if (killCount !== this.ethEngine.killCount) return
 
           const tokenTransfer = tokenTransfers[i]
 
@@ -271,6 +283,7 @@ export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
 
   private async scanTransactionsFromFilfox(
     addressString: string,
+    killCount: number,
     onScan: (event: {
       tx: EdgeTransaction | undefined
       progress: number
@@ -339,8 +352,8 @@ export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
 
       // Loop through transfers in reverse
       for (let i = transfers.length - 1; i >= 0; i--) {
-        // Exit early if the engine has been stopped
-        if (!this.ethEngine.engineOn) return
+        // Exit early if the engine has been stopped since the scan began
+        if (killCount !== this.ethEngine.killCount) return
 
         const transfer = transfers[i]
 

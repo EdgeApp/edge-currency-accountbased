@@ -187,6 +187,9 @@ export class EthereumNetwork {
     'connected' | 'disconnected'
   > = new Map()
 
+  /** Why the last history load for a partial update failed. */
+  private lastPartialLoadError: string | undefined
+
   constructor(ethEngine: EthereumEngine) {
     this.ethEngine = ethEngine
     this.ethNeeds = {
@@ -353,6 +356,7 @@ export class EthereumNetwork {
   }
 
   acquireTxs = async (tokenId: EdgeTokenId): Promise<void> => {
+    const { killCount } = this.ethEngine
     const safeTokenId = tokenId ?? ''
     const lastTransactionQueryHeight =
       this.ethEngine.walletLocalData.lastTransactionQueryHeight[safeTokenId] ??
@@ -398,6 +402,9 @@ export class EthereumNetwork {
 
     const update = await this.check('fetchTxs', params)
     if (tokenId == null) await this.mergeInternalTxs(update, params)
+    // A resync has cleared the history this pass continues from, so its rows
+    // and its query height would leave a gap:
+    if (killCount !== this.ethEngine.killCount) return
     return this.processEthereumNetworkUpdate(update)
   }
 
@@ -588,21 +595,9 @@ export class EthereumNetwork {
         const safeTokenId = tokenId ?? ''
         highestTxBlockHeight = Math.max(highestTxBlockHeight, tuple.blockHeight)
         if (tuple.partial === true) {
-          // External-only rows: a known confirmed transaction may already
-          // carry an internal component these rows lack, so leave it alone.
-          // The asset is not reported as synced either; that waits for a
-          // pass whose internal source answered.
-          for (const tx of tuple.edgeTransactions) {
-            const index =
-              this.ethEngine.txIdMap[safeTokenId]?.[normalizeAddress(tx.txid)]
-            const known =
-              index == null
-                ? undefined
-                : this.ethEngine.transactionList[safeTokenId]?.[index]
-            if (known == null || known.blockHeight === 0) {
-              this.ethEngine.addTransaction(tokenId, tx)
-            }
-          }
+          // The asset is not reported as synced; that waits for a pass whose
+          // internal source answered.
+          this.addPartialTransactions(tokenId, tuple.edgeTransactions)
           continue
         }
         syncedTokenIds.push(tokenId)
@@ -642,9 +637,9 @@ export class EthereumNetwork {
             const hasTxidBeenProcessed = [...tokenTxs.keys()].some(tokenId => {
               const safeTokenId = tokenId ?? ''
               const txIndex =
-                this.ethEngine.txIdMap[safeTokenId][txidNormal] ?? -1
+                this.ethEngine.txIdMap[safeTokenId]?.[txidNormal] ?? -1
               const edgeTx =
-                this.ethEngine.transactionList[safeTokenId][txIndex]
+                this.ethEngine.transactionList[safeTokenId]?.[txIndex]
               return edgeTx?.blockHeight > 0
             })
             return !hasTxidBeenProcessed
@@ -659,6 +654,58 @@ export class EthereumNetwork {
     }
 
     this.ethEngine.sendTransactionEvents()
+  }
+
+  /**
+   * Adds external-only rows. A known confirmed transaction may already carry
+   * an internal component these rows lack, so it is left alone, and that
+   * takes the whole history to tell.
+   */
+  private addPartialTransactions(
+    tokenId: EdgeTokenId,
+    transactions: EdgeTransaction[]
+  ): void {
+    if (transactions.length === 0) return
+    if (!this.ethEngine.transactionsLoaded) {
+      const { killCount } = this.ethEngine
+      this.ethEngine
+        .loadTransactions()
+        .then(
+          () => {
+            this.lastPartialLoadError = undefined
+            if (killCount !== this.ethEngine.killCount) return
+            this.addPartialTransactions(tokenId, transactions)
+            this.ethEngine.sendTransactionEvents()
+          },
+          (error: unknown) => {
+            // Every poll tries again, so a lasting cause is logged once:
+            const cause = String(error)
+            if (cause === this.lastPartialLoadError) return
+            this.lastPartialLoadError = cause
+            this.ethEngine.log.error(
+              'Could not load the history for a partial update:',
+              error
+            )
+          }
+        )
+        .catch((error: unknown) => {
+          this.ethEngine.log.error('Could not add a partial update:', error)
+        })
+      return
+    }
+
+    const safeTokenId = tokenId ?? ''
+    for (const tx of transactions) {
+      const index =
+        this.ethEngine.txIdMap[safeTokenId]?.[normalizeAddress(tx.txid)]
+      const known =
+        index == null
+          ? undefined
+          : this.ethEngine.transactionList[safeTokenId]?.[index]
+      if (known == null || known.blockHeight === 0) {
+        this.ethEngine.addTransaction(tokenId, tx)
+      }
+    }
   }
 
   buildNetworkAdapters(settings: EthereumNetworkInfo): NetworkAdapter[] {

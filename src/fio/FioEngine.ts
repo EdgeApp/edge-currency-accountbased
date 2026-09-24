@@ -1776,11 +1776,12 @@ export class FioEngine extends CurrencyEngine<
     // has no FIO balance or txs, until FIO fixes their chain
     // TODO: Remove once FIO fixes their chain
     const balance = await this.getBalance({ tokenId: null })
-    const tpid =
-      lte(balance, '0') &&
-      !this.transactionList[''].some(tx => gt(tx.nativeAmount, '0'))
-        ? undefined
-        : this.tpid
+    let { tpid }: { tpid?: string } = this
+    if (lte(balance, '0')) {
+      await this.loadTransactions()
+      const history = this.transactionList[''] ?? []
+      if (!history.some(tx => gt(tx.nativeAmount, '0'))) tpid = undefined
+    }
 
     const rawTx = await transactions.createRawTransaction({
       action: txParams.action as Action,
