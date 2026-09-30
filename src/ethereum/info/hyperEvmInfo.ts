@@ -119,6 +119,8 @@ const networkFees: EthereumFees = {
 
 const networkInfo: EthereumNetworkInfo = {
   addressQueryLookbackBlocks: 300, // 5 minutes
+  // HyperCore accounts share their keys and address with HyperEVM:
+  extraSplittableTypes: ['wallet:hypercore'],
   networkAdapterConfigs: [
     {
       type: 'rpc',

@@ -377,7 +377,8 @@ export class EthereumTools implements EdgeCurrencyTools {
   }
 
   getSplittableTypes(walletInfo: EdgeWalletInfo): string[] {
-    return Object.keys(ethereumPlugins).map(plugin => `wallet:${plugin}`)
+    const types = Object.keys(ethereumPlugins).map(plugin => `wallet:${plugin}`)
+    return [...types, ...(this.networkInfo.extraSplittableTypes ?? [])]
   }
 
   async getTokenDetails(

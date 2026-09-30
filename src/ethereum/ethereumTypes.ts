@@ -103,6 +103,8 @@ export interface DecoyAddressConfig {
 
 export interface EthereumNetworkInfo {
   addressQueryLookbackBlocks: number
+  /** Wallet types outside this plugin that share its keys and address. */
+  extraSplittableTypes?: string[]
   networkAdapterConfigs: NetworkAdapterConfig[]
   feeUpdateFrequencyMs?: number
   chainParams: ChainParams
