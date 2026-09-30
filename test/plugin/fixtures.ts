@@ -742,6 +742,125 @@ export default [
     }
   },
   {
+    pluginId: 'hypercore',
+    WALLET_TYPE: 'wallet:hypercore',
+    'Test Currency code': 'HYPE',
+    key: [
+      39, 190, 34, 129, 208, 32, 145, 88, 191, 217, 226, 98, 183, 16, 52, 150,
+      52, 53, 31, 137, 164, 40, 236, 146, 128, 107, 129, 59, 192, 240, 40, 238
+    ],
+    mnemonic:
+      'room soda device label bicycle hill fork nest lion knee purpose hen',
+    // Derived from the private key that `key` creates, not from `mnemonic`:
+    xpub: '0x80bda9d8eD6F814Aa433a2FF9D8Aa844481Bdc3C',
+    key_length: 64,
+    'invalid key name': {
+      type: 'wallet:hypercore',
+      keys: { hypercoreKeyz: '12345678abcd' }
+    },
+    'invalid wallet type': {
+      type: 'shitcoin',
+      keys: { hypercoreKey: '12345678abcd' }
+    },
+    parseUri: {
+      'address only': [
+        '0x04b6b3bcbc16a5fb6a20301d650f8def513122a8',
+        '0x04b6B3BcBC16A5fB6A20301D650f8DeF513122a8'
+      ],
+      'checksum address only': [
+        '0x3C40cbb7F82A7E1bc83C4E3E98590b19e0e1bf07',
+        '0x3C40cbb7F82A7E1bc83C4E3E98590b19e0e1bf07'
+      ],
+      'invalid address': [
+        '0x466d506cd7fbcd29a06015da03f0de814df050ez',
+        '0466d506cd7fbcd29a06015da03f0de814df050ee',
+        '0x466d506cd7fbcd29a06015da03f0de814df050ee1'
+      ],
+      'uri address': [
+        'hypercore:0x04b6b3bcbc16a5fb6a20301d650f8def513122a8',
+        '0x04b6B3BcBC16A5fB6A20301D650f8DeF513122a8'
+      ],
+      'uri address with amount': [
+        'hypercore:0x04b6b3bcbc16a5fb6a20301d650f8def513122a8?amount=12345.6789',
+        '0x04b6B3BcBC16A5fB6A20301D650f8DeF513122a8',
+        '1234567890000',
+        'HYPE'
+      ],
+      'uri address with unique identifier': [
+        'hypercore:0x04b6b3bcbc16a5fb6a20301d650f8def513122a8?dt=123456789',
+        '0x04b6B3BcBC16A5fB6A20301D650f8DeF513122a8',
+        'HYPE'
+      ],
+      'uri address with unique identifier and without network prefix': [
+        '0x04b6b3bcbc16a5fb6a20301d650f8def513122a8?dt=123456789',
+        '0x04b6B3BcBC16A5fB6A20301D650f8DeF513122a8',
+        'HYPE'
+      ],
+      'uri address with amount & label': [
+        'hypercore:0x04b6b3bcbc16a5fb6a20301d650f8def513122a8?amount=1234.56789&label=Johnny%20Ripple',
+        '0x04b6B3BcBC16A5fB6A20301D650f8DeF513122a8',
+        '123456789000',
+        'HYPE',
+        'Johnny Ripple'
+      ],
+      'uri address with amount, label & message': [
+        'hypercore:0x04b6b3bcbc16a5fb6a20301d650f8def513122a8?amount=1234.56789&label=Johnny%20Ripple&message=Hello%20World,%20I%20miss%20you%20!',
+        '0x04b6B3BcBC16A5fB6A20301D650f8DeF513122a8',
+        '123456789000',
+        'HYPE',
+        'Johnny Ripple',
+        'Hello World, I miss you !'
+      ],
+      'uri address with unsupported param': [
+        'hypercore:0x04b6b3bcbc16a5fb6a20301d650f8def513122a8?unsupported=helloworld&amount=12345.6789',
+        '0x04b6B3BcBC16A5fB6A20301D650f8DeF513122a8',
+        '1234567890000',
+        'HYPE'
+      ]
+    },
+    encodeUri: {
+      'address only': [
+        { publicAddress: '0x04b6b3bcbc16a5fb6a20301d650f8def513122a8' },
+        '0x04b6b3bcbc16a5fb6a20301d650f8def513122a8'
+      ],
+      'weird address': [
+        { publicAddress: '0x04b6b3bcbc16a5fb6a20301d650f8def513122a8' },
+        '0x04b6b3bcbc16a5fb6a20301d650f8def513122a8'
+      ],
+      'invalid address': [
+        { publicAddress: '0x04b6b3bcbc16a5fb6a20301d650f8def513122az' },
+        { publicAddress: '04b6b3bcbc16a5fb6a20301d650f8def513122a8a' },
+        { publicAddress: '0x04b6b3bcbc16a5fb6a20301d650f8def513122a8a' }
+      ],
+      'address & amount': [
+        {
+          publicAddress: '0x04b6b3bcbc16a5fb6a20301d650f8def513122a8',
+          nativeAmount: '12345678'
+        },
+        'hypercore:0x04b6b3bcbc16a5fb6a20301d650f8def513122a8?amount=0.12345678'
+      ],
+      'address, amount, and label': [
+        {
+          publicAddress: '0x04b6b3bcbc16a5fb6a20301d650f8def513122a8',
+          nativeAmount: '12300',
+          currencyCode: 'HYPE',
+          label: 'Johnny Hype'
+        },
+        'hypercore:0x04b6b3bcbc16a5fb6a20301d650f8def513122a8?amount=0.000123&label=Johnny%20Hype'
+      ],
+      'address, amount, label, & message': [
+        {
+          publicAddress: '0x04b6b3bcbc16a5fb6a20301d650f8def513122a8',
+          nativeAmount: '12300',
+          currencyCode: 'HYPE',
+          label: 'Johnny Hype',
+          message: 'Hello World, I miss you !'
+        },
+        'hypercore:0x04b6b3bcbc16a5fb6a20301d650f8def513122a8?amount=0.000123&label=Johnny%20Hype&message=Hello%20World,%20I%20miss%20you%20!'
+      ]
+    }
+  },
+  {
     pluginId: 'rsk',
     WALLET_TYPE: 'wallet:rsk',
     'Test Currency code': 'RBTC',

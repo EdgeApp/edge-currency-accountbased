@@ -17,6 +17,7 @@ import EthereumUtil from 'ethereumjs-util'
 import hdKey from 'ethereumjs-wallet/hdkey'
 import { ethers } from 'ethers'
 
+import { evmMnemonicToHex } from '../common/evmMnemonic'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { asMaybeContractLocation, validateToken } from '../common/tokenHelpers'
 import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
@@ -159,13 +160,7 @@ export class EthereumTools implements EdgeCurrencyTools {
   }
 
   async _mnemonicToHex(mnemonic: string): Promise<string> {
-    const { hdPathCoinType } = this.networkInfo
-    const hdwallet = hdKey.fromMasterSeed(mnemonicToSeedSync(mnemonic))
-    const walletHdpath = `m/44'/${hdPathCoinType}'/0'/0`
-    const walletPathDerivation = hdwallet.derivePath(`${walletHdpath}/0`)
-    const wallet = walletPathDerivation.getWallet()
-    const privKey = wallet.getPrivateKeyString().replace(/^0x/, '')
-    return privKey
+    return evmMnemonicToHex(mnemonic, this.networkInfo.hdPathCoinType)
   }
 
   async parseUri(
