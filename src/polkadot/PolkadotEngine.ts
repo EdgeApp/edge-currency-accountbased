@@ -67,6 +67,9 @@ const TRANSACTION_POLL_MILLISECONDS = getRandomDelayMs(20000)
 const SUBSCAN_RETRY_LIMIT = 3
 const SUBSCAN_RETRY_MILLISECONDS = 1000
 
+/** How many transfers older versions asked Subscan for in one page. */
+const NEWEST_FIRST_PAGE_SIZE = 100
+
 export class PolkadotEngine extends CurrencyEngine<
   PolkadotTools,
   SafePolkadotWalletInfo,
@@ -81,6 +84,9 @@ export class PolkadotEngine extends CurrencyEngine<
   lightMode: boolean
   nonce: number
   private readonly queryTxMutex = makeMutex()
+
+  /** Subscan's count includes transfers that no longer fit in the list. */
+  protected keepsNewestTransactions = true
 
   constructor(
     env: PluginEnvironment<PolkadotNetworkInfo>,
@@ -473,6 +479,8 @@ export class PolkadotEngine extends CurrencyEngine<
 
   async queryTransactions(): Promise<void> {
     return await this.queryTxMutex(async () => {
+      this.upgradeTransferCounts()
+
       // The last subscan url in the array will be the active one where the transactions can be appropriately compared to the network blockheight.
       // Legacy chains have different heights and their transactions will be marked confirmed
 
@@ -512,11 +520,29 @@ export class PolkadotEngine extends CurrencyEngine<
     })
   }
 
+  /**
+   * Forgets transfer counts that an older version may have gotten wrong.
+   *
+   * Older versions read pages newest first, and skipped pages based on the
+   * count. Past the first page this could miss transfers but count them
+   * anyway, so read those histories again. Smaller counts are correct.
+   */
+  private upgradeTransferCounts(): void {
+    if (this.otherData.countsOldestFirst) return
+    const counts = Object.values(this.otherData.subscanUrlMap)
+    if (counts.some(({ txCount }) => txCount >= NEWEST_FIRST_PAGE_SIZE)) {
+      this.otherData.subscanUrlMap = {}
+    }
+    this.otherData.countsOldestFirst = true
+    this.walletLocalDataDirty = true
+  }
+
   async queryTransactionsInner(
     subscanBaseUrl: string,
     isActiveChain: boolean
   ): Promise<void> {
-    // Skip pages we don't need
+    // Pages run oldest first, so new transfers land at the end and a pass
+    // resumes at the page holding the first transfer it has not seen:
     let page = Math.floor(
       this.otherData.subscanUrlMap[subscanBaseUrl].txCount /
         this.networkInfo.subscanQueryLimit
@@ -527,7 +553,8 @@ export class PolkadotEngine extends CurrencyEngine<
       const payload = {
         row: this.networkInfo.subscanQueryLimit,
         page,
-        address: this.walletInfo.keys.publicKey
+        address: this.walletInfo.keys.publicKey,
+        order: 'asc'
       }
 
       let count = 0
@@ -550,19 +577,21 @@ export class PolkadotEngine extends CurrencyEngine<
       }
       retries = 0
 
-      // count is the total number of transactions ever for an account
-      // If we've already seen all the transfers we don't need to bother processing or page through older ones
+      // count is the total number of transactions ever for an account.
+      // If we've already seen all of them, there is nothing new to process:
       if (count === this.otherData.subscanUrlMap[subscanBaseUrl].txCount) break
+      if (transfers.length === 0) break
 
-      // Process txs (newest first)
+      // Process txs (oldest first)
       transfers.forEach(tx => {
         if (tx == null) return
         this.processPolkadotTransaction(tx, isActiveChain)
       })
 
-      // If we haven't reached the end, Update local txCount and progress and then query the next page
+      // Save our place, so an interrupted pass resumes after this page:
       this.otherData.subscanUrlMap[subscanBaseUrl].txCount =
         page * this.networkInfo.subscanQueryLimit + transfers.length
+      this.walletLocalDataDirty = true
 
       // Only update txCount and progress for the current chain
       if (isActiveChain) {
@@ -577,6 +606,7 @@ export class PolkadotEngine extends CurrencyEngine<
         )
       }
 
+      if (this.otherData.subscanUrlMap[subscanBaseUrl].txCount >= count) break
       page++
     }
   }

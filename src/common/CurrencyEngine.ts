@@ -52,6 +52,7 @@ import {
 import { validateMemos } from './validateMemos'
 
 const SAVE_DATASTORE_MILLISECONDS = 10000
+/** The most transactions an engine keeps per token. */
 const MAX_TRANSACTIONS = 2500
 const DROPPED_TX_TIME_GAP = 3600 * 24 // 1 Day
 
@@ -103,6 +104,10 @@ export class CurrencyEngine<
   currencyInfo: EdgeCurrencyInfo
   currentSettings: any
   private readonly tasks = new Map<string, PeriodicTask>()
+
+  /** What to do with a full list: drop its oldest entry, or the new one. */
+  protected keepsNewestTransactions = false
+
   walletId: string
   log: EdgeLog
   warn: (message: string, e?: Error) => void
@@ -559,7 +564,14 @@ export class CurrencyEngine<
       if (typeof this.transactionList[safeTokenId] === 'undefined') {
         this.transactionList[safeTokenId] = []
       } else if (this.transactionList[safeTokenId].length >= MAX_TRANSACTIONS) {
-        return
+        if (!this.keepsNewestTransactions) return
+        // The list is sorted newest first:
+        const transactions = this.transactionList[safeTokenId]
+        const oldest = transactions[transactions.length - 1]
+        if (edgeTransaction.date <= oldest.date) return
+        transactions.pop()
+        // The sort below fills this in again:
+        this.txIdMap[safeTokenId] = {}
       }
       // add transaction to list of tx's, and array of changed transactions
       this.transactionList[safeTokenId].push(edgeTransaction)

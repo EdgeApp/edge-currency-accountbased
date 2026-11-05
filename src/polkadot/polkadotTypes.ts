@@ -29,6 +29,9 @@ export interface PolkadotNetworkInfo {
 }
 
 export const asPolkadotWalletOtherData = asObject({
+  // True once `subscanUrlMap` counts transfers from the oldest one.
+  // Older versions counted from the newest:
+  countsOldestFirst: asMaybe(asBoolean, false),
   subscanUrlMap: asMaybe<Record<string, { txCount: number }>>(
     asObject(
       asMaybe(
