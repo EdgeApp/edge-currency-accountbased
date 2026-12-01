@@ -3,3 +3,5 @@
 /coverage/
 /lib/
 /scripts/cosmos-ts-protos/tmp/
+# Typed by @mason/types, which is not on npm:
+/Masonfile.*
