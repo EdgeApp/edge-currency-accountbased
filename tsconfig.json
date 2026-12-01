@@ -11,5 +11,5 @@
 
     "strict": true
   },
-  "exclude": ["lib", "bin", "scripts/cosmos-ts-protos/tmp"]
+  "exclude": ["Masonfile.ts", "Masonfile.test.ts", "lib", "bin", "scripts/cosmos-ts-protos/tmp"]
 }
