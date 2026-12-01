@@ -55,7 +55,7 @@
     "precommit": "lint-staged && npm-run-all types test",
     "prepare": "husky install && patch-package && npm-run-all clean node types webpack",
     "start": "webpack serve",
-    "test": "nyc mocha",
+    "test": "nyc mocha && node -r sucrase/register --test Masonfile.test.ts",
     "nettest": "nyc mocha --config .nettest.mocharc.json",
     "types": "tsc",
     "webpack": "webpack && cp -r android/src/main/assets/edge-currency-accountbased dist",
