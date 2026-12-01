@@ -18,7 +18,6 @@ import { asAny, asWalletInfo } from '../common/types'
 export interface CardanoNetworkInfo {
   networkId: number
   koiosServer: string
-  blockfrostServer: string
   maestroServer: string
 }
 
@@ -285,7 +284,6 @@ export type EpochParams = ReturnType<typeof asKoiosNetworkParameters>
 
 export const asCardanoInitOptions = asObject({
   koiosApiKey: asOptional(asString),
-  blockfrostProjectId: asOptional(asString),
   maestroApiKey: asOptional(asString)
 })
 export type CardanoInitOptions = ReturnType<typeof asCardanoInitOptions>
@@ -296,7 +294,6 @@ export type CardanoInitOptions = ReturnType<typeof asCardanoInitOptions>
 
 export const asCardanoInfoPayload = asObject({
   koiosServer: asOptional(asString),
-  blockfrostServer: asOptional(asString),
   maestroServer: asOptional(asString)
 })
 export type CardanoInfoPayload = ReturnType<typeof asCardanoInfoPayload>

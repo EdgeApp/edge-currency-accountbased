@@ -165,21 +165,6 @@ export class CardanoEngine extends CurrencyEngine<
         )
       )
     }
-    const blockfrost = async (): Promise<string> => {
-      if (this.initOptions.blockfrostProjectId == null) {
-        throw new Error('Missing blockfrostProjectId')
-      }
-      const headers = {
-        project_id: `${this.initOptions.blockfrostProjectId}`
-      }
-      return asJSON(asString)(
-        await broadcast(
-          'Blockfrost',
-          `${this.networkInfo.blockfrostServer}/api/v0/tx/submit`,
-          headers
-        )
-      )
-    }
     const maestro = async (): Promise<string> => {
       if (this.initOptions.maestroApiKey == null) {
         throw new Error('Missing maestroApiKey')
@@ -195,7 +180,7 @@ export class CardanoEngine extends CurrencyEngine<
     }
 
     return await formatAggregateError(
-      promiseAny([blockfrost(), koios(), maestro()]),
+      promiseAny([koios(), maestro()]),
       'Broadcast failed:'
     )
   }
