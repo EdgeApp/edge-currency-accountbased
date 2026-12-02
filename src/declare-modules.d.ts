@@ -78,6 +78,10 @@ declare module 'tronweb' {
       pkToAddress: (privateKey: string) => string
       signTransaction: (privateKey: string, transaction: any) => any
     }
+    message: {
+      /** TIP-191 message signature (TronLink's signMessageV2), 0x-prefixed hex */
+      signMessage: (message: string | Uint8Array, privateKey: string) => string
+    }
     transaction: {
       txJsonToPb: (contractJson: any) => any
       txPbToTxID: (transaction: any) => string

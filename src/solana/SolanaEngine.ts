@@ -27,11 +27,13 @@ import {
   VersionedTransactionResponse
 } from '@solana/web3.js'
 import { add, eq, gt, gte, lt, max, mul, sub } from 'biggystring'
+import bs58 from 'bs58'
 import { asMaybe, asNumber, asObject } from 'cleaners'
 import {
   EdgeCurrencyEngine,
   EdgeCurrencyEngineOptions,
   EdgeFetchFunction,
+  EdgeSignMessageOptions,
   EdgeSpendInfo,
   EdgeTokenId,
   EdgeTransaction,
@@ -41,6 +43,7 @@ import {
   NoAmountSpecifiedError
 } from 'edge-core-js/types'
 import { base16, base64 } from 'rfc4648'
+import nacl from 'tweetnacl'
 
 import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
@@ -52,6 +55,7 @@ import {
   promiseAny,
   timeout
 } from '../common/promiseUtils'
+import { asSignableText, checkSignAddress } from '../common/signMessage'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import { MakeTxParams } from '../common/types'
 import { cache, cleanTxLogs, getOtherParams, snooze } from '../common/utils'
@@ -1090,6 +1094,28 @@ export class SolanaEngine extends CurrencyEngine<
     }
 
     return edgeTransaction
+  }
+
+  /**
+   * Signs a text message with the wallet's key, as wallet apps' Solana
+   * `signMessage` does: a detached ed25519 signature over the bytes, in
+   * base58. ed25519 has no domain separation, so only readable text is
+   * signed, which no transaction message can be (see `asSignableText`).
+   */
+  async signBytes(
+    bytes: Uint8Array,
+    privateKeys: JsonObject,
+    opts: EdgeSignMessageOptions
+  ): Promise<string> {
+    checkSignAddress(opts, this.base58PublicKey, 'Solana')
+    asSignableText(bytes)
+    const solanaPrivateKeys = asSolanaPrivateKeys(this.currencyInfo.pluginId)(
+      privateKeys
+    )
+    const keypair = Keypair.fromSecretKey(
+      base16.parse(solanaPrivateKeys.privateKey)
+    )
+    return bs58.encode(nacl.sign.detached(bytes, keypair.secretKey))
   }
 
   async signTx(

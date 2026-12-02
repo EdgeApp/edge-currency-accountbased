@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- added: (Solana) `signBytes`, which signs readable text as a base58 ed25519 signature, as Solana wallet apps' `signMessage` does. It refuses anything else, since an ed25519 signature over a transaction message's bytes would authorize that transaction
+- added: (Tron) `signBytes`, which signs bytes as a TIP-191 message signature, as TronLink's `signMessageV2` does
+
 ## 4.109.0 (2026-12-14)
 
 - changed: (Cardano) Remove Blockfrost from transaction broadcasts, since the service is shutting down
