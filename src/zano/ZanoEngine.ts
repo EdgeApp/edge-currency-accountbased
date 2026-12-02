@@ -5,6 +5,7 @@ import {
   EdgeCurrencyEngineOptions,
   EdgeEnginePrivateKeyOptions,
   EdgeMemo,
+  EdgeSignMessageOptions,
   EdgeSpendInfo,
   EdgeSpendTarget,
   EdgeTokenId,
@@ -28,6 +29,7 @@ import {
   LifecycleManager,
   makeLifecycleManager
 } from '../common/lifecycleManager'
+import { checkSignAddress } from '../common/signMessage'
 import { MakeTxParams } from '../common/types'
 import { cleanTxLogs, safeParseInt } from '../common/utils'
 import {
@@ -1031,6 +1033,34 @@ export class ZanoEngine extends CurrencyEngine<
     }
 
     return edgeTransaction
+  }
+
+  /**
+   * Signs bytes with the wallet's spend key, through the wallet RPC
+   * `sign_message`: 128 hex characters that verify against the spend public
+   * key in the wallet's address. The native wallet signs a hash of the bytes
+   * under its own domain tag (Zano's v2 signature format), so the signature
+   * can't stand in for an alias update or any other spend-key signature, and
+   * any bytes can be signed.
+   */
+  async signBytes(
+    bytes: Uint8Array,
+    privateKeys: JsonObject,
+    opts: EdgeSignMessageOptions
+  ): Promise<string> {
+    checkSignAddress(opts, this.walletLocalData.publicKey, 'Zano')
+
+    // The native wallet holds the key, and it waits for the keys to start:
+    if (this.sendKeysToNative != null) {
+      this.sendKeysToNative(
+        asZanoPrivateKeys(this.currencyInfo.pluginId)(privateKeys)
+      )
+    }
+    const nativeId = await this.nativeId.get()
+    if (nativeId == null) throw new Error('Wallet is not running')
+
+    const { sig } = await this.tools.zano.signBytes(nativeId, bytes)
+    return sig
   }
 
   async signTx(
