@@ -24,7 +24,7 @@ import { asSafeCommonWalletInfo } from '../common/types'
 import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
 import { getLegacyDenomination, mergeDeeply } from '../common/utils'
 import { fetchDrpc as fetchDrpcRequest } from './tonDrpc'
-import { getTonKeyPair } from './tonKeys'
+import { getTonDisplayPhrase, getTonKeyPair, getTonPrivateKey } from './tonKeys'
 import {
   asTonInitOptions,
   asTonPrivateKeys,
@@ -121,7 +121,12 @@ export class TonTools implements EdgeCurrencyTools {
   ): Promise<string> {
     const { pluginId } = this.currencyInfo
     const keys = asTonPrivateKeys(pluginId)(privateWalletInfo.keys)
-    return `${keys.mnemonic}\n\nVersion: ${keys.walletContract}`
+    const privateKey = await getTonPrivateKey(keys)
+    const details = `Private Key:\n${privateKey}\n\nVersion:\n${keys.walletContract}`
+
+    const phrase = await getTonDisplayPhrase(keys)
+    if (phrase == null) return details
+    return `Seed Phrase:\n${phrase}\n\n${details}`
   }
 
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {

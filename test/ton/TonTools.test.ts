@@ -1,29 +1,31 @@
+import { keyPairFromSeed } from '@ton/crypto'
 import { WalletContractV5R1 } from '@ton/ton'
 import { assert } from 'chai'
 import { makeFakeIo } from 'edge-core-js'
-import {
-  EdgeCurrencyTools,
-  EdgeWalletInfo,
-  JsonObject
-} from 'edge-core-js/types'
+import { EdgeWalletInfo, JsonObject } from 'edge-core-js/types'
 import { describe, it } from 'mocha'
 import { base16 } from 'rfc4648'
 
 import { ton } from '../../src/ton/tonInfo'
+import { TonTools } from '../../src/ton/TonTools'
 import { fakeLog } from '../fake/fakeLog'
 
 // A BIP39 phrase, like every phrase Edge created before TON-native phrases.
 // TON's own check rejects it:
 const bip39Phrase = `${'abandon '.repeat(23)}art`
+const bip39PhraseTonKey =
+  '88965e4e6f686bad4be63761f4d8fa1cc682bccf11f8382bd281304d07b76edc'
 
 // A TON-native phrase from MyTonWallet's compatibility vectors,
-// with the key MyTonWallet derives from it:
+// with the keys MyTonWallet derives from it:
 const tonPhrase =
   'this solve pencil path magnet sea extra input kangaroo economy home define spoil anger arctic document van display devote monitor wedding exile jewel cause'
+const tonPhraseKey =
+  'e99b542a1216dc62d840855cdc0dd69b5bf86be836fe9426d7fae11f25bf0cf3'
 const tonPhrasePublicKey =
   'b6b02c67c0b8daeec37a26fa6e6d653e35aef662545524f8dfacd2989ffb3d7a'
 
-async function makeTools(): Promise<EdgeCurrencyTools> {
+async function makeTools(): Promise<TonTools> {
   const io = makeFakeIo()
   const plugin = ton({
     initOptions: {},
@@ -33,7 +35,7 @@ async function makeTools(): Promise<EdgeCurrencyTools> {
     pluginDisklet: io.disklet,
     infoPayload: {}
   })
-  return await plugin.makeCurrencyTools()
+  return (await plugin.makeCurrencyTools()) as TonTools
 }
 
 function makeWalletInfo(keys: JsonObject): EdgeWalletInfo {
@@ -68,5 +70,48 @@ describe('TON keys', function () {
     )
 
     assert.equal(publicKey.toLowerCase(), tonPhrasePublicKey)
+  })
+})
+
+describe('TON private key display', function () {
+  it('shows only the private key for a BIP39 phrase', async function () {
+    const tools = await makeTools()
+
+    const display = await tools.getDisplayPrivateKey(
+      makeWalletInfo({ tonMnemonic: bip39Phrase, walletContract: 'v5r1' })
+    )
+
+    assert.equal(
+      display,
+      `Private Key:\n${bip39PhraseTonKey}\n\nVersion:\nv5r1`
+    )
+  })
+
+  it('shows a TON-native phrase with its private key', async function () {
+    const tools = await makeTools()
+
+    const display = await tools.getDisplayPrivateKey(
+      makeWalletInfo({ tonMnemonic: tonPhrase, walletContract: 'v5r1' })
+    )
+
+    assert.equal(
+      display,
+      `Seed Phrase:\n${tonPhrase}\n\nPrivate Key:\n${tonPhraseKey}\n\nVersion:\nv5r1`
+    )
+  })
+
+  it('shows a private key that other wallets import at the same address', async function () {
+    const tools = await makeTools()
+    const walletInfo = makeWalletInfo({
+      tonMnemonic: bip39Phrase,
+      walletContract: 'v5r1'
+    })
+
+    const { publicKey } = await tools.derivePublicKey(walletInfo)
+    const display = await tools.getDisplayPrivateKey(walletInfo)
+
+    // Wallets that import a private key treat it as an ed25519 seed:
+    const imported = keyPairFromSeed(Buffer.from(display.split('\n')[1], 'hex'))
+    assert.equal(base16.stringify(imported.publicKey), publicKey)
   })
 })
