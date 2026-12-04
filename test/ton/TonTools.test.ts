@@ -186,3 +186,38 @@ describe('TON private key import', function () {
     )
   })
 })
+
+describe('TON phrase import', function () {
+  it('imports a TON-native phrase the way other wallets read it', async function () {
+    const tools = await makeTools()
+
+    const keys = await tools.importPrivateKey(tonPhrase)
+
+    assert.deepEqual(keys, { tonMnemonic: tonPhrase, walletContract: 'v5r1' })
+    const { publicKey } = await tools.derivePublicKey(makeWalletInfo(keys))
+    assert.equal(publicKey.toLowerCase(), tonPhrasePublicKey)
+  })
+
+  it('ignores case and extra space in a phrase', async function () {
+    const tools = await makeTools()
+
+    const keys = await tools.importPrivateKey(
+      ` ${tonPhrase.toUpperCase().split(' ').join(' \n ')} `
+    )
+
+    assert.deepEqual(keys, { tonMnemonic: tonPhrase, walletContract: 'v5r1' })
+  })
+
+  it("rejects a 12-word phrase that only passes TON's check", async function () {
+    const tools = await makeTools()
+
+    // From MyTonWallet's vectors. TON's check passes for about 1 in 256
+    // phrases of any length, so only 24-word phrases are read TON's way:
+    await expectRejection(
+      tools.importPrivateKey(
+        'census balcony marriage exercise oblige inherit party dinner rude another giant radio'
+      ),
+      'Error: Invalid mnemonic'
+    )
+  })
+})

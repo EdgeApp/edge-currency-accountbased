@@ -24,7 +24,12 @@ import { asSafeCommonWalletInfo } from '../common/types'
 import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
 import { getLegacyDenomination, mergeDeeply } from '../common/utils'
 import { fetchDrpc as fetchDrpcRequest } from './tonDrpc'
-import { getTonDisplayPhrase, getTonKeyPair, getTonPrivateKey } from './tonKeys'
+import {
+  getTonDisplayPhrase,
+  getTonKeyPair,
+  getTonPrivateKey,
+  isTonMnemonic
+} from './tonKeys'
 import {
   asTonInitOptions,
   asTonPrivateKeys,
@@ -146,11 +151,21 @@ export class TonTools implements EdgeCurrencyTools {
       })
     }
 
-    const isValid = validateMnemonic(userInput)
+    // TON's own phrases, as Tonkeeper, Tonhub and MyTonWallet create them.
+    // Other wallets also read these TON's way before trying BIP39:
+    const phrase = input.toLowerCase().split(/\s+/).join(' ')
+    if (await isTonMnemonic(phrase)) {
+      return wasTonPrivateKeys(pluginId)({
+        mnemonic: phrase,
+        walletContract: 'v5r1'
+      })
+    }
+
+    const isValid = validateMnemonic(phrase)
     if (!isValid) throw new Error('Invalid mnemonic')
 
     return wasTonPrivateKeys(pluginId)({
-      mnemonic: userInput,
+      mnemonic: phrase,
       walletContract: 'v5r1'
     })
   }
