@@ -17,6 +17,11 @@ const bip39Phrase = `${'abandon '.repeat(23)}art`
 const bip39PhraseTonKey =
   '88965e4e6f686bad4be63761f4d8fa1cc682bccf11f8382bd281304d07b76edc'
 
+// The key other wallets derive for that phrase at m/44'/607'/0',
+// which the ed25519-hd-key package gives too:
+const bip39PhrasePathKey =
+  '618373f1049ac823d23c406ac4155bef631d6b095b18f974abc4065c0bf7b96b'
+
 // A TON-native phrase from MyTonWallet's compatibility vectors,
 // with the keys MyTonWallet derives from it:
 const tonPhrase =
@@ -143,6 +148,23 @@ describe('TON private key display', function () {
       `Private Key:\n${bip39PhraseTonKey}\n\nVersion:\nv5r1`
     )
   })
+
+  it('shows an imported BIP39 phrase with its private key', async function () {
+    const tools = await makeTools()
+
+    const display = await tools.getDisplayPrivateKey(
+      makeWalletInfo({
+        tonKey: bip39PhrasePathKey,
+        tonRecoveryPhrase: bip39Phrase,
+        walletContract: 'v5r1'
+      })
+    )
+
+    assert.equal(
+      display,
+      `Seed Phrase:\n${bip39Phrase}\n\nPrivate Key:\n${bip39PhrasePathKey}\n\nVersion:\nv5r1`
+    )
+  })
 })
 
 describe('TON private key import', function () {
@@ -217,6 +239,44 @@ describe('TON phrase import', function () {
       tools.importPrivateKey(
         'census balcony marriage exercise oblige inherit party dinner rude another giant radio'
       ),
+      'Error: Invalid mnemonic'
+    )
+  })
+
+  it('imports a BIP39 phrase at the address other wallets show', async function () {
+    const tools = await makeTools()
+
+    const keys = await tools.importPrivateKey(bip39Phrase)
+
+    // No `tonMnemonic`, so released versions refuse to load these keys:
+    assert.deepEqual(keys, {
+      tonKey: bip39PhrasePathKey,
+      tonRecoveryPhrase: bip39Phrase,
+      walletContract: 'v5r1'
+    })
+    const { publicKey } = await tools.derivePublicKey(makeWalletInfo(keys))
+    assert.equal(
+      v5r1Address(publicKey),
+      'UQC020bHeiUqqyw8BB4EttblmRidKkT_hnINJ-8rZCP0L1Dw'
+    )
+  })
+
+  it('imports a 12-word BIP39 phrase', async function () {
+    const tools = await makeTools()
+
+    const keys = await tools.importPrivateKey(`${'abandon '.repeat(11)}about`)
+
+    assert.equal(
+      keys.tonKey,
+      'b477ef5ed17fb8a2b8faddd7a9835a227243a82c70b190c7af4896155aa7df9f'
+    )
+  })
+
+  it('rejects a phrase that passes neither check', async function () {
+    const tools = await makeTools()
+
+    await expectRejection(
+      tools.importPrivateKey('abandon '.repeat(24).trim()),
       'Error: Invalid mnemonic'
     )
   })

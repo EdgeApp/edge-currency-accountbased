@@ -50,13 +50,14 @@ export type TonWalletContract = ReturnType<typeof asTonWalletContract>
  * Released app versions read only this layout and ignore `walletContract`,
  * so this layout must never mean anything else.
  *
- * Seed keys hold the 32-byte ed25519 seed as 64 hex characters.
+ * Seed keys hold the 32-byte ed25519 seed as 64 hex characters,
+ * plus the phrase it came from, if any, which is only for display.
  * Released app versions can't load them,
  * so they never show a different address for these wallets.
  */
 export type TonPrivateKeys =
   | { mnemonic: string; walletContract: 'v5r1' }
-  | { key: string; walletContract: TonWalletContract }
+  | { key: string; recoveryPhrase?: string; walletContract: TonWalletContract }
 
 const asTonKey: Cleaner<string> = raw => {
   const key = asString(raw)
@@ -69,6 +70,7 @@ const asTonKey: Cleaner<string> = raw => {
 export const asTonPrivateKeys = (pluginId: string): Cleaner<TonPrivateKeys> => {
   const mnemonicName = `${pluginId}Mnemonic`
   const keyName = `${pluginId}Key`
+  const phraseName = `${pluginId}RecoveryPhrase`
   const asMnemonicKeys = asObject({
     [mnemonicName]: asString,
     walletContract: asString
@@ -77,6 +79,7 @@ export const asTonPrivateKeys = (pluginId: string): Cleaner<TonPrivateKeys> => {
     [keyName]: asTonKey,
     walletContract: asTonWalletContract
   })
+  const asRecoveryPhrase = asObject({ [phraseName]: asOptional(asString) })
 
   return asCodec<TonPrivateKeys>(
     raw => {
@@ -87,7 +90,11 @@ export const asTonPrivateKeys = (pluginId: string): Cleaner<TonPrivateKeys> => {
       }
 
       const seedKeys = asSeedKeys(raw)
-      return { key: seedKeys[keyName], walletContract: seedKeys.walletContract }
+      return {
+        key: seedKeys[keyName],
+        recoveryPhrase: asRecoveryPhrase(raw)[phraseName],
+        walletContract: seedKeys.walletContract
+      }
     },
     clean => {
       if ('mnemonic' in clean) {
@@ -96,7 +103,12 @@ export const asTonPrivateKeys = (pluginId: string): Cleaner<TonPrivateKeys> => {
           walletContract: clean.walletContract
         }
       }
-      return { [keyName]: clean.key, walletContract: clean.walletContract }
+      const keys: Record<string, string> = {
+        [keyName]: clean.key,
+        walletContract: clean.walletContract
+      }
+      if (clean.recoveryPhrase != null) keys[phraseName] = clean.recoveryPhrase
+      return keys
     }
   )
 }

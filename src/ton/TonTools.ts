@@ -25,6 +25,7 @@ import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
 import { getLegacyDenomination, mergeDeeply } from '../common/utils'
 import { fetchDrpc as fetchDrpcRequest } from './tonDrpc'
 import {
+  bip39ToTonKey,
   getTonDisplayPhrase,
   getTonKeyPair,
   getTonPrivateKey,
@@ -161,13 +162,16 @@ export class TonTools implements EdgeCurrencyTools {
       })
     }
 
-    const isValid = validateMnemonic(phrase)
-    if (!isValid) throw new Error('Invalid mnemonic')
+    // BIP39 phrases, at the path Tonkeeper, MyTonWallet and Trust Wallet use:
+    if (validateMnemonic(phrase)) {
+      return wasTonPrivateKeys(pluginId)({
+        key: await bip39ToTonKey(phrase),
+        recoveryPhrase: phrase,
+        walletContract: 'v5r1'
+      })
+    }
 
-    return wasTonPrivateKeys(pluginId)({
-      mnemonic: phrase,
-      walletContract: 'v5r1'
-    })
+    throw new Error('Invalid mnemonic')
   }
 
   async createPrivateKey(walletType: string): Promise<JsonObject> {

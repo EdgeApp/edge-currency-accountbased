@@ -1,9 +1,11 @@
 import {
+  deriveEd25519Path,
   KeyPair,
   keyPairFromSeed,
   mnemonicToPrivateKey,
   mnemonicValidate
 } from '@ton/crypto'
+import { mnemonicToSeed } from 'bip39'
 
 import { TonPrivateKeys } from './tonTypes'
 
@@ -35,9 +37,19 @@ export async function getTonPrivateKey(keys: TonPrivateKeys): Promise<string> {
 export async function getTonDisplayPhrase(
   keys: TonPrivateKeys
 ): Promise<string | undefined> {
-  if ('key' in keys) return undefined
+  if ('key' in keys) return keys.recoveryPhrase
   if (await isTonMnemonic(keys.mnemonic)) return keys.mnemonic
   return undefined
+}
+
+/**
+ * Derives the private key that Tonkeeper, MyTonWallet and Trust Wallet use
+ * for a BIP39 phrase, at m/44'/607'/0'.
+ */
+export async function bip39ToTonKey(phrase: string): Promise<string> {
+  const seed = await mnemonicToSeed(phrase)
+  const key = await deriveEd25519Path(seed, [44, 607, 0])
+  return key.toString('hex')
 }
 
 /**
