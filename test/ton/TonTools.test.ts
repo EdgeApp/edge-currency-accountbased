@@ -1,8 +1,18 @@
-import { keyPairFromSeed } from '@ton/crypto'
+import {
+  keyPairFromSeed,
+  mnemonicValidate,
+  mnemonicWordList
+} from '@ton/crypto'
 import { WalletContractV5R1 } from '@ton/ton'
+import { validateMnemonic } from 'bip39'
 import { assert } from 'chai'
+import { createHash } from 'crypto'
 import { makeFakeIo } from 'edge-core-js'
-import { EdgeWalletInfo, JsonObject } from 'edge-core-js/types'
+import {
+  EdgeRandomFunction,
+  EdgeWalletInfo,
+  JsonObject
+} from 'edge-core-js/types'
 import { describe, it } from 'mocha'
 import { base16 } from 'rfc4648'
 
@@ -31,11 +41,11 @@ const tonPhraseKey =
 const tonPhrasePublicKey =
   'b6b02c67c0b8daeec37a26fa6e6d653e35aef662545524f8dfacd2989ffb3d7a'
 
-async function makeTools(): Promise<TonTools> {
+async function makeTools(random?: EdgeRandomFunction): Promise<TonTools> {
   const io = makeFakeIo()
   const plugin = ton({
     initOptions: {},
-    io,
+    io: random == null ? io : { ...io, random },
     log: fakeLog,
     nativeIo: {},
     pluginDisklet: io.disklet,
@@ -281,3 +291,73 @@ describe('TON phrase import', function () {
     )
   })
 })
+
+describe('TON wallet creation', function () {
+  it('creates a TON-native phrase that imports as the same keys', async function () {
+    const tools = await makeTools(makeHashRandom())
+
+    const keys = await tools.createPrivateKey('wallet:ton')
+
+    // Released versions read these keys, and derive the same address:
+    assert.hasAllKeys(keys, ['tonMnemonic', 'walletContract'])
+    assert.equal(keys.walletContract, 'v5r1')
+    const words = keys.tonMnemonic.split(' ')
+    assert.equal(words.length, 24)
+    assert.isTrue(await mnemonicValidate(words))
+    assert.isFalse(validateMnemonic(keys.tonMnemonic))
+    assert.deepEqual(await tools.importPrivateKey(keys.tonMnemonic), keys)
+  })
+
+  it('skips phrases that other wallets could read another way', async function () {
+    const good =
+      'spend novel bundle slide join child blade genre length strong erupt hill party coin dice token search drink brain large palace labor pull again'
+    const tools = await makeTools(
+      makePhraseRandom([
+        // Fails TON's check:
+        'orient brush detail merit warfare blossom divert behave valley excuse blade focus lemon smile habit juice document tomorrow egg method coyote color minute lounge',
+        // Passes TON's check and BIP39's:
+        'decide donate thought task since melody foil crowd nurse twin program funny comic plate aim decline hawk ivory walnut program century heart meadow size',
+        // Passes TON's check and Tonkeeper's multi-account check:
+        'stadium assume paddle tuition moral melody comfort autumn stick adjust rate provide slim admit speak crawl finger gas lunch cloud sample royal step gallery',
+        good
+      ])
+    )
+
+    const keys = await tools.createPrivateKey('wallet:ton')
+
+    assert.deepEqual(keys, { tonMnemonic: good, walletContract: 'v5r1' })
+  })
+})
+
+/**
+ * Makes a repeatable random source.
+ * The fake io's source repeats every 16 phrases, before any passes TON's check.
+ */
+function makeHashRandom(): EdgeRandomFunction {
+  let counter = 0
+  return bytes => {
+    const out = new Uint8Array(bytes)
+    for (let i = 0; i < bytes; i += 32) {
+      const block = createHash('sha256').update(String(counter++)).digest()
+      out.set(block.subarray(0, Math.min(32, bytes - i)), i)
+    }
+    return out
+  }
+}
+
+/**
+ * Makes a random source that returns these phrases, in order,
+ * as the bytes the phrase generator reads.
+ */
+function makePhraseRandom(phrases: string[]): EdgeRandomFunction {
+  let next = 0
+  return bytes => {
+    const out = new Uint8Array(bytes)
+    phrases[next++].split(' ').forEach((word, i) => {
+      const index = mnemonicWordList.indexOf(word)
+      out[2 * i] = index >> 8
+      out[2 * i + 1] = index & 0xff
+    })
+    return out
+  }
+}

@@ -1,13 +1,44 @@
 import {
   deriveEd25519Path,
+  hmac_sha512,
   KeyPair,
   keyPairFromSeed,
   mnemonicToPrivateKey,
-  mnemonicValidate
+  mnemonicValidate,
+  mnemonicWordList,
+  pbkdf2_sha512
 } from '@ton/crypto'
-import { mnemonicToSeed } from 'bip39'
+import { mnemonicToSeed, validateMnemonic } from 'bip39'
+import { EdgeRandomFunction } from 'edge-core-js/types'
 
 import { TonPrivateKeys } from './tonTypes'
+
+/**
+ * Makes a 24-word phrase that every wallet reads TON's way.
+ * About 1 in 256 random phrases passes TON's check, so this takes ~256 tries.
+ * Wallets also try BIP39 and Tonkeeper's multi-account format,
+ * so skip phrases that pass those checks too, as MyTonWallet does for BIP39.
+ */
+export async function makeTonMnemonic(
+  random: EdgeRandomFunction
+): Promise<string> {
+  // Only a broken random source could need this many tries:
+  for (let attempt = 0; attempt < 10000; ++attempt) {
+    const bytes = random(48)
+    const words: string[] = []
+    for (let i = 0; i < 24; ++i) {
+      const index = ((bytes[2 * i] << 8) | bytes[2 * i + 1]) & 2047
+      words.push(mnemonicWordList[index])
+    }
+
+    const phrase = words.join(' ')
+    if (!(await isTonMnemonic(phrase))) continue
+    if (validateMnemonic(phrase)) continue
+    if (await isTonkeeperMultiAccountMnemonic(phrase)) continue
+    return phrase
+  }
+  throw new Error('Unable to make a TON recovery phrase')
+}
 
 /**
  * Turns a wallet's private keys into its key pair.
@@ -62,4 +93,16 @@ export async function bip39ToTonKey(phrase: string): Promise<string> {
 export async function isTonMnemonic(phrase: string): Promise<boolean> {
   const words = phrase.split(' ')
   return words.length === 24 && (await mnemonicValidate(words))
+}
+
+/**
+ * Tonkeeper's check for its multi-account phrases,
+ * from TonKeychainRoot.isValidMnemonicLegacy in tonkeeper/ton-keychain.
+ */
+async function isTonkeeperMultiAccountMnemonic(
+  phrase: string
+): Promise<boolean> {
+  const hash = await hmac_sha512('TON Keychain', phrase)
+  const result = await pbkdf2_sha512(hash, 'TON Keychain Version', 1, 64)
+  return result[0] === 0
 }

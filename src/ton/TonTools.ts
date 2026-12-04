@@ -2,7 +2,7 @@ import { createFetchAdapter } from '@haverstack/axios-fetch-adapter'
 import { Address } from '@ton/core'
 import { TonClient } from '@ton/ton'
 import { div } from 'biggystring'
-import { entropyToMnemonic, validateMnemonic } from 'bip39'
+import { validateMnemonic } from 'bip39'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
@@ -29,7 +29,8 @@ import {
   getTonDisplayPhrase,
   getTonKeyPair,
   getTonPrivateKey,
-  isTonMnemonic
+  isTonMnemonic,
+  makeTonMnemonic
 } from './tonKeys'
 import {
   asTonInitOptions,
@@ -179,9 +180,7 @@ export class TonTools implements EdgeCurrencyTools {
       throw new Error('InvalidWalletType')
     }
 
-    const entropy = Buffer.from(this.io.random(32))
-    const mnemonic = entropyToMnemonic(entropy)
-
+    const mnemonic = await makeTonMnemonic(bytes => this.io.random(bytes))
     return await this.importPrivateKey(mnemonic)
   }
 
