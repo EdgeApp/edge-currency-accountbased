@@ -22,4 +22,20 @@ describe('makeTonWallet', function () {
     assert.isTrue(wallet.init.code.equals(released.init.code))
     assert.isTrue(wallet.init.data.equals(released.init.data))
   })
+
+  it('builds the v4r2 wallet other wallets show', function () {
+    // From MyTonWallet's compatibility vectors:
+    const wallet = makeTonWallet(
+      'v4r2',
+      Buffer.from(
+        'b6b02c67c0b8daeec37a26fa6e6d653e35aef662545524f8dfacd2989ffb3d7a',
+        'hex'
+      )
+    )
+
+    assert.equal(
+      wallet.address.toRawString(),
+      '0:494135bb376f4e436bf295644e9a62fbd7fe3ec86c2f3d835c92af2c07790d0a'
+    )
+  })
 })

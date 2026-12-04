@@ -18,6 +18,7 @@ import { base16 } from 'rfc4648'
 
 import { ton } from '../../src/ton/tonInfo'
 import { TonTools } from '../../src/ton/TonTools'
+import { asSafeTonWalletInfo } from '../../src/ton/tonTypes'
 import { expectRejection } from '../expectRejection'
 import { fakeLog } from '../fake/fakeLog'
 
@@ -326,6 +327,89 @@ describe('TON wallet creation', function () {
     const keys = await tools.createPrivateKey('wallet:ton')
 
     assert.deepEqual(keys, { tonMnemonic: good, walletContract: 'v5r1' })
+  })
+})
+
+describe('TON wallet contracts', function () {
+  it('imports a TON-native phrase as a v4r2 wallet', async function () {
+    const tools = await makeTools()
+
+    const keys = await tools.importPrivateKey(tonPhrase, {
+      walletContract: 'v4r2'
+    })
+
+    // Released versions would build v5r1 from a `tonMnemonic`:
+    assert.deepEqual(keys, {
+      tonKey: tonPhraseKey,
+      tonRecoveryPhrase: tonPhrase,
+      walletContract: 'v4r2'
+    })
+    assert.deepEqual(await tools.derivePublicKey(makeWalletInfo(keys)), {
+      publicKey: tonPhrasePublicKey.toUpperCase(),
+      walletContract: 'v4r2'
+    })
+  })
+
+  it('imports a private key as a v4r2 wallet', async function () {
+    const tools = await makeTools()
+
+    const keys = await tools.importPrivateKey(tonPhraseKey, {
+      walletContract: 'v4r2'
+    })
+
+    assert.deepEqual(keys, { tonKey: tonPhraseKey, walletContract: 'v4r2' })
+  })
+
+  it('imports a BIP39 phrase as a v4r2 wallet', async function () {
+    const tools = await makeTools()
+
+    const keys = await tools.importPrivateKey(bip39Phrase, {
+      walletContract: 'v4r2'
+    })
+
+    assert.deepEqual(keys, {
+      tonKey: bip39PhrasePathKey,
+      tonRecoveryPhrase: bip39Phrase,
+      walletContract: 'v4r2'
+    })
+  })
+
+  it('rejects contracts Edge does not build', async function () {
+    const tools = await makeTools()
+
+    await expectRejection(
+      tools.importPrivateKey(tonPhrase, { walletContract: 'v3r2' })
+    )
+  })
+
+  it('builds v5r1 from a mnemonic, as released versions do', async function () {
+    const tools = await makeTools()
+
+    const { walletContract } = await tools.derivePublicKey(
+      makeWalletInfo({ tonMnemonic: tonPhrase, walletContract: 'v4r2' })
+    )
+
+    assert.equal(walletContract, 'v5r1')
+  })
+
+  it('reads public keys cached without a contract as v5r1', function () {
+    const { keys } = asSafeTonWalletInfo({
+      id: 'test',
+      type: 'wallet:ton',
+      keys: { publicKey: tonPhrasePublicKey.toUpperCase() }
+    })
+
+    assert.equal(keys.walletContract, 'v5r1')
+  })
+
+  it('shows the contract with the private key', async function () {
+    const tools = await makeTools()
+
+    const display = await tools.getDisplayPrivateKey(
+      makeWalletInfo({ tonKey: tonPhraseKey, walletContract: 'v4r2' })
+    )
+
+    assert.equal(display, `Private Key:\n${tonPhraseKey}\n\nVersion:\nv4r2`)
   })
 })
 

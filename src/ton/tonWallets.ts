@@ -3,6 +3,7 @@ import {
   Cell,
   MessageRelaxed,
   SendMode,
+  WalletContractV4,
   WalletContractV5R1
 } from '@ton/ton'
 
@@ -34,6 +35,14 @@ export function makeTonWallet(
   publicKey: Buffer
 ): TonWallet {
   switch (walletContract) {
+    case 'v4r2': {
+      const wallet = WalletContractV4.create({ workchain: 0, publicKey })
+      return {
+        address: wallet.address,
+        init: wallet.init,
+        createTransfer: args => wallet.createTransfer(args)
+      }
+    }
     case 'v5r1': {
       const wallet = WalletContractV5R1.create({ publicKey })
       return {

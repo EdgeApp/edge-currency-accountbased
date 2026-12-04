@@ -33,11 +33,13 @@ import {
   makeTonMnemonic
 } from './tonKeys'
 import {
+  asTonImportOptions,
   asTonInitOptions,
   asTonPrivateKeys,
   TonInfoPayload,
   TonInitOptions,
   TonNetworkInfo,
+  TonPrivateKeys,
   wasTonPrivateKeys
 } from './tonTypes'
 
@@ -141,15 +143,19 @@ export class TonTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
-  async importPrivateKey(userInput: string): Promise<JsonObject> {
+  async importPrivateKey(
+    userInput: string,
+    opts: JsonObject = {}
+  ): Promise<JsonObject> {
     const { pluginId } = this.currencyInfo
+    const { walletContract } = asTonImportOptions(opts)
     const input = userInput.trim()
 
     // A private key, as Edge and other wallets show it:
     if (/^[0-9a-fA-F]{64}$/.test(input)) {
       return wasTonPrivateKeys(pluginId)({
         key: input.toLowerCase(),
-        walletContract: 'v5r1'
+        walletContract
       })
     }
 
@@ -157,9 +163,15 @@ export class TonTools implements EdgeCurrencyTools {
     // Other wallets also read these TON's way before trying BIP39:
     const phrase = input.toLowerCase().split(/\s+/).join(' ')
     if (await isTonMnemonic(phrase)) {
+      const keys: TonPrivateKeys = { mnemonic: phrase, walletContract: 'v5r1' }
+
+      // Released versions build a v5r1 wallet from any mnemonic,
+      // so other contracts need the key layout:
+      if (walletContract === 'v5r1') return wasTonPrivateKeys(pluginId)(keys)
       return wasTonPrivateKeys(pluginId)({
-        mnemonic: phrase,
-        walletContract: 'v5r1'
+        key: await getTonPrivateKey(keys),
+        recoveryPhrase: phrase,
+        walletContract
       })
     }
 
@@ -168,7 +180,7 @@ export class TonTools implements EdgeCurrencyTools {
       return wasTonPrivateKeys(pluginId)({
         key: await bip39ToTonKey(phrase),
         recoveryPhrase: phrase,
-        walletContract: 'v5r1'
+        walletContract
       })
     }
 
@@ -193,7 +205,7 @@ export class TonTools implements EdgeCurrencyTools {
     const keyPair = await getTonKeyPair(keys)
     const publicKeyHex = base16.stringify(keyPair.publicKey)
 
-    return { publicKey: publicKeyHex }
+    return { publicKey: publicKeyHex, walletContract: keys.walletContract }
   }
 
   async parseUri(

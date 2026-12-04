@@ -35,11 +35,7 @@ import { PluginEnvironment } from '../common/innerPlugin'
 import { getRandomDelayMs } from '../common/network'
 import { asyncWaterfall } from '../common/promiseUtils'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
-import {
-  asSafeCommonWalletInfo,
-  MakeTxParams,
-  SafeCommonWalletInfo
-} from '../common/types'
+import { MakeTxParams } from '../common/types'
 import { snooze } from '../common/utils'
 import {
   asDrpcAddressInfo,
@@ -52,11 +48,13 @@ import { getTonKeyPair } from './tonKeys'
 import { TonTools } from './TonTools'
 import {
   asParsedTx,
+  asSafeTonWalletInfo,
   asTonMakeTxParams,
   asTonPrivateKeys,
   asTonTxOtherParams,
   asTonWalletOtherData,
   ParsedTx,
+  SafeTonWalletInfo,
   TonNetworkInfo,
   TonWalletOtherData
 } from './tonTypes'
@@ -66,7 +64,7 @@ const ADDRESS_POLL_MILLISECONDS = getRandomDelayMs(20000)
 
 export class TonEngine extends CurrencyEngine<
   TonTools,
-  SafeCommonWalletInfo,
+  SafeTonWalletInfo,
   TokenSyncTracker
 > {
   log: EdgeLog
@@ -79,16 +77,17 @@ export class TonEngine extends CurrencyEngine<
   constructor(
     env: PluginEnvironment<TonNetworkInfo>,
     tools: TonTools,
-    walletInfo: SafeCommonWalletInfo,
+    walletInfo: SafeTonWalletInfo,
     opts: EdgeCurrencyEngineOptions
   ) {
     super(env, tools, walletInfo, opts, makeTokenSyncTracker)
     this.networkInfo = env.networkInfo
     this.log = env.log
 
+    const { publicKey, walletContract } = walletInfo.keys
     this.wallet = makeTonWallet(
-      'v5r1',
-      Buffer.from(base16.parse(walletInfo.keys.publicKey))
+      walletContract,
+      Buffer.from(base16.parse(publicKey))
     )
 
     // Only the first query needs to use archive nodes
@@ -687,7 +686,7 @@ export async function makeCurrencyEngine(
   walletInfo: EdgeWalletInfo,
   opts: EdgeCurrencyEngineOptions
 ): Promise<EdgeCurrencyEngine> {
-  const safeWalletInfo = asSafeCommonWalletInfo(walletInfo)
+  const safeWalletInfo = asSafeTonWalletInfo(walletInfo)
 
   const engine = new TonEngine(env, tools, safeWalletInfo, opts)
 

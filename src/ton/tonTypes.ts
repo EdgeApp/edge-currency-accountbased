@@ -12,6 +12,8 @@ import {
   uncleaner
 } from 'cleaners'
 
+import { asWalletInfo } from '../common/types'
+
 export interface TonNetworkInfo {
   drpcUrl: string
   minimumAddressBalance: string
@@ -40,7 +42,7 @@ export type TonWalletOtherData = ReturnType<typeof asTonWalletOtherData>
 //
 
 /** The wallet contracts Edge can build. */
-export const asTonWalletContract = asValue('v5r1')
+export const asTonWalletContract = asValue('v4r2', 'v5r1')
 export type TonWalletContract = ReturnType<typeof asTonWalletContract>
 
 /**
@@ -114,6 +116,22 @@ export const asTonPrivateKeys = (pluginId: string): Cleaner<TonPrivateKeys> => {
 }
 export const wasTonPrivateKeys = (pluginId: string): Cleaner<TonPrivateKeys> =>
   uncleaner(asTonPrivateKeys(pluginId))
+
+export const asTonImportOptions = asObject({
+  walletContract: asOptional(asTonWalletContract, 'v5r1')
+})
+
+/**
+ * Public keys cached by app versions before v4r2 support
+ * have no `walletContract`, and those versions only made v5r1 wallets.
+ */
+export const asSafeTonWalletInfo = asWalletInfo(
+  asObject({
+    publicKey: asString,
+    walletContract: asOptional(asTonWalletContract, 'v5r1')
+  })
+)
+export type SafeTonWalletInfo = ReturnType<typeof asSafeTonWalletInfo>
 
 const asBigInt = (val: any): BigInt => {
   if (typeof val !== 'bigint') {
