@@ -11,8 +11,7 @@ import {
   SendMode,
   storeMessage,
   storeMessageRelaxed,
-  TonClient,
-  WalletContractV5R1
+  TonClient
 } from '@ton/ton'
 import { add, gt, lt, sub } from 'biggystring'
 import {
@@ -61,6 +60,7 @@ import {
   TonNetworkInfo,
   TonWalletOtherData
 } from './tonTypes'
+import { makeTonWallet, TonTransferArgs, TonWallet } from './tonWallets'
 
 const ADDRESS_POLL_MILLISECONDS = getRandomDelayMs(20000)
 
@@ -73,7 +73,7 @@ export class TonEngine extends CurrencyEngine<
   networkInfo: TonNetworkInfo
   otherData!: TonWalletOtherData
 
-  wallet: WalletContractV5R1
+  wallet: TonWallet
   archiveTransactions: boolean
 
   constructor(
@@ -86,9 +86,10 @@ export class TonEngine extends CurrencyEngine<
     this.networkInfo = env.networkInfo
     this.log = env.log
 
-    this.wallet = WalletContractV5R1.create({
-      publicKey: Buffer.from(base16.parse(walletInfo.keys.publicKey))
-    })
+    this.wallet = makeTonWallet(
+      'v5r1',
+      Buffer.from(base16.parse(walletInfo.keys.publicKey))
+    )
 
     // Only the first query needs to use archive nodes
     this.archiveTransactions = true
@@ -323,7 +324,7 @@ export class TonEngine extends CurrencyEngine<
       bounce: false
     })
 
-    const transferArgs: Parameters<WalletContractV5R1['createTransfer']>[0] = {
+    const transferArgs: TonTransferArgs = {
       sendMode: SendMode.IGNORE_ERRORS + SendMode.PAY_GAS_SEPARATELY,
       messages: [transferMessage],
 
@@ -429,7 +430,7 @@ export class TonEngine extends CurrencyEngine<
       seqno = parseSeqnoFromStack(seqnoResult.stack)
     }
 
-    const transferArgs: Parameters<WalletContractV5R1['createTransfer']>[0] = {
+    const transferArgs: TonTransferArgs = {
       sendMode: SendMode.IGNORE_ERRORS + SendMode.PAY_GAS_SEPARATELY,
       messages: [transferMessage],
       seqno,
@@ -608,15 +609,14 @@ export class TonEngine extends CurrencyEngine<
         bounce
       })
 
-      const transferArgs: Parameters<WalletContractV5R1['createTransfer']>[0] =
-        {
-          sendMode: SendMode.IGNORE_ERRORS + SendMode.PAY_GAS_SEPARATELY,
-          messages: [transferMessage],
+      const transferArgs: TonTransferArgs = {
+        sendMode: SendMode.IGNORE_ERRORS + SendMode.PAY_GAS_SEPARATELY,
+        messages: [transferMessage],
 
-          // Fake data that doesn't impact fee calc
-          seqno: 0,
-          secretKey: Buffer.alloc(64)
-        }
+        // Fake data that doesn't impact fee calc
+        seqno: 0,
+        secretKey: Buffer.alloc(64)
+      }
       const transfer = this.wallet.createTransfer(transferArgs)
 
       let networkFee = '0'
