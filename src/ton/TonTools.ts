@@ -134,13 +134,24 @@ export class TonTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
-  async importPrivateKey(input: string): Promise<JsonObject> {
-    const isValid = validateMnemonic(input)
+  async importPrivateKey(userInput: string): Promise<JsonObject> {
+    const { pluginId } = this.currencyInfo
+    const input = userInput.trim()
+
+    // A private key, as Edge and other wallets show it:
+    if (/^[0-9a-fA-F]{64}$/.test(input)) {
+      return wasTonPrivateKeys(pluginId)({
+        key: input.toLowerCase(),
+        walletContract: 'v5r1'
+      })
+    }
+
+    const isValid = validateMnemonic(userInput)
     if (!isValid) throw new Error('Invalid mnemonic')
 
-    return wasTonPrivateKeys(this.currencyInfo.pluginId)({
-      mnemonic: input,
-      walletContract: this.networkInfo.defaultWalletContract
+    return wasTonPrivateKeys(pluginId)({
+      mnemonic: userInput,
+      walletContract: 'v5r1'
     })
   }
 

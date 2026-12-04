@@ -1,4 +1,9 @@
-import { KeyPair, mnemonicToPrivateKey, mnemonicValidate } from '@ton/crypto'
+import {
+  KeyPair,
+  keyPairFromSeed,
+  mnemonicToPrivateKey,
+  mnemonicValidate
+} from '@ton/crypto'
 
 import { TonPrivateKeys } from './tonTypes'
 
@@ -8,6 +13,7 @@ import { TonPrivateKeys } from './tonTypes'
  * so they can never use different keys.
  */
 export async function getTonKeyPair(keys: TonPrivateKeys): Promise<KeyPair> {
+  if ('key' in keys) return keyPairFromSeed(Buffer.from(keys.key, 'hex'))
   return await mnemonicToPrivateKey(keys.mnemonic.split(' '))
 }
 
@@ -29,6 +35,7 @@ export async function getTonPrivateKey(keys: TonPrivateKeys): Promise<string> {
 export async function getTonDisplayPhrase(
   keys: TonPrivateKeys
 ): Promise<string | undefined> {
+  if ('key' in keys) return undefined
   if (await isTonMnemonic(keys.mnemonic)) return keys.mnemonic
   return undefined
 }

@@ -2,16 +2,17 @@ import {
   asArray,
   asBoolean,
   asCodec,
+  asMaybe,
   asNumber,
   asObject,
   asOptional,
   asString,
+  asValue,
   Cleaner,
   uncleaner
 } from 'cleaners'
 
 export interface TonNetworkInfo {
-  defaultWalletContract: string
   drpcUrl: string
   minimumAddressBalance: string
   pluginMnemonicKeyName: string
@@ -38,29 +39,64 @@ export type TonWalletOtherData = ReturnType<typeof asTonWalletOtherData>
 // Wallet Info and Keys:
 //
 
-export interface TonPrivateKeys {
-  mnemonic: string
-  walletContract: string
+/** The wallet contracts Edge can build. */
+export const asTonWalletContract = asValue('v5r1')
+export type TonWalletContract = ReturnType<typeof asTonWalletContract>
+
+/**
+ * A wallet's private keys, in one of two layouts.
+ *
+ * Mnemonic keys use TON's own phrase method on a v5r1 wallet.
+ * Released app versions read only this layout and ignore `walletContract`,
+ * so this layout must never mean anything else.
+ *
+ * Seed keys hold the 32-byte ed25519 seed as 64 hex characters.
+ * Released app versions can't load them,
+ * so they never show a different address for these wallets.
+ */
+export type TonPrivateKeys =
+  | { mnemonic: string; walletContract: 'v5r1' }
+  | { key: string; walletContract: TonWalletContract }
+
+const asTonKey: Cleaner<string> = raw => {
+  const key = asString(raw)
+  if (!/^[0-9a-f]{64}$/.test(key)) {
+    throw new TypeError('Expected 64 lowercase hex characters')
+  }
+  return key
 }
+
 export const asTonPrivateKeys = (pluginId: string): Cleaner<TonPrivateKeys> => {
-  const asKeys = asObject({
-    [`${pluginId}Mnemonic`]: asString,
+  const mnemonicName = `${pluginId}Mnemonic`
+  const keyName = `${pluginId}Key`
+  const asMnemonicKeys = asObject({
+    [mnemonicName]: asString,
     walletContract: asString
   })
+  const asSeedKeys = asObject({
+    [keyName]: asTonKey,
+    walletContract: asTonWalletContract
+  })
 
-  return asCodec(
+  return asCodec<TonPrivateKeys>(
     raw => {
-      const from = asKeys(raw)
-      return {
-        mnemonic: from[`${pluginId}Mnemonic`],
-        walletContract: from.walletContract
+      // Released versions read a mnemonic whenever there is one:
+      const mnemonicKeys = asMaybe(asMnemonicKeys)(raw)
+      if (mnemonicKeys != null) {
+        return { mnemonic: mnemonicKeys[mnemonicName], walletContract: 'v5r1' }
       }
+
+      const seedKeys = asSeedKeys(raw)
+      return { key: seedKeys[keyName], walletContract: seedKeys.walletContract }
     },
     clean => {
-      return {
-        [`${pluginId}Mnemonic`]: clean.mnemonic,
-        walletContract: clean.walletContract
+      if ('mnemonic' in clean) {
+        return {
+          [mnemonicName]: clean.mnemonic,
+          walletContract: clean.walletContract
+        }
       }
+      return { [keyName]: clean.key, walletContract: clean.walletContract }
     }
   )
 }

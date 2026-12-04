@@ -8,6 +8,7 @@ import { base16 } from 'rfc4648'
 
 import { ton } from '../../src/ton/tonInfo'
 import { TonTools } from '../../src/ton/TonTools'
+import { expectRejection } from '../expectRejection'
 import { fakeLog } from '../fake/fakeLog'
 
 // A BIP39 phrase, like every phrase Edge created before TON-native phrases.
@@ -71,6 +72,21 @@ describe('TON keys', function () {
 
     assert.equal(publicKey.toLowerCase(), tonPhrasePublicKey)
   })
+
+  it('follows the mnemonic in keys that also have a private key', async function () {
+    const tools = await makeTools()
+
+    // Released versions only read the mnemonic:
+    const { publicKey } = await tools.derivePublicKey(
+      makeWalletInfo({
+        tonMnemonic: tonPhrase,
+        tonKey: bip39PhraseTonKey,
+        walletContract: 'v5r1'
+      })
+    )
+
+    assert.equal(publicKey.toLowerCase(), tonPhrasePublicKey)
+  })
 })
 
 describe('TON private key display', function () {
@@ -113,5 +129,60 @@ describe('TON private key display', function () {
     // Wallets that import a private key treat it as an ed25519 seed:
     const imported = keyPairFromSeed(Buffer.from(display.split('\n')[1], 'hex'))
     assert.equal(base16.stringify(imported.publicKey), publicKey)
+  })
+
+  it('shows only the private key for an imported private key', async function () {
+    const tools = await makeTools()
+
+    const display = await tools.getDisplayPrivateKey(
+      makeWalletInfo({ tonKey: bip39PhraseTonKey, walletContract: 'v5r1' })
+    )
+
+    assert.equal(
+      display,
+      `Private Key:\n${bip39PhraseTonKey}\n\nVersion:\nv5r1`
+    )
+  })
+})
+
+describe('TON private key import', function () {
+  it('imports a private key at the address it came from', async function () {
+    const tools = await makeTools()
+
+    const keys = await tools.importPrivateKey(bip39PhraseTonKey)
+
+    // No `tonMnemonic`, so released versions refuse to load these keys:
+    assert.deepEqual(keys, {
+      tonKey: bip39PhraseTonKey,
+      walletContract: 'v5r1'
+    })
+    assert.deepEqual(
+      await tools.derivePublicKey(makeWalletInfo(keys)),
+      await tools.derivePublicKey(
+        makeWalletInfo({ tonMnemonic: bip39Phrase, walletContract: 'v5r1' })
+      )
+    )
+  })
+
+  it('accepts uppercase private keys with surrounding space', async function () {
+    const tools = await makeTools()
+
+    const keys = await tools.importPrivateKey(
+      ` ${bip39PhraseTonKey.toUpperCase()}\n`
+    )
+
+    assert.deepEqual(keys, {
+      tonKey: bip39PhraseTonKey,
+      walletContract: 'v5r1'
+    })
+  })
+
+  it('rejects a private key of the wrong length', async function () {
+    const tools = await makeTools()
+
+    await expectRejection(
+      tools.importPrivateKey(bip39PhraseTonKey.slice(1)),
+      'Error: Invalid mnemonic'
+    )
   })
 })
