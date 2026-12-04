@@ -1,6 +1,5 @@
 import { createFetchAdapter } from '@haverstack/axios-fetch-adapter'
 import { Address } from '@ton/core'
-import { mnemonicToPrivateKey } from '@ton/crypto'
 import { TonClient } from '@ton/ton'
 import { div } from 'biggystring'
 import { entropyToMnemonic, validateMnemonic } from 'bip39'
@@ -25,6 +24,7 @@ import { asSafeCommonWalletInfo } from '../common/types'
 import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
 import { getLegacyDenomination, mergeDeeply } from '../common/utils'
 import { fetchDrpc as fetchDrpcRequest } from './tonDrpc'
+import { getTonKeyPair } from './tonKeys'
 import {
   asTonInitOptions,
   asTonPrivateKeys,
@@ -155,10 +155,8 @@ export class TonTools implements EdgeCurrencyTools {
       throw new Error('InvalidWalletType')
     }
 
-    const { mnemonic } = asTonPrivateKeys(this.currencyInfo.pluginId)(
-      walletInfo.keys
-    )
-    const keyPair = await mnemonicToPrivateKey(mnemonic.split(' '))
+    const keys = asTonPrivateKeys(this.currencyInfo.pluginId)(walletInfo.keys)
+    const keyPair = await getTonKeyPair(keys)
     const publicKeyHex = base16.stringify(keyPair.publicKey)
 
     return { publicKey: publicKeyHex }

@@ -1,4 +1,3 @@
-import { mnemonicToPrivateKey } from '@ton/crypto'
 import {
   Address,
   beginCell,
@@ -50,6 +49,7 @@ import {
   asDrpcSendBoc,
   parseSeqnoFromStack
 } from './tonDrpc'
+import { getTonKeyPair } from './tonKeys'
 import { TonTools } from './TonTools'
 import {
   asParsedTx,
@@ -403,7 +403,7 @@ export class TonEngine extends CurrencyEngine<
   ): Promise<EdgeTransaction> {
     const { unsignedTxBase64 } = asTonTxOtherParams(edgeTransaction.otherParams)
     const keys = asTonPrivateKeys(this.currencyInfo.pluginId)(privateKeys)
-    const keyPair = await mnemonicToPrivateKey(keys.mnemonic.split(' '))
+    const keyPair = await getTonKeyPair(keys)
 
     const messageSlice = Cell.fromBoc(
       Buffer.from(base64.parse(unsignedTxBase64))
