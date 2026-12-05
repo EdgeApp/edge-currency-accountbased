@@ -117,8 +117,8 @@ const networkInfo: EthereumNetworkInfo = {
   networkAdapterConfigs: [
     {
       // Keyed history source. Alchemy does not serve the `internal` category
-      // on this network; the `blockscout` adapter below supplies those rows,
-      // merged into every native-asset sync.
+      // on this network; the `evmscan` and `blockscout` adapters below supply
+      // those rows, merged into every native-asset sync.
       type: 'alchemy',
       servers: ['https://robinhood-mainnet.g.alchemy.com/v2/{{alchemyApiKey}}']
     },
@@ -132,10 +132,18 @@ const networkInfo: EthereumNetworkInfo = {
       ethBalCheckerContract: '0x8950F12786CAE64F94a02733A260ca6FecDaeD7f'
     },
     {
-      // Etherscan V2 does not support chain 4663 and Alchemy does not serve
-      // the `internal` category here, so Blockscout is this chain's only
-      // source for the internal transactions the engine merges into every
-      // native-asset sync, and its history fallback when Alchemy fails.
+      // Etherscan V2 serves chain 4663 on a paid plan only: a key without
+      // access (or no key) gets a `NOTOK` reply that every method treats as
+      // a failure, so the engine moves on to Blockscout below. With access it
+      // is the first source for the internal transactions the engine merges
+      // into every native-asset sync, and a history fallback when Alchemy
+      // fails.
+      type: 'evmscan',
+      internalTxsSource: true,
+      servers: ['https://api.etherscan.io']
+    },
+    {
+      // The fallback for everything the `evmscan` adapter above serves.
       //
       // Blockscout's hosted API is the one that answers: it needs the
       // `blockscoutApiKey` init option and drops out of the list without it.
@@ -185,8 +193,8 @@ export const currencyInfo: EdgeCurrencyInfo = {
   walletType: 'wallet:robinhood',
 
   // Explorers:
-  addressExplorer: 'https://robinhoodchain.blockscout.com/address/%s',
-  transactionExplorer: 'https://robinhoodchain.blockscout.com/tx/%s',
+  addressExplorer: 'https://robin.etherscan.io/address/%s',
+  transactionExplorer: 'https://robin.etherscan.io/tx/%s',
 
   denominations: [
     {

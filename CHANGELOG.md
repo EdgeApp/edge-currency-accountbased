@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- added: (Robinhood) Use Etherscan for transaction history and internal transactions
+- changed: (Robinhood) Point explorer links to robin.etherscan.io
+- fixed: (EVM) Report an Etherscan error reply as a failed broadcast
+
 ## 4.103.0 (2026-10-28)
 
 - changed: Update chain-registry
