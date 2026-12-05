@@ -1,4 +1,5 @@
 import { assert } from 'chai'
+import { EdgeTransaction } from 'edge-core-js/types'
 import { describe, it } from 'mocha'
 
 import { EthereumEngine } from '../../../src/ethereum/EthereumEngine'
@@ -72,5 +73,47 @@ describe('BlockscoutAdapter with a blockscoutApiKey', function () {
     assert.deepEqual(adapter.config.servers, [HOSTED, INSTANCE])
     assert.lengthOf(warnings, 0)
     assert.isNotNull(adapter.fetchInternalTxs)
+  })
+})
+
+describe('BlockscoutAdapter broadcast', function () {
+  it('rejects an explorer error instead of reading it as a txid', async function () {
+    let calls = 0
+    const engine = {
+      currencyInfo: { currencyCode: 'ETH' },
+      async engineFetch() {
+        ++calls
+        return {
+          json: async () => ({
+            status: '0',
+            message: 'NOTOK',
+            result: 'Invalid API Key'
+          }),
+          ok: true
+        }
+      },
+      error: () => undefined,
+      initOptions: {},
+      log: Object.assign(() => undefined, { warn: () => undefined }),
+      networkInfo: { chainParams: { chainId: 4663 } },
+      warn: () => undefined
+    }
+    const adapter = new BlockscoutAdapter(engine as unknown as EthereumEngine, {
+      type: 'blockscout',
+      servers: [INSTANCE]
+    })
+    const tx = {
+      signedTx: '0x02f8',
+      txid: '0x01'
+    } as unknown as EdgeTransaction
+
+    let rejected = false
+    try {
+      await adapter.broadcast(tx)
+    } catch (error: unknown) {
+      rejected = true
+    }
+    assert.isTrue(rejected)
+    assert.equal(calls, 1)
   })
 })

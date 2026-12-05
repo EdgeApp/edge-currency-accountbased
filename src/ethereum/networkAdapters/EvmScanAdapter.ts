@@ -136,6 +136,16 @@ export class EvmScanAdapter<
       // RSK also uses the "eth_sendRaw" syntax
       const urlSuffix = `?module=proxy&action=eth_sendRawTransaction&hex=${edgeTransaction.signedTx}`
       const response = await this.fetchGetEtherscan(baseUrl, urlSuffix)
+      // A proxy reply carries no `status`; an explorer-level error (such as a
+      // key without access to the chain) does, and its `result` is a string
+      // that `broadcastResponseHandler` would otherwise take as a txid.
+      if ('status' in response && response.status === '0') {
+        this.handledUnexpectedResponse(
+          baseUrl,
+          'eth_sendRawTransaction',
+          response
+        )
+      }
       return {
         result: this.broadcastResponseHandler(
           response,
