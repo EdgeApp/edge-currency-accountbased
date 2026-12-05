@@ -21,6 +21,7 @@ import {
 
 import { asIntegerString } from '../../common/types'
 import { decimalToHex, pickRandom, safeErrorMessage } from '../../common/utils'
+import type { EthereumEngine } from '../EthereumEngine'
 import {
   BroadcastResults,
   EdgeTransactionsBlockHeightTuple,
@@ -69,6 +70,15 @@ export interface EvmScanAdapterConfig {
 
   /** Whether the API supports gastracker module */
   gastrackerSupport?: boolean
+
+  /**
+   * Serve `fetchInternalTxs`, so the engine merges this explorer's internal
+   * transactions into a native-asset pass whose winning `fetchTxs` source
+   * left them out. Only for chains whose primary history source cannot see
+   * them (the Alchemy adapter on a network without the `internal` category):
+   * on any other chain the merge never runs, or adds a request per pass.
+   */
+  internalTxsSource?: boolean
 }
 
 export class EvmScanAdapter<
@@ -76,7 +86,11 @@ export class EvmScanAdapter<
     | EvmScanAdapterConfig
     | BlockscoutAdapterConfig = EvmScanAdapterConfig
 > extends NetworkAdapter<Config> {
-  /** Blockscout serves these separately; see `BlockscoutAdapter` */
+  /**
+   * Internal transactions served apart from `fetchTxs`, which already folds
+   * them into its own rows. Set by the constructor for an `evmscan` config
+   * with `internalTxsSource`; `BlockscoutAdapter` declares its own.
+   */
   fetchInternalTxs:
     | ((params: GetTxsParams) => Promise<EthereumNetworkUpdate>)
     | null = null
@@ -99,6 +113,24 @@ export class EvmScanAdapter<
   getBaseFeePerGas = null
   multicastRpc = null
   subscribeAddressSync = null
+
+  constructor(ethEngine: EthereumEngine, config: Config) {
+    super(ethEngine, config)
+
+    // An empty server list would answer zero rows and mark the tuple
+    // `includesInternal` on rows it never fetched, and a network that skips
+    // `txlistinternal` in `fetchTxs` gets no internal rows here either. This
+    // gate does not govern `BlockscoutAdapter`, whose own `fetchInternalTxs`
+    // field is assigned after this constructor returns.
+    if (
+      config.type === 'evmscan' &&
+      config.internalTxsSource === true &&
+      config.servers.length > 0 &&
+      ethEngine.networkInfo.disableEvmScanInternal !== true
+    ) {
+      this.fetchInternalTxs = this.fetchScanInternalTxs
+    }
+  }
 
   /** Nullable so a subclass can leave the waterfall; see `BlockscoutAdapter` */
   fetchBlockheight: (() => Promise<EthereumNetworkUpdate>) | null =
@@ -329,21 +361,52 @@ export class EvmScanAdapter<
         }
       }
 
-      const edgeTransactionsBlockHeightTuple: EdgeTransactionsBlockHeightTuple =
-        {
-          blockHeight: startBlock,
-          edgeTransactions: allTransactions,
-          includesInternal
-        }
-      const maxBlockHeight = allTransactions.reduce((max, tx) => {
-        return Math.max(max, tx.blockHeight)
-      }, 0)
-      return {
-        tokenTxs: new Map([[tokenId, edgeTransactionsBlockHeightTuple]]),
-        blockHeight: maxBlockHeight,
-        server
-      }
+      return this.makeTxsUpdate(tokenId, startBlock, allTransactions, server, {
+        includesInternal
+      })
     }
+
+  /**
+   * `txlistinternal` alone. Unlike `BlockscoutAdapter`'s copy there is no
+   * cooldown after a throttle reply: the shared retry budget (1s, 2s, 4s)
+   * bounds the wait, and the engine's waterfall moves on to the next source.
+   */
+  private readonly fetchScanInternalTxs = async (
+    params: GetTxsParams
+  ): Promise<EthereumNetworkUpdate> => {
+    const { startBlock } = params
+    const { allTransactions, server } = await this.getAllTxsEthscan(
+      startBlock,
+      null,
+      asEvmScanInternalTransaction,
+      { searchRegularTxs: false }
+    )
+    return this.makeTxsUpdate(null, startBlock, allTransactions, server, {
+      includesInternal: true
+    })
+  }
+
+  protected makeTxsUpdate(
+    tokenId: EdgeTokenId,
+    startBlock: number,
+    edgeTransactions: EdgeTransactionsBlockHeightTuple['edgeTransactions'],
+    server: string | undefined,
+    options: { includesInternal: boolean }
+  ): EthereumNetworkUpdate {
+    const tuple: EdgeTransactionsBlockHeightTuple = {
+      blockHeight: startBlock,
+      edgeTransactions,
+      includesInternal: options.includesInternal
+    }
+    const maxBlockHeight = edgeTransactions.reduce((max, tx) => {
+      return Math.max(max, tx.blockHeight)
+    }, 0)
+    return {
+      tokenTxs: new Map([[tokenId, tuple]]),
+      blockHeight: maxBlockHeight,
+      server: server ?? ''
+    }
+  }
 
   // TODO: Clean return type
   protected async fetchGetEtherscan(

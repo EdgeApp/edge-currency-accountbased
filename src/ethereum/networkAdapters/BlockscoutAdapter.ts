@@ -1,10 +1,5 @@
-import { EdgeTokenId } from 'edge-core-js/types'
-
 import { EthereumEngine } from '../EthereumEngine'
-import {
-  EdgeTransactionsBlockHeightTuple,
-  EthereumNetworkUpdate
-} from '../EthereumNetwork'
+import { EthereumNetworkUpdate } from '../EthereumNetwork'
 import { asEtherscanGetBlockHeight } from '../ethereumSchema'
 import {
   asEvmScanInternalTransaction,
@@ -213,27 +208,5 @@ export class BlockscoutAdapter extends EvmScanAdapter<BlockscoutAdapterConfig> {
     return this.makeTxsUpdate(null, startBlock, allTransactions, server, {
       includesInternal: true
     })
-  }
-
-  private makeTxsUpdate(
-    tokenId: EdgeTokenId,
-    startBlock: number,
-    edgeTransactions: EdgeTransactionsBlockHeightTuple['edgeTransactions'],
-    server: string | undefined,
-    options: { includesInternal: boolean }
-  ): EthereumNetworkUpdate {
-    const tuple: EdgeTransactionsBlockHeightTuple = {
-      blockHeight: startBlock,
-      edgeTransactions,
-      includesInternal: options.includesInternal
-    }
-    const maxBlockHeight = edgeTransactions.reduce((max, tx) => {
-      return Math.max(max, tx.blockHeight)
-    }, 0)
-    return {
-      tokenTxs: new Map([[tokenId, tuple]]),
-      blockHeight: maxBlockHeight,
-      server: server ?? ''
-    }
   }
 }
