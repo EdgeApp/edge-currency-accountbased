@@ -2,16 +2,19 @@ import {
   asArray,
   asBoolean,
   asCodec,
+  asMaybe,
   asNumber,
   asObject,
   asOptional,
   asString,
+  asValue,
   Cleaner,
   uncleaner
 } from 'cleaners'
 
+import { asWalletInfo } from '../common/types'
+
 export interface TonNetworkInfo {
-  defaultWalletContract: string
   drpcUrl: string
   minimumAddressBalance: string
   pluginMnemonicKeyName: string
@@ -38,34 +41,97 @@ export type TonWalletOtherData = ReturnType<typeof asTonWalletOtherData>
 // Wallet Info and Keys:
 //
 
-export interface TonPrivateKeys {
-  mnemonic: string
-  walletContract: string
+/** The wallet contracts Edge can build. */
+export const asTonWalletContract = asValue('v4r2', 'v5r1')
+export type TonWalletContract = ReturnType<typeof asTonWalletContract>
+
+/**
+ * A wallet's private keys, in one of two layouts.
+ *
+ * Mnemonic keys use TON's own phrase method on a v5r1 wallet.
+ * Released app versions read only this layout and ignore `walletContract`,
+ * so this layout must never mean anything else.
+ *
+ * Seed keys hold the 32-byte ed25519 seed as 64 hex characters,
+ * plus the phrase it came from, if any, which is only for display.
+ * Released app versions can't load them,
+ * so they never show a different address for these wallets.
+ */
+export type TonPrivateKeys =
+  | { mnemonic: string; walletContract: 'v5r1' }
+  | { key: string; recoveryPhrase?: string; walletContract: TonWalletContract }
+
+const asTonKey: Cleaner<string> = raw => {
+  const key = asString(raw)
+  if (!/^[0-9a-f]{64}$/.test(key)) {
+    throw new TypeError('Expected 64 lowercase hex characters')
+  }
+  return key
 }
+
 export const asTonPrivateKeys = (pluginId: string): Cleaner<TonPrivateKeys> => {
-  const asKeys = asObject({
-    [`${pluginId}Mnemonic`]: asString,
+  const mnemonicName = `${pluginId}Mnemonic`
+  const keyName = `${pluginId}Key`
+  const phraseName = `${pluginId}RecoveryPhrase`
+  const asMnemonicKeys = asObject({
+    [mnemonicName]: asString,
     walletContract: asString
   })
+  const asSeedKeys = asObject({
+    [keyName]: asTonKey,
+    walletContract: asTonWalletContract
+  })
+  const asRecoveryPhrase = asObject({ [phraseName]: asOptional(asString) })
 
-  return asCodec(
+  return asCodec<TonPrivateKeys>(
     raw => {
-      const from = asKeys(raw)
+      // Released versions read a mnemonic whenever there is one:
+      const mnemonicKeys = asMaybe(asMnemonicKeys)(raw)
+      if (mnemonicKeys != null) {
+        return { mnemonic: mnemonicKeys[mnemonicName], walletContract: 'v5r1' }
+      }
+
+      const seedKeys = asSeedKeys(raw)
       return {
-        mnemonic: from[`${pluginId}Mnemonic`],
-        walletContract: from.walletContract
+        key: seedKeys[keyName],
+        recoveryPhrase: asRecoveryPhrase(raw)[phraseName],
+        walletContract: seedKeys.walletContract
       }
     },
     clean => {
-      return {
-        [`${pluginId}Mnemonic`]: clean.mnemonic,
+      if ('mnemonic' in clean) {
+        return {
+          [mnemonicName]: clean.mnemonic,
+          walletContract: clean.walletContract
+        }
+      }
+      const keys: Record<string, string> = {
+        [keyName]: clean.key,
         walletContract: clean.walletContract
       }
+      if (clean.recoveryPhrase != null) keys[phraseName] = clean.recoveryPhrase
+      return keys
     }
   )
 }
 export const wasTonPrivateKeys = (pluginId: string): Cleaner<TonPrivateKeys> =>
   uncleaner(asTonPrivateKeys(pluginId))
+
+export const asTonImportOptions = asObject({
+  walletContract: asOptional(asTonWalletContract, 'v5r1')
+})
+
+/**
+ * Public keys cached by app versions before v4r2 support
+ * have no `walletContract`, and those versions only made v5r1 wallets.
+ */
+export const asSafeTonWalletInfo = asWalletInfo(
+  asObject({
+    publicKey: asString,
+    walletContract: asOptional(asTonWalletContract, 'v5r1')
+  })
+)
+export type SafeTonWalletInfo = ReturnType<typeof asSafeTonWalletInfo>
 
 const asBigInt = (val: any): BigInt => {
   if (typeof val !== 'bigint') {

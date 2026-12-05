@@ -1,4 +1,3 @@
-import { mnemonicToPrivateKey } from '@ton/crypto'
 import {
   Address,
   beginCell,
@@ -12,8 +11,7 @@ import {
   SendMode,
   storeMessage,
   storeMessageRelaxed,
-  TonClient,
-  WalletContractV5R1
+  TonClient
 } from '@ton/ton'
 import { add, gt, lt, sub } from 'biggystring'
 import {
@@ -37,11 +35,7 @@ import { PluginEnvironment } from '../common/innerPlugin'
 import { getRandomDelayMs } from '../common/network'
 import { asyncWaterfall } from '../common/promiseUtils'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
-import {
-  asSafeCommonWalletInfo,
-  MakeTxParams,
-  SafeCommonWalletInfo
-} from '../common/types'
+import { MakeTxParams } from '../common/types'
 import { snooze } from '../common/utils'
 import {
   asDrpcAddressInfo,
@@ -50,45 +44,51 @@ import {
   asDrpcSendBoc,
   parseSeqnoFromStack
 } from './tonDrpc'
+import { getTonKeyPair } from './tonKeys'
 import { TonTools } from './TonTools'
 import {
   asParsedTx,
+  asSafeTonWalletInfo,
   asTonMakeTxParams,
   asTonPrivateKeys,
   asTonTxOtherParams,
   asTonWalletOtherData,
   ParsedTx,
+  SafeTonWalletInfo,
   TonNetworkInfo,
   TonWalletOtherData
 } from './tonTypes'
+import { makeTonWallet, TonTransferArgs, TonWallet } from './tonWallets'
 
 const ADDRESS_POLL_MILLISECONDS = getRandomDelayMs(20000)
 
 export class TonEngine extends CurrencyEngine<
   TonTools,
-  SafeCommonWalletInfo,
+  SafeTonWalletInfo,
   TokenSyncTracker
 > {
   log: EdgeLog
   networkInfo: TonNetworkInfo
   otherData!: TonWalletOtherData
 
-  wallet: WalletContractV5R1
+  wallet: TonWallet
   archiveTransactions: boolean
 
   constructor(
     env: PluginEnvironment<TonNetworkInfo>,
     tools: TonTools,
-    walletInfo: SafeCommonWalletInfo,
+    walletInfo: SafeTonWalletInfo,
     opts: EdgeCurrencyEngineOptions
   ) {
     super(env, tools, walletInfo, opts, makeTokenSyncTracker)
     this.networkInfo = env.networkInfo
     this.log = env.log
 
-    this.wallet = WalletContractV5R1.create({
-      publicKey: Buffer.from(base16.parse(walletInfo.keys.publicKey))
-    })
+    const { publicKey, walletContract } = walletInfo.keys
+    this.wallet = makeTonWallet(
+      walletContract,
+      Buffer.from(base16.parse(publicKey))
+    )
 
     // Only the first query needs to use archive nodes
     this.archiveTransactions = true
@@ -323,7 +323,7 @@ export class TonEngine extends CurrencyEngine<
       bounce: false
     })
 
-    const transferArgs: Parameters<WalletContractV5R1['createTransfer']>[0] = {
+    const transferArgs: TonTransferArgs = {
       sendMode: SendMode.IGNORE_ERRORS + SendMode.PAY_GAS_SEPARATELY,
       messages: [transferMessage],
 
@@ -403,7 +403,7 @@ export class TonEngine extends CurrencyEngine<
   ): Promise<EdgeTransaction> {
     const { unsignedTxBase64 } = asTonTxOtherParams(edgeTransaction.otherParams)
     const keys = asTonPrivateKeys(this.currencyInfo.pluginId)(privateKeys)
-    const keyPair = await mnemonicToPrivateKey(keys.mnemonic.split(' '))
+    const keyPair = await getTonKeyPair(keys)
 
     const messageSlice = Cell.fromBoc(
       Buffer.from(base64.parse(unsignedTxBase64))
@@ -429,7 +429,7 @@ export class TonEngine extends CurrencyEngine<
       seqno = parseSeqnoFromStack(seqnoResult.stack)
     }
 
-    const transferArgs: Parameters<WalletContractV5R1['createTransfer']>[0] = {
+    const transferArgs: TonTransferArgs = {
       sendMode: SendMode.IGNORE_ERRORS + SendMode.PAY_GAS_SEPARATELY,
       messages: [transferMessage],
       seqno,
@@ -608,15 +608,14 @@ export class TonEngine extends CurrencyEngine<
         bounce
       })
 
-      const transferArgs: Parameters<WalletContractV5R1['createTransfer']>[0] =
-        {
-          sendMode: SendMode.IGNORE_ERRORS + SendMode.PAY_GAS_SEPARATELY,
-          messages: [transferMessage],
+      const transferArgs: TonTransferArgs = {
+        sendMode: SendMode.IGNORE_ERRORS + SendMode.PAY_GAS_SEPARATELY,
+        messages: [transferMessage],
 
-          // Fake data that doesn't impact fee calc
-          seqno: 0,
-          secretKey: Buffer.alloc(64)
-        }
+        // Fake data that doesn't impact fee calc
+        seqno: 0,
+        secretKey: Buffer.alloc(64)
+      }
       const transfer = this.wallet.createTransfer(transferArgs)
 
       let networkFee = '0'
@@ -687,7 +686,7 @@ export async function makeCurrencyEngine(
   walletInfo: EdgeWalletInfo,
   opts: EdgeCurrencyEngineOptions
 ): Promise<EdgeCurrencyEngine> {
-  const safeWalletInfo = asSafeCommonWalletInfo(walletInfo)
+  const safeWalletInfo = asSafeTonWalletInfo(walletInfo)
 
   const engine = new TonEngine(env, tools, safeWalletInfo, opts)
 

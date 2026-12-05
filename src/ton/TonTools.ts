@@ -1,9 +1,8 @@
 import { createFetchAdapter } from '@haverstack/axios-fetch-adapter'
 import { Address } from '@ton/core'
-import { mnemonicToPrivateKey } from '@ton/crypto'
 import { TonClient } from '@ton/ton'
 import { div } from 'biggystring'
-import { entropyToMnemonic, validateMnemonic } from 'bip39'
+import { validateMnemonic } from 'bip39'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
@@ -26,11 +25,21 @@ import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
 import { getLegacyDenomination, mergeDeeply } from '../common/utils'
 import { fetchDrpc as fetchDrpcRequest } from './tonDrpc'
 import {
+  bip39ToTonKey,
+  getTonDisplayPhrase,
+  getTonKeyPair,
+  getTonPrivateKey,
+  isTonMnemonic,
+  makeTonMnemonic
+} from './tonKeys'
+import {
+  asTonImportOptions,
   asTonInitOptions,
   asTonPrivateKeys,
   TonInfoPayload,
   TonInitOptions,
   TonNetworkInfo,
+  TonPrivateKeys,
   wasTonPrivateKeys
 } from './tonTypes'
 
@@ -121,7 +130,12 @@ export class TonTools implements EdgeCurrencyTools {
   ): Promise<string> {
     const { pluginId } = this.currencyInfo
     const keys = asTonPrivateKeys(pluginId)(privateWalletInfo.keys)
-    return `${keys.mnemonic}\n\nVersion: ${keys.walletContract}`
+    const privateKey = await getTonPrivateKey(keys)
+    const details = `Private Key:\n${privateKey}\n\nVersion:\n${keys.walletContract}`
+
+    const phrase = await getTonDisplayPhrase(keys)
+    if (phrase == null) return details
+    return `Seed Phrase:\n${phrase}\n\n${details}`
   }
 
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {
@@ -129,14 +143,48 @@ export class TonTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
-  async importPrivateKey(input: string): Promise<JsonObject> {
-    const isValid = validateMnemonic(input)
-    if (!isValid) throw new Error('Invalid mnemonic')
+  async importPrivateKey(
+    userInput: string,
+    opts: JsonObject = {}
+  ): Promise<JsonObject> {
+    const { pluginId } = this.currencyInfo
+    const { walletContract } = asTonImportOptions(opts)
+    const input = userInput.trim()
 
-    return wasTonPrivateKeys(this.currencyInfo.pluginId)({
-      mnemonic: input,
-      walletContract: this.networkInfo.defaultWalletContract
-    })
+    // A private key, as Edge and other wallets show it:
+    if (/^[0-9a-fA-F]{64}$/.test(input)) {
+      return wasTonPrivateKeys(pluginId)({
+        key: input.toLowerCase(),
+        walletContract
+      })
+    }
+
+    // TON's own phrases, as Tonkeeper, Tonhub and MyTonWallet create them.
+    // Other wallets also read these TON's way before trying BIP39:
+    const phrase = input.toLowerCase().split(/\s+/).join(' ')
+    if (await isTonMnemonic(phrase)) {
+      const keys: TonPrivateKeys = { mnemonic: phrase, walletContract: 'v5r1' }
+
+      // Released versions build a v5r1 wallet from any mnemonic,
+      // so other contracts need the key layout:
+      if (walletContract === 'v5r1') return wasTonPrivateKeys(pluginId)(keys)
+      return wasTonPrivateKeys(pluginId)({
+        key: await getTonPrivateKey(keys),
+        recoveryPhrase: phrase,
+        walletContract
+      })
+    }
+
+    // BIP39 phrases, at the path Tonkeeper, MyTonWallet and Trust Wallet use:
+    if (validateMnemonic(phrase)) {
+      return wasTonPrivateKeys(pluginId)({
+        key: await bip39ToTonKey(phrase),
+        recoveryPhrase: phrase,
+        walletContract
+      })
+    }
+
+    throw new Error('Invalid mnemonic')
   }
 
   async createPrivateKey(walletType: string): Promise<JsonObject> {
@@ -144,9 +192,7 @@ export class TonTools implements EdgeCurrencyTools {
       throw new Error('InvalidWalletType')
     }
 
-    const entropy = Buffer.from(this.io.random(32))
-    const mnemonic = entropyToMnemonic(entropy)
-
+    const mnemonic = await makeTonMnemonic(bytes => this.io.random(bytes))
     return await this.importPrivateKey(mnemonic)
   }
 
@@ -155,13 +201,11 @@ export class TonTools implements EdgeCurrencyTools {
       throw new Error('InvalidWalletType')
     }
 
-    const { mnemonic } = asTonPrivateKeys(this.currencyInfo.pluginId)(
-      walletInfo.keys
-    )
-    const keyPair = await mnemonicToPrivateKey(mnemonic.split(' '))
+    const keys = asTonPrivateKeys(this.currencyInfo.pluginId)(walletInfo.keys)
+    const keyPair = await getTonKeyPair(keys)
     const publicKeyHex = base16.stringify(keyPair.publicKey)
 
-    return { publicKey: publicKeyHex }
+    return { publicKey: publicKeyHex, walletContract: keys.walletContract }
   }
 
   async parseUri(

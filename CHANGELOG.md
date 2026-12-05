@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- added: (TON) Import 64-character hex private keys
+- added: (TON) Import TON-native 24-word recovery phrases, like those from Tonkeeper, Tonhub and MyTonWallet
+- added: (TON) Import v4r2 wallets, the contract Tonhub and Trust Wallet use, with the `walletContract` import option
+- changed: (TON) Create new wallets with TON-native recovery phrases, which other TON wallets restore at the same address
+- changed: (TON) Import BIP39 recovery phrases at m/44'/607'/0', the path Tonkeeper, MyTonWallet and Trust Wallet use. Older Edge TON wallets now restore from their private key instead of their recovery phrase
+- fixed: (TON) Show each wallet's 64-character private key, which other TON wallets import at the same address. They open a different address from the recovery phrases Edge used to create
+
 ## 4.108.0 (2026-11-25)
 
 - added: (Monero) `signBytes`, which signs with the wallet's spend key, so a wallet can prove ownership of its address
