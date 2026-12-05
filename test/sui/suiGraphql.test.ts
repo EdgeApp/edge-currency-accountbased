@@ -13,7 +13,6 @@ import {
   cleanGraphqlMoveFunction,
   cleanGraphqlObjects,
   cleanGraphqlSimulation,
-  cleanGraphqlTransactions,
   SuiCursorError,
   SuiGraphqlError,
   toNormalizedMoveType,
@@ -91,15 +90,24 @@ const jsonRpcTransaction: SuiHistoryTx = {
   ]
 }
 
-const makeResponse = (rows: unknown[]): unknown => ({
-  data: { multiGetTransactions: rows }
-})
+/** Reads `graphqlTransaction` back as one `HISTORY_QUERY` page holds it. */
+const cleanOne = (): ReturnType<
+  typeof cleanGraphqlHistoryPage
+>['transactions'][number] =>
+  cleanGraphqlHistoryPage({
+    data: {
+      address: {
+        transactions: {
+          pageInfo: { hasNextPage: false, endCursor: 'cursor-1' },
+          nodes: [graphqlTransaction]
+        }
+      }
+    }
+  }).transactions[0]
 
 describe('toSuiHistoryTx', function () {
   it('rebuilds the transaction JSON-RPC returns', function () {
-    const [tx] = cleanGraphqlTransactions(makeResponse([graphqlTransaction]), [
-      DIGEST
-    ])
+    const tx = cleanOne()
     assert.deepEqual(
       toSuiHistoryTx(tx, tx.effects.balanceChanges.nodes),
       jsonRpcTransaction
@@ -107,9 +115,7 @@ describe('toSuiHistoryTx', function () {
   })
 
   it('uses the balance changes it is handed', function () {
-    const [tx] = cleanGraphqlTransactions(makeResponse([graphqlTransaction]), [
-      DIGEST
-    ])
+    const tx = cleanOne()
     const { nodes } = tx.effects.balanceChanges
     const out = toSuiHistoryTx(tx, [...nodes, ...nodes])
     assert.equal(out.balanceChanges?.length, 2)
@@ -132,61 +138,6 @@ describe('toRpcBalanceChanges', function () {
       { amount: '5', coinType: { repr: usdc }, owner: null }
     ])
     assert.deepEqual(changes, [])
-  })
-})
-
-describe('cleanGraphqlTransactions', function () {
-  const other = { ...graphqlTransaction, digest: 'other' }
-
-  it('returns transactions in the order asked', function () {
-    const txs = cleanGraphqlTransactions(
-      makeResponse([graphqlTransaction, other]),
-      ['other', DIGEST]
-    )
-    assert.deepEqual(
-      txs.map(tx => tx.digest),
-      ['other', DIGEST]
-    )
-  })
-
-  it('throws when the service does not hold a digest', function () {
-    assert.throws(
-      () =>
-        cleanGraphqlTransactions(makeResponse([graphqlTransaction, null]), [
-          DIGEST,
-          'other'
-        ]),
-      /no transaction other/
-    )
-  })
-
-  it('throws when a transaction is missing what history sync reads', function () {
-    for (const effects of [
-      null,
-      { ...graphqlTransaction.effects, checkpoint: null },
-      { ...graphqlTransaction.effects, timestamp: null },
-      { ...graphqlTransaction.effects, gasEffects: null }
-    ]) {
-      assert.throws(
-        () =>
-          cleanGraphqlTransactions(
-            makeResponse([{ ...graphqlTransaction, effects }]),
-            [DIGEST]
-          ),
-        /is incomplete/
-      )
-    }
-  })
-
-  it('throws on a GraphQL error', function () {
-    assert.throws(
-      () =>
-        cleanGraphqlTransactions(
-          { data: null, errors: [{ message: 'Request timed out' }] },
-          [DIGEST]
-        ),
-      /Request timed out/
-    )
   })
 })
 
@@ -314,14 +265,19 @@ describe('cleanGraphqlHistoryPage', function () {
     )
   })
 
-  it('throws for an incomplete transaction', function () {
-    assert.throws(
-      () =>
-        cleanGraphqlHistoryPage(
-          page([{ ...graphqlTransaction, effects: null }])
-        ),
-      new RegExp(`transaction ${DIGEST} is incomplete`)
-    )
+  it('throws when a transaction is missing what history sync reads', function () {
+    for (const effects of [
+      null,
+      { ...graphqlTransaction.effects, checkpoint: null },
+      { ...graphqlTransaction.effects, timestamp: null },
+      { ...graphqlTransaction.effects, gasEffects: null }
+    ]) {
+      assert.throws(
+        () =>
+          cleanGraphqlHistoryPage(page([{ ...graphqlTransaction, effects }])),
+        new RegExp(`transaction ${DIGEST} is incomplete`)
+      )
+    }
   })
 })
 

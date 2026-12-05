@@ -1,5 +1,4 @@
 import { fromHex } from '@mysten/bcs'
-import { SuiClient, SuiHTTPTransport } from '@mysten/sui/client'
 import {
   decodeSuiPrivateKey,
   encodeSuiPrivateKey
@@ -36,11 +35,8 @@ import {
 import {
   BALANCE_CHANGES_QUERY,
   cleanGraphqlBalanceChanges,
-  cleanGraphqlTransactions,
-  GRAPHQL_TRANSACTIONS_PER_REQUEST,
   SuiGraphqlTransaction,
-  toSuiHistoryTx,
-  TRANSACTIONS_QUERY
+  toSuiHistoryTx
 } from './suiGraphql'
 import { makeSuiResolverClient, SuiResolverClient } from './suiGraphqlClient'
 import {
@@ -68,7 +64,6 @@ export class SuiTools implements EdgeCurrencyTools {
   initOptions: JsonObject
 
   private readonly env: PluginEnvironment<SuiNetworkInfo>
-  private readonly clients = new Map<string, SuiClient>()
 
   /** Earliest time each node may be called again, keyed by URL. */
   private readonly nextSlot = new Map<string, number>()
@@ -91,30 +86,8 @@ export class SuiTools implements EdgeCurrencyTools {
     return this.env.networkInfo
   }
 
-  get rpcNodes(): string[] {
-    return this.networkInfo.rpcNodes
-  }
-
-  get rpcNodesArchival(): string[] {
-    return this.networkInfo.rpcNodesArchival
-  }
-
   get graphqlNodes(): string[] {
     return this.networkInfo.graphqlNodes
-  }
-
-  getClient(url: string): SuiClient {
-    let client = this.clients.get(url)
-    if (client == null) {
-      client = new SuiClient({
-        transport: new SuiHTTPTransport({
-          url,
-          fetch: this.io.fetch as typeof fetch
-        })
-      })
-      this.clients.set(url, client)
-    }
-    return client
   }
 
   /**
@@ -129,49 +102,6 @@ export class SuiTools implements EdgeCurrencyTools {
     const slot = Math.max(now, this.nextSlot.get(url) ?? 0)
     this.nextSlot.set(url, slot + gapMs)
     if (slot > now) await snooze(slot - now)
-  }
-
-  /** Run `fn` against one node, throttled and time-boxed. */
-  async callRpc<T>(
-    url: string,
-    fn: (client: SuiClient) => Promise<T>
-  ): Promise<T> {
-    await this.throttle(url)
-    return await timeout(
-      fn(this.getClient(url)),
-      RPC_TIMEOUT_MS,
-      new Error(`Sui RPC timed out: ${url}`)
-    )
-  }
-
-  /**
-   * Race `fn` across nodes, staggered. Shuffled because the race only reaches
-   * past the first node when that one is slow or failing, so a fixed order
-   * would send every healthy request to one provider and leave the rest as
-   * untested spares.
-   */
-  async raceRpc<T>(
-    urls: string[],
-    fn: (client: SuiClient) => Promise<T>
-  ): Promise<T> {
-    this.assertNodes(urls)
-    const funcs = shuffleArray([...urls]).map(
-      url => async () => await this.callRpc(url, fn)
-    )
-    return await asyncStaggeredRace(funcs, STAGGER_INTERVAL_MS)
-  }
-
-  /**
-   * Run `fn` against every node at once, resolving on the first success. For
-   * idempotent writes, where submitting more than once is harmless and
-   * redundancy matters more than choosing a single node.
-   */
-  async blastRpc<T>(
-    urls: string[],
-    fn: (client: SuiClient) => Promise<T>
-  ): Promise<T> {
-    this.assertNodes(urls)
-    return await promiseAny(urls.map(async url => await this.callRpc(url, fn)))
   }
 
   /** Send one GraphQL query to one node, throttled and time-boxed. */
@@ -200,10 +130,12 @@ export class SuiTools implements EdgeCurrencyTools {
   }
 
   /**
-   * Race `fn` across the GraphQL nodes, staggered and shuffled as in
-   * `raceRpc`. `fn` gets one node's URL and may send that node several
-   * requests, so reads that must agree (a build and its fee simulation, the
-   * pages of one balance read) all come from the same node.
+   * Race `fn` across the GraphQL nodes, staggered. Shuffled because the race
+   * only reaches past the first node when that one is slow or failing, so a
+   * fixed order would send every healthy request to one node. `fn` gets one
+   * node's URL and may send that node several requests, so reads that must
+   * agree (a build and its fee simulation, the pages of one balance read)
+   * all come from the same node.
    */
   async raceGraphql<T>(fn: (url: string) => Promise<T>): Promise<T> {
     const urls = this.graphqlNodes
@@ -214,8 +146,8 @@ export class SuiTools implements EdgeCurrencyTools {
 
   /**
    * Run `fn` against every GraphQL node at once, resolving on the first
-   * success, as `blastRpc` does. For transaction execution, where a duplicate
-   * submission is harmless.
+   * success. For transaction execution, where a duplicate submission is
+   * harmless and redundancy matters more than choosing a single node.
    */
   async blastGraphql<T>(fn: (url: string) => Promise<T>): Promise<T> {
     const urls = this.graphqlNodes
@@ -265,48 +197,6 @@ export class SuiTools implements EdgeCurrencyTools {
     return toSuiHistoryTx(tx, balanceChanges)
   }
 
-  private async fetchGraphqlTransactionsFrom(
-    url: string,
-    digests: string[]
-  ): Promise<SuiHistoryTx[]> {
-    const out: SuiHistoryTx[] = []
-    for (let i = 0; i < digests.length; i += GRAPHQL_TRANSACTIONS_PER_REQUEST) {
-      const keys = digests.slice(i, i + GRAPHQL_TRANSACTIONS_PER_REQUEST)
-      const txs = cleanGraphqlTransactions(
-        await this.callGraphql(url, TRANSACTIONS_QUERY, { keys }),
-        keys
-      )
-
-      for (const tx of txs) {
-        out.push(await this.loadHistoryTx(url, tx))
-      }
-    }
-    return out
-  }
-
-  /**
-   * Loads transactions in full by digest, in the order given. Either every
-   * digest comes back or this throws: history sync moves its cursor past
-   * whatever it is handed, so a partial answer would lose transactions.
-   */
-  async fetchGraphqlTransactions(digests: string[]): Promise<SuiHistoryTx[]> {
-    const urls = shuffleArray([...this.graphqlNodes])
-    let lastError: Error | undefined
-    for (const url of urls) {
-      try {
-        return await this.fetchGraphqlTransactionsFrom(url, digests)
-      } catch (error: unknown) {
-        lastError = error instanceof Error ? error : new Error(String(error))
-      }
-    }
-    throw (
-      lastError ??
-      new Error(
-        `No Sui GraphQL nodes configured for ${this.currencyInfo.pluginId}`
-      )
-    )
-  }
-
   /**
    * An empty list is a misconfiguration rather than a failure to retry, and
    * it has to be caught before `promiseAny`, which never settles when handed
@@ -315,7 +205,7 @@ export class SuiTools implements EdgeCurrencyTools {
   private assertNodes(urls: string[]): void {
     if (urls.length === 0) {
       throw new Error(
-        `No Sui RPC nodes configured for ${this.currencyInfo.pluginId}`
+        `No Sui GraphQL nodes configured for ${this.currencyInfo.pluginId}`
       )
     }
   }
