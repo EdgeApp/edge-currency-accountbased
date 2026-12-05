@@ -38,9 +38,11 @@ import {
   cleanGraphqlBalanceChanges,
   cleanGraphqlTransactions,
   GRAPHQL_TRANSACTIONS_PER_REQUEST,
+  SuiGraphqlTransaction,
   toSuiHistoryTx,
   TRANSACTIONS_QUERY
 } from './suiGraphql'
+import { makeSuiResolverClient, SuiResolverClient } from './suiGraphqlClient'
 import {
   asSuiPrivateKeys,
   SuiHistoryTx,
@@ -173,7 +175,7 @@ export class SuiTools implements EdgeCurrencyTools {
   }
 
   /** Send one GraphQL query to one node, throttled and time-boxed. */
-  private async callGraphql(
+  async callGraphql(
     url: string,
     query: string,
     variables: JsonObject
@@ -197,6 +199,72 @@ export class SuiTools implements EdgeCurrencyTools {
     )
   }
 
+  /**
+   * Race `fn` across the GraphQL nodes, staggered and shuffled as in
+   * `raceRpc`. `fn` gets one node's URL and may send that node several
+   * requests, so reads that must agree (a build and its fee simulation, the
+   * pages of one balance read) all come from the same node.
+   */
+  async raceGraphql<T>(fn: (url: string) => Promise<T>): Promise<T> {
+    const urls = this.graphqlNodes
+    this.assertNodes(urls)
+    const funcs = shuffleArray([...urls]).map(url => async () => await fn(url))
+    return await asyncStaggeredRace(funcs, STAGGER_INTERVAL_MS)
+  }
+
+  /**
+   * Run `fn` against every GraphQL node at once, resolving on the first
+   * success, as `blastRpc` does. For transaction execution, where a duplicate
+   * submission is harmless.
+   */
+  async blastGraphql<T>(fn: (url: string) => Promise<T>): Promise<T> {
+    const urls = this.graphqlNodes
+    this.assertNodes(urls)
+    return await promiseAny(urls.map(async url => await fn(url)))
+  }
+
+  /**
+   * A client for `Transaction.build` that answers the SDK resolver from one
+   * GraphQL node, so the coins, objects and gas price it reads agree with
+   * each other and with a simulation sent to the same node.
+   */
+  makeResolverClient(url: string): SuiResolverClient {
+    return makeSuiResolverClient(
+      async (query, variables) => await this.callGraphql(url, query, variables)
+    )
+  }
+
+  /**
+   * Completes one transaction from a GraphQL page: a transaction with more
+   * balance changes than fit in its page gets the rest from `url`.
+   */
+  async loadHistoryTx(
+    url: string,
+    tx: SuiGraphqlTransaction
+  ): Promise<SuiHistoryTx> {
+    const { nodes, pageInfo } = tx.effects.balanceChanges
+    const balanceChanges = [...nodes]
+    let { hasNextPage, endCursor: after } = pageInfo
+    while (hasNextPage) {
+      if (after == null) {
+        throw new Error(
+          `Sui GraphQL gave no cursor for the balance changes of ${tx.digest}`
+        )
+      }
+      const page = cleanGraphqlBalanceChanges(
+        await this.callGraphql(url, BALANCE_CHANGES_QUERY, {
+          digest: tx.digest,
+          after
+        }),
+        tx.digest
+      )
+      balanceChanges.push(...page.nodes)
+      hasNextPage = page.pageInfo.hasNextPage
+      after = page.pageInfo.endCursor
+    }
+    return toSuiHistoryTx(tx, balanceChanges)
+  }
+
   private async fetchGraphqlTransactionsFrom(
     url: string,
     digests: string[]
@@ -210,27 +278,7 @@ export class SuiTools implements EdgeCurrencyTools {
       )
 
       for (const tx of txs) {
-        const { nodes, pageInfo } = tx.effects.balanceChanges
-        const balanceChanges = [...nodes]
-        let { hasNextPage, endCursor: after } = pageInfo
-        while (hasNextPage) {
-          if (after == null) {
-            throw new Error(
-              `Sui GraphQL gave no cursor for the balance changes of ${tx.digest}`
-            )
-          }
-          const page = cleanGraphqlBalanceChanges(
-            await this.callGraphql(url, BALANCE_CHANGES_QUERY, {
-              digest: tx.digest,
-              after
-            }),
-            tx.digest
-          )
-          balanceChanges.push(...page.nodes)
-          hasNextPage = page.pageInfo.hasNextPage
-          after = page.pageInfo.endCursor
-        }
-        out.push(toSuiHistoryTx(tx, balanceChanges))
+        out.push(await this.loadHistoryTx(url, tx))
       }
     }
     return out
