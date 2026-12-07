@@ -534,9 +534,9 @@ export const builtinTokens: EdgeTokenMap = {
     }
   },
   '7d1afa7b718fb893db30a3abc0cfc608aacfebb0': {
-    currencyCode: 'MATIC',
+    currencyCode: 'MATICV1',
     displayName: 'Polygon (old)',
-    denominations: [{ name: 'MATIC', multiplier: '1000000000000000000' }],
+    denominations: [{ name: 'MATICV1', multiplier: '1000000000000000000' }],
     networkLocation: {
       contractAddress: '0x7d1afa7b718fb893db30a3abc0cfc608aacfebb0'
     }
@@ -662,9 +662,9 @@ export const builtinTokens: EdgeTokenMap = {
     }
   },
   '455e53cbb86018ac2b8092fdcd39d8444affc3f6': {
-    currencyCode: 'POL',
+    currencyCode: 'MATIC',
     displayName: 'Polygon',
-    denominations: [{ name: 'POL', multiplier: '1000000000000000000' }],
+    denominations: [{ name: 'MATIC', multiplier: '1000000000000000000' }],
     networkLocation: {
       contractAddress: '0x455e53CBB86018Ac2B8092FdCd39d8444aFFC3F6'
     }
@@ -1171,6 +1171,12 @@ const networkFees: EthereumFees = {
 
 // Exported for fee provider test
 const networkInfo: EthereumNetworkInfo = {
+  // The POL token took the MATIC code in 2026 and the old token moved to
+  // MATICV1. Data saved by code predates that and means the old token by MATIC.
+  renamedCurrencyCodes: {
+    MATIC: '7d1afa7b718fb893db30a3abc0cfc608aacfebb0',
+    POL: '455e53cbb86018ac2b8092fdcd39d8444affc3f6'
+  },
   addressQueryLookbackBlocks: 8, // 2 minutes
   networkAdapterConfigs: [
     {

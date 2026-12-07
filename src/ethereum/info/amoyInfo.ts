@@ -41,6 +41,8 @@ const networkFees: EthereumFees = {
 }
 
 const networkInfo: EthereumNetworkInfo = {
+  // Renamed back to MATIC in 2026
+  renamedCurrencyCodes: { POL: '' },
   addressQueryLookbackBlocks: 4, // 2 minutes
   networkAdapterConfigs: [
     {
@@ -82,7 +84,7 @@ const networkInfo: EthereumNetworkInfo = {
 
 export const currencyInfo: EdgeCurrencyInfo = {
   canReplaceByFee: true,
-  currencyCode: 'POL',
+  currencyCode: 'MATIC',
   evmChainId: 80002,
   customFeeTemplate: evmCustomFeeTemplate,
   customTokenTemplate: evmCustomTokenTemplate,
@@ -98,14 +100,14 @@ export const currencyInfo: EdgeCurrencyInfo = {
 
   denominations: [
     {
-      name: 'POL',
+      name: 'MATIC',
       multiplier: '1000000000000000000',
-      symbol: 'POL'
+      symbol: 'MATIC'
     },
     {
-      name: 'mPOL',
+      name: 'mMATIC',
       multiplier: '1000000000000000',
-      symbol: 'mPOL'
+      symbol: 'mMATIC'
     }
   ],
 

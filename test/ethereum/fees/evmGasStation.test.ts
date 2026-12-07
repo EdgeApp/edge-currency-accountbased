@@ -11,7 +11,7 @@ const GAS_STATION_URL = 'https://gasstation.example.com/v2'
 describe('fetchFeesFromEvmGasStation', function () {
   const currencyInfo = {
     pluginId: 'polygon',
-    currencyCode: 'POL'
+    currencyCode: 'MATIC'
   } as unknown as EdgeCurrencyInfo
 
   const makeNetworkInfo = (

@@ -387,7 +387,7 @@ export const getEvmScanApiKey = (
     )
     return bscscanApiKey
   }
-  if (currencyCode === 'POL' && polygonscanApiKey != null) {
+  if (currencyCode === 'MATIC' && polygonscanApiKey != null) {
     log.warn(
       "INIT OPTION 'polygonscanApiKey' IS DEPRECATED. USE 'evmScanApiKey' INSTEAD"
     )
