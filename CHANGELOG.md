@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- changed: (Cardano) Remove Blockfrost from transaction broadcasts, since the service is shutting down
+
 ## 4.108.0 (2026-11-25)
 
 - added: (Monero) `signBytes`, which signs with the wallet's spend key, so a wallet can prove ownership of its address

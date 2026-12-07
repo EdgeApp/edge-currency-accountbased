@@ -11,7 +11,6 @@ import {
 const networkInfo: CardanoNetworkInfo = {
   networkId: 0,
   koiosServer: 'https://preprod.koios.rest',
-  blockfrostServer: 'https://cardano-preprod.blockfrost.io',
   maestroServer: 'https://preprod.gomaestro-api.org'
 }
 
