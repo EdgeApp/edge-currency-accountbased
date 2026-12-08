@@ -21,6 +21,7 @@ import {
 
 import { asIntegerString } from '../../common/types'
 import { decimalToHex, pickRandom, safeErrorMessage } from '../../common/utils'
+import type { EthereumEngine } from '../EthereumEngine'
 import {
   BroadcastResults,
   EdgeTransactionsBlockHeightTuple,
@@ -45,6 +46,14 @@ import {
   NetworkAdapter,
   RateLimitError
 } from './networkAdapterTypes'
+
+/**
+ * Per-server-list moment (ms since epoch) before which `fetchInternalTxs` is
+ * skipped after a throttle reply, shared by every wallet on the same servers
+ * so one rate limit pauses all of them instead of each rediscovering it.
+ */
+const internalTxsCooldownUntil = new Map<string, number>()
+const INTERNAL_TXS_COOLDOWN_MS = 60 * 1000
 
 interface GetEthscanAllTxsOptions {
   contractAddress?: string
@@ -72,6 +81,14 @@ export interface EvmScanAdapterConfig {
 
   /** Whether the API supports gastracker module */
   gastrackerSupport?: boolean
+
+  /**
+   * Serve `fetchInternalTxs`, so the engine merges this API's internal
+   * transactions into the history of a source that cannot report them (the
+   * Alchemy adapter on networks without the `internal` category). Without it
+   * internal transactions come only from this adapter's own `fetchTxs`.
+   */
+  internalTxsSource?: boolean
 }
 
 export class EvmScanAdapter<
@@ -79,7 +96,10 @@ export class EvmScanAdapter<
     | EvmScanAdapterConfig
     | BlockscoutAdapterConfig = EvmScanAdapterConfig
 > extends NetworkAdapter<Config> {
-  /** Blockscout serves these separately; see `BlockscoutAdapter` */
+  /**
+   * Set when the config asks for `internalTxsSource`; `BlockscoutAdapter`
+   * always serves it
+   */
   fetchInternalTxs:
     | ((params: GetTxsParams) => Promise<EthereumNetworkUpdate>)
     | null = null
@@ -102,6 +122,23 @@ export class EvmScanAdapter<
   getBaseFeePerGas = null
   multicastRpc = null
   subscribeAddressSync = null
+
+  constructor(ethEngine: EthereumEngine, config: Config) {
+    super(ethEngine, config)
+    // An empty server list would answer with zero rows marked
+    // `includesInternal`, and a network that disables the endpoint would make
+    // every call throw and leave each native sync partial; both stay out of
+    // the waterfall instead. The engine copies `networkInfo` when it is
+    // created, so an info-server override is already applied here.
+    if (
+      config.type === 'evmscan' &&
+      config.internalTxsSource === true &&
+      config.servers.length > 0 &&
+      ethEngine.networkInfo.disableEvmScanInternal !== true
+    ) {
+      this.fetchInternalTxs = this.fetchInternalTxList
+    }
+  }
 
   /** Nullable so a subclass can leave the waterfall; see `BlockscoutAdapter` */
   fetchBlockheight: (() => Promise<EthereumNetworkUpdate>) | null =
@@ -531,6 +568,69 @@ export class EvmScanAdapter<
     }
 
     return l1RollupFee
+  }
+
+  protected makeTxsUpdate(
+    tokenId: EdgeTokenId,
+    startBlock: number,
+    edgeTransactions: EdgeTransactionsBlockHeightTuple['edgeTransactions'],
+    server: string | undefined,
+    options: { includesInternal: boolean }
+  ): EthereumNetworkUpdate {
+    const tuple: EdgeTransactionsBlockHeightTuple = {
+      blockHeight: startBlock,
+      edgeTransactions,
+      includesInternal: options.includesInternal
+    }
+    const maxBlockHeight = edgeTransactions.reduce((max, tx) => {
+      return Math.max(max, tx.blockHeight)
+    }, 0)
+    return {
+      tokenTxs: new Map([[tokenId, tuple]]),
+      blockHeight: maxBlockHeight,
+      server: server ?? ''
+    }
+  }
+
+  /**
+   * `fetchInternalTxs` for `BlockscoutAdapter` and for an `evmscan` config
+   * with `internalTxsSource`: pages `txlistinternal` into a native tuple.
+   */
+  protected readonly fetchInternalTxList = async (
+    params: GetTxsParams
+  ): Promise<EthereumNetworkUpdate> => {
+    const { startBlock } = params
+    const cooldownKey = this.config.servers.join(',')
+    const cooldownUntil = internalTxsCooldownUntil.get(cooldownKey) ?? 0
+    if (Date.now() < cooldownUntil) {
+      throw new Error(
+        `Internal transactions from ${cooldownKey} paused ${Math.ceil(
+          (cooldownUntil - Date.now()) / 1000
+        )}s after a rate limit`
+      )
+    }
+
+    let response: Awaited<ReturnType<typeof this.getAllTxsEthscan>>
+    try {
+      response = await this.getAllTxsEthscan(
+        startBlock,
+        null,
+        asEvmScanInternalTransaction,
+        { searchRegularTxs: false }
+      )
+    } catch (error: unknown) {
+      if (error instanceof RateLimitError) {
+        internalTxsCooldownUntil.set(
+          cooldownKey,
+          Date.now() + INTERNAL_TXS_COOLDOWN_MS
+        )
+      }
+      throw error
+    }
+    const { allTransactions, server } = response
+    return this.makeTxsUpdate(null, startBlock, allTransactions, server, {
+      includesInternal: true
+    })
   }
 
   protected handledUnexpectedResponse(

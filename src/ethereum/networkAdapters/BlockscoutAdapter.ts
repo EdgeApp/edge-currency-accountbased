@@ -1,27 +1,13 @@
-import { EdgeTokenId } from 'edge-core-js/types'
-
 import { EthereumEngine } from '../EthereumEngine'
-import {
-  EdgeTransactionsBlockHeightTuple,
-  EthereumNetworkUpdate
-} from '../EthereumNetwork'
+import { EthereumNetworkUpdate } from '../EthereumNetwork'
 import { asEtherscanGetBlockHeight } from '../ethereumSchema'
 import {
-  asEvmScanInternalTransaction,
   asEvmScanTokenTransaction,
   asEvmScanTransaction,
   EvmScanAdapter
 } from './EvmScanAdapter'
 import { BLOCKSCOUT_PRO_HOST } from './evmScanUrl'
-import { GetTxsParams, RateLimitError } from './networkAdapterTypes'
-
-/**
- * Per-instance moment (ms since epoch) before which `fetchInternalTxs` is
- * skipped after a throttle reply, shared by every wallet on the same
- * instance so one 429 pauses all of them instead of each rediscovering it.
- */
-const internalTxsCooldownUntil = new Map<string, number>()
-const INTERNAL_TXS_COOLDOWN_MS = 60 * 1000
+import { GetTxsParams } from './networkAdapterTypes'
 
 /**
  * Public Blockscout instances sit behind Cloudflare, and some of them (the
@@ -180,60 +166,5 @@ export class BlockscoutAdapter extends EvmScanAdapter<BlockscoutAdapterConfig> {
 
   fetchInternalTxs:
     | ((params: GetTxsParams) => Promise<EthereumNetworkUpdate>)
-    | null = async (params: GetTxsParams): Promise<EthereumNetworkUpdate> => {
-    const { startBlock } = params
-    const cooldownKey = this.config.servers.join(',')
-    const cooldownUntil = internalTxsCooldownUntil.get(cooldownKey) ?? 0
-    if (Date.now() < cooldownUntil) {
-      throw new Error(
-        `Blockscout internal transactions paused ${Math.ceil(
-          (cooldownUntil - Date.now()) / 1000
-        )}s after a rate limit`
-      )
-    }
-
-    let response: Awaited<ReturnType<typeof this.getAllTxsEthscan>>
-    try {
-      response = await this.getAllTxsEthscan(
-        startBlock,
-        null,
-        asEvmScanInternalTransaction,
-        { searchRegularTxs: false }
-      )
-    } catch (error: unknown) {
-      if (error instanceof RateLimitError) {
-        internalTxsCooldownUntil.set(
-          cooldownKey,
-          Date.now() + INTERNAL_TXS_COOLDOWN_MS
-        )
-      }
-      throw error
-    }
-    const { allTransactions, server } = response
-    return this.makeTxsUpdate(null, startBlock, allTransactions, server, {
-      includesInternal: true
-    })
-  }
-
-  private makeTxsUpdate(
-    tokenId: EdgeTokenId,
-    startBlock: number,
-    edgeTransactions: EdgeTransactionsBlockHeightTuple['edgeTransactions'],
-    server: string | undefined,
-    options: { includesInternal: boolean }
-  ): EthereumNetworkUpdate {
-    const tuple: EdgeTransactionsBlockHeightTuple = {
-      blockHeight: startBlock,
-      edgeTransactions,
-      includesInternal: options.includesInternal
-    }
-    const maxBlockHeight = edgeTransactions.reduce((max, tx) => {
-      return Math.max(max, tx.blockHeight)
-    }, 0)
-    return {
-      tokenTxs: new Map([[tokenId, tuple]]),
-      blockHeight: maxBlockHeight,
-      server: server ?? ''
-    }
-  }
+    | null = this.fetchInternalTxList
 }
