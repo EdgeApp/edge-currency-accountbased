@@ -6,11 +6,13 @@ import {
   EdgeCurrencyEngineOptions,
   EdgeCurrencyPlugin,
   EdgeIo,
+  EdgeTransaction,
   makeFakeIo
 } from 'edge-core-js'
 import { before, describe, it } from 'mocha'
 import fetch from 'node-fetch'
 
+import { snooze } from '../../src/common/utils'
 import edgeCorePlugins from '../../src/index'
 import { SuiEngine } from '../../src/sui/SuiEngine'
 import { BALANCES_QUERY, cleanBalances } from '../../src/sui/suiGraphql'
@@ -75,20 +77,51 @@ const directSuiBalance = async (): Promise<string> => {
 interface Wallet {
   engine: SuiEngine
   syncRatios: number[]
+
+  /** Every transaction `onTransactions` reported, in order. */
+  reported: EdgeTransaction[]
+
+  /** The variables of each `suiAddressTransactions` request, in order. */
+  historyRequests: Array<{ [name: string]: unknown }>
 }
 
 interface OpenOptions {
   enabledTokenIds?: string[]
+  disklet?: EdgeIo['disklet']
+
+  /**
+   * Opens with no `seenTxCheckpoint`, as a first sync does, so the engine
+   * loads its stored transactions as it opens.
+   */
+  loadStored?: boolean
 }
 
 const openWallet = async (
   publicKey: string = FIXTURE_PUBLIC_KEY,
   opts: OpenOptions = {}
 ): Promise<Wallet> => {
-  const { enabledTokenIds = [] } = opts
-  const { disklet } = makeFakeIo()
-  const plugin: EdgeCurrencyPlugin = edgeCorePlugins.sui(pluginOpts)
+  const {
+    enabledTokenIds = [],
+    disklet = makeFakeIo().disklet,
+    loadStored = false
+  } = opts
+  const historyRequests: Array<{ [name: string]: unknown }> = []
+  const recordingFetch = async (
+    url: string,
+    init?: { body?: unknown }
+  ): Promise<unknown> => {
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    if (body.operationName === 'suiAddressTransactions') {
+      historyRequests.push(body.variables)
+    }
+    return await fetch(url, init as any)
+  }
+  const plugin: EdgeCurrencyPlugin = edgeCorePlugins.sui({
+    ...pluginOpts,
+    io: { ...io, fetch: recordingFetch as unknown as EdgeIo['fetch'] }
+  })
   const syncRatios: number[] = []
+  const reported: EdgeTransaction[] = []
   const noop = (): void => {}
   const callbacks: EdgeCurrencyEngineCallbacks = {
     onAddressChanged: noop,
@@ -101,7 +134,8 @@ const openWallet = async (
     onSubscribeAddresses: noop,
     onSyncStatusChanged: status => syncRatios.push(status.totalRatio),
     onTokenBalanceChanged: noop,
-    onTransactions: noop,
+    onTransactions: events =>
+      reported.push(...events.map(event => event.transaction)),
     onTransactionsChanged: noop,
     onTxidsChanged: noop,
     onUnactivatedTokenIdsChanged: noop,
@@ -112,7 +146,7 @@ const openWallet = async (
     customTokens: {},
     enabledTokenIds,
     log: fakeLog,
-    seenTxCheckpoint: '0',
+    seenTxCheckpoint: loadStored ? undefined : '0',
     userSettings: {},
     walletLocalDisklet: disklet,
     walletLocalEncryptedDisklet: disklet,
@@ -126,7 +160,23 @@ const openWallet = async (
     },
     engineOpts
   )
-  return { engine: engine as SuiEngine, syncRatios }
+  return {
+    engine: engine as SuiEngine,
+    syncRatios,
+    reported,
+    historyRequests
+  }
+}
+
+/** Starts the engine and waits for it to report a full sync. */
+const syncWallet = async (wallet: Wallet, ms: number): Promise<void> => {
+  await wallet.engine.startEngine()
+  const deadline = Date.now() + ms
+  while (!wallet.syncRatios.includes(1) && Date.now() < deadline) {
+    await snooze(500)
+  }
+  await wallet.engine.killEngine()
+  assert.include(wallet.syncRatios, 1, 'the wallet never reached 100%')
 }
 
 describe('Sui mainnet over GraphQL', function () {
@@ -231,6 +281,69 @@ describe('Sui mainnet over GraphQL', function () {
       `    ${USDC_TYPE.split('::')[2]} spend fee ${String(
         edgeTx.parentNetworkFee
       )}, coin inputs ${coinInputs.length}`
+    )
+  })
+
+  it('syncs: reaches 100% with full history, then re-syncs without duplicates', async function () {
+    this.timeout(300000)
+    const { disklet } = makeFakeIo()
+
+    const first = await openWallet(FIXTURE_PUBLIC_KEY, { disklet })
+    const expected = await directSuiBalance()
+    await syncWallet(first, 120000)
+    // Persist the history and its checkpoint for the second engine:
+    await (
+      first.engine as unknown as { saveWalletLoop: () => Promise<void> }
+    ).saveWalletLoop()
+
+    assert.equal(first.engine.getBalance({ tokenId: null }), expected)
+    const txids = first.reported.map(tx => tx.txid)
+    assert.isAtLeast(txids.length, 2)
+    for (const tx of first.reported) {
+      assert.isAbove(tx.blockHeight, 0, tx.txid)
+      assert.isAbove(tx.date, 0, tx.txid)
+      assert.match(tx.txid, /^[1-9A-HJ-NP-Za-km-z]{43,44}$/)
+    }
+    assert.deepEqual(first.historyRequests[0], {
+      owner: FIXTURE_ADDRESS,
+      after: null
+    })
+    const checkpoint = first.engine.otherData.historyCheckpoint
+    assert.isString(checkpoint)
+    console.log(
+      `    ${
+        txids.length
+      } transactions, balance ${expected}, checkpoint ${String(checkpoint)}`
+    )
+
+    // A second engine on the same storage starts from the saved checkpoint:
+    const second = await openWallet(FIXTURE_PUBLIC_KEY, {
+      disklet,
+      loadStored: true
+    })
+    assert.equal(second.engine.otherData.historyCheckpoint, checkpoint)
+    await syncWallet(second, 120000)
+
+    assert.deepEqual(second.historyRequests[0], {
+      owner: FIXTURE_ADDRESS,
+      after: null,
+      afterCheckpoint: Number(checkpoint) - 1
+    })
+    // The transactions it read again are already stored, so none is added:
+    const readAgain = second.reported.filter(tx => txids.includes(tx.txid))
+    assert.deepEqual(
+      readAgain.map(tx => tx.txid),
+      []
+    )
+    const stored = (await second.engine.getTransactions({ tokenId: null })).map(
+      tx => tx.txid
+    )
+    assert.equal(new Set(stored).size, stored.length)
+    assert.includeMembers(stored, txids)
+    console.log(
+      `    re-sync asked after checkpoint ${Number(checkpoint) - 1}, stored ${
+        stored.length
+      } transactions, ${second.reported.length} new`
     )
   })
 })

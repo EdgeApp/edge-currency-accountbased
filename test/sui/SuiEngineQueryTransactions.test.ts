@@ -1,475 +1,657 @@
-import { Ed25519PublicKey } from '@mysten/sui/keypairs/ed25519'
+import { normalizeSuiAddress } from '@mysten/sui/utils'
 import { assert } from 'chai'
-import {
-  EdgeCurrencyEngineCallbacks,
-  EdgeCurrencyEngineOptions,
-  EdgeIo,
-  makeFakeIo
-} from 'edge-core-js'
+import { EdgeTokenMap, EdgeTransaction } from 'edge-core-js/types'
 import { describe, it } from 'mocha'
 
-import { PluginEnvironment } from '../../src/common/innerPlugin'
+import { DATA_STORE_FILE } from '../../src/common/types'
+import { snooze } from '../../src/common/utils'
 import { SuiEngine } from '../../src/sui/SuiEngine'
-import { currencyInfo } from '../../src/sui/suiInfo'
-import { SuiTools } from '../../src/sui/SuiTools'
-import type { SuiHistoryTx, SuiNetworkInfo } from '../../src/sui/suiTypes'
-import { fakeLog } from '../fake/fakeLog'
+import type { SuiNetworkInfo } from '../../src/sui/suiTypes'
+import {
+  FAKE_ADDRESS,
+  FAKE_GRAPHQL_URL,
+  FAKE_GRAPHQL_URL_2,
+  FakeGraphqlRoute,
+  FakeSuiGraphql,
+  makeFakeSuiEngine,
+  makeFakeSuiGraphql
+} from './fakeSuiGraphql'
 
-const RPC_URL = 'https://rpc.test'
-const GRAPHQL_URL = 'https://graphql.test'
-const GRAPHQL_URL_2 = 'https://graphql2.test'
+const OTHER = normalizeSuiAddress('0xbeef')
+const SUI_REPR =
+  '0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI'
 
-const PUBLIC_KEY = 'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE='
-const ADDRESS = new Ed25519PublicKey(PUBLIC_KEY).toSuiAddress()
-
-/** What a node answers once it has pruned a transaction on the page. */
-const PRUNED_ERROR = {
-  code: -32000,
-  message:
-    'ErrorObject { code: InvalidParams, message: "unable to derive balance/object changes because effect is empty", data: None }'
+/** computation + storage - rebate = 2500 */
+const GAS_SUMMARY = {
+  computationCost: 1000,
+  storageCost: 2000,
+  storageRebate: 500,
+  nonRefundableStorageFee: 5
 }
 
-interface RpcBody {
-  id: number
-  method: string
-  params: [{ options?: object }, string | null]
-}
+/** The `networkFees` of a transaction whose gas the wallet paid. */
+const SUI_FEE = [{ tokenId: null, nativeAmount: '2500' }]
 
-interface GraphqlBody {
-  query: string
-  variables: { keys?: string[]; digest?: string; after?: string }
-}
-
-type RpcReply = { result: unknown } | { error: unknown }
-
-/** A transaction as the node returns it while it still holds it. */
-const makeRpcTx = (digest: string): SuiHistoryTx => ({
-  digest,
-  checkpoint: '100',
-  timestampMs: '1700000000000',
-  rawTransaction: 'AQAAAAAAAA==',
-  effects: {
-    gasUsed: {
-      computationCost: '1000',
-      storageCost: '2000',
-      storageRebate: '500',
-      nonRefundableStorageFee: '5'
-    }
-  },
-  balanceChanges: [
-    { owner: { AddressOwner: ADDRESS }, coinType: '0x2::sui::SUI', amount: '5' }
-  ]
-})
-
-const makeGraphqlBalanceChanges = (
-  amounts: string[],
-  hasNextPage: boolean
-): unknown => ({
+const balanceChanges = (amounts: string[], hasNextPage = false): unknown => ({
   pageInfo: { hasNextPage, endCursor: 'MA==' },
   nodes: amounts.map(amount => ({
     amount,
-    coinType: {
-      repr: '0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI'
-    },
-    owner: { address: ADDRESS }
+    coinType: { repr: SUI_REPR },
+    owner: { address: FAKE_ADDRESS }
   }))
 })
 
-/** The same transaction as GraphQL returns it. */
-const makeGraphqlTx = (
+const USDC_TYPE =
+  '0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC'
+const USDC_ID =
+  '0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7usdcUSDC'
+const builtinTokens: EdgeTokenMap = {
+  [USDC_ID]: {
+    currencyCode: 'USDC',
+    denominations: [{ multiplier: '1000000', name: 'USDC' }],
+    displayName: 'USD Coin',
+    networkLocation: { contractAddress: USDC_TYPE }
+  }
+}
+
+/** The wallet's balance changes, by coin type. */
+const coinChanges = (changes: Array<[string, string]>): unknown => ({
+  pageInfo: { hasNextPage: false, endCursor: null },
+  nodes: changes.map(([repr, amount]) => ({
+    amount,
+    coinType: { repr },
+    owner: { address: FAKE_ADDRESS }
+  }))
+})
+
+/** One row of `suiAddressTransactions`. */
+const txRow = (
   digest: string,
-  balanceChanges = makeGraphqlBalanceChanges(['5'], false)
+  checkpoint: number,
+  sender: string | null = OTHER,
+  changes: unknown = balanceChanges(['5']),
+  gasOwner: string | null = sender
 ): unknown => ({
   digest,
+  sender: sender == null ? null : { address: sender },
+  gasInput: { gasSponsor: gasOwner == null ? null : { address: gasOwner } },
   transactionBcs: 'AAAA',
   signatures: [{ signatureBytes: 'AA==' }],
   effects: {
     timestamp: '2023-11-14T22:13:20.000Z',
-    checkpoint: { sequenceNumber: 100 },
-    gasEffects: {
-      gasSummary: {
-        computationCost: 1000,
-        storageCost: 2000,
-        storageRebate: 500,
-        nonRefundableStorageFee: 5
-      }
-    },
-    balanceChanges
+    checkpoint: { sequenceNumber: checkpoint },
+    gasEffects: { gasSummary: GAS_SUMMARY },
+    balanceChanges: changes
   }
 })
 
-/** A GraphQL service that holds every transaction it is asked for. */
-const graphqlHoldsAll = (body: GraphqlBody): unknown => ({
+const txPage = (
+  nodes: unknown[],
+  endCursor: string | null = null
+): unknown => ({
   data: {
-    multiGetTransactions: (body.variables.keys ?? []).map(digest =>
-      makeGraphqlTx(digest)
-    )
+    transactions: {
+      pageInfo: { hasNextPage: endCursor != null, endCursor },
+      nodes
+    }
   }
 })
 
-interface FakeSui {
+interface Wallet {
   engine: SuiEngine
+  fake: FakeSuiGraphql
 
-  /** Every request the engine sent, in order. */
-  requests: string[]
+  /** Every transaction `onTransactions` reported, in order. */
+  reported: EdgeTransaction[]
+
+  /** Every total sync ratio reported, in order. */
+  ratios: number[]
 }
 
-/**
- * Builds a loaded `SuiEngine` and real `SuiTools` over a fake `fetch`, so the
- * sweep runs through the same client, throttle and cleaners as in the app.
- */
-async function makeFakeSui(opts: {
-  /** Answers a history query. `full` is false when only digests are asked. */
-  rpc: (cursor: string | null, full: boolean) => RpcReply
-
-  /** Answers GraphQL queries, by node. A throw is a network failure. */
-  graphql?: { [url: string]: (body: GraphqlBody) => unknown }
-}): Promise<FakeSui> {
-  const { rpc, graphql = { [GRAPHQL_URL]: graphqlHoldsAll } } = opts
-  const requests: string[] = []
-
-  const answer = (uri: string, text: string): unknown => {
-    if (uri === RPC_URL) {
-      const body = JSON.parse(text) as RpcBody
-      if (body.method !== 'suix_queryTransactionBlocks') {
-        throw new Error(`Unexpected method ${body.method}`)
-      }
-      const [{ options }, cursor] = body.params
-      const full = options != null && Object.keys(options).length > 0
-      requests.push(`rpc ${full ? 'full' : 'digests'} ${String(cursor)}`)
-      return { jsonrpc: '2.0', id: body.id, ...rpc(cursor, full) }
-    }
-
-    const handler = graphql[uri]
-    if (handler == null) throw new Error(`Unexpected request to ${uri}`)
-    const body = JSON.parse(text) as GraphqlBody
-    const { after, digest, keys } = body.variables
-    requests.push(
-      keys != null
-        ? `graphql ${keys.join(',')}`
-        : `graphql balanceChanges ${String(digest)} ${String(after)}`
+const makeWallet = async (
+  routes: { [name: string]: FakeGraphqlRoute },
+  opts: {
+    builtinTokens?: EdgeTokenMap
+    byUrl?: { [url: string]: { [name: string]: FakeGraphqlRoute } }
+    networkInfo?: Partial<SuiNetworkInfo>
+    savedOtherData?: object
+  } = {}
+): Promise<Wallet> => {
+  const fake = makeFakeSuiGraphql(routes, opts.byUrl)
+  if (opts.savedOtherData != null) {
+    await fake.io.disklet.setText(
+      DATA_STORE_FILE,
+      JSON.stringify({ otherData: opts.savedOtherData })
     )
-    return handler(body)
   }
-
-  const fetch = async (
-    uri: string,
-    init?: { body?: unknown }
-  ): Promise<unknown> => {
-    const json = answer(uri, String(init?.body))
-    return { ok: true, status: 200, json: async () => json }
-  }
-
-  const io: EdgeIo = { ...makeFakeIo(), fetch: fetch as EdgeIo['fetch'] }
-
-  const networkInfo: SuiNetworkInfo = {
-    network: 'mainnet',
-    pluginMnemonicKeyName: 'suiMnemonic',
-    totalSupply: '10000000000000000000',
-    rpcNodesArchival: [RPC_URL],
-    graphqlNodes: Object.keys(graphql),
-    maxRequestsPerSecond: 1000
-  }
-
-  const env = {
-    builtinTokens: {},
-    currencyInfo,
-    initOptions: {},
-    io,
-    log: fakeLog,
-    networkInfo
-  } as unknown as PluginEnvironment<SuiNetworkInfo>
-
-  const callbacks: EdgeCurrencyEngineCallbacks = {
-    onAddressChanged() {},
-    onAddressesChecked() {},
-    onBalanceChanged() {},
-    onBlockHeightChanged() {},
-    onNewTokens() {},
-    onSeenTxCheckpoint() {},
-    onStakingStatusChanged() {},
-    onSubscribeAddresses() {},
-    onSyncStatusChanged() {},
-    onTokenBalanceChanged() {},
-    onTransactions() {},
-    onTransactionsChanged() {},
-    onTxidsChanged() {},
-    onUnactivatedTokenIdsChanged() {},
-    onWcNewContractCall() {}
-  }
-
-  const engineOptions: EdgeCurrencyEngineOptions = {
-    callbacks,
-    customTokens: {},
-    enabledTokenIds: [],
-    log: fakeLog,
-    seenTxCheckpoint: '0',
-    userSettings: {},
-    walletLocalDisklet: io.disklet,
-    walletLocalEncryptedDisklet: io.disklet,
-    walletSettings: {}
-  }
-
-  const engine = new SuiEngine(
-    env,
-    new SuiTools(env),
-    { id: 'wallet-1', type: 'wallet:sui', keys: { publicKey: PUBLIC_KEY } },
-    engineOptions
-  )
-  await engine.loadEngine()
-  return { engine, requests }
+  const reported: EdgeTransaction[] = []
+  const ratios: number[] = []
+  const engine = await makeFakeSuiEngine(fake, {
+    builtinTokens: opts.builtinTokens,
+    enabledTokenIds: Object.keys(opts.builtinTokens ?? {}),
+    networkInfo: opts.networkInfo,
+    callbacks: {
+      onSyncStatusChanged: status => ratios.push(status.totalRatio),
+      onTransactions: events =>
+        reported.push(...events.map(event => event.transaction))
+    }
+  })
+  // Balances are done, so a finished history sweep completes the sync:
+  engine.syncTracker.setBalanceRatios([null], 1)
+  // On, so a pass runs, without the polling loops:
+  engine.engineOn = true
+  return { engine, fake, reported, ratios }
 }
 
-/** The transactions a sweep added, as `[txid, nativeAmount]`. */
-const added = (engine: SuiEngine): string[][] =>
-  engine.transactionEvents.map(({ transaction }) => [
-    transaction.txid,
-    transaction.nativeAmount
-  ])
+/** The variables of each `suiAddressTransactions` request, in order. */
+const historyRequests = (
+  fake: FakeSuiGraphql
+): Array<{ [name: string]: unknown }> =>
+  fake.calls
+    .filter(call => call.operationName === 'suiAddressTransactions')
+    .map(call => call.variables)
 
-const rejection = async (promise: Promise<unknown>): Promise<string> => {
+const txids = (txs: EdgeTransaction[]): string[] => txs.map(tx => tx.txid)
+
+/** Runs `fn` with `shuffleArray` keeping its input order. */
+async function withoutShuffle<T>(fn: () => Promise<T>): Promise<T> {
+  const random = Math.random
+  // `shuffleArray` swaps each element with itself when this is just under 1.
+  Math.random = () => 0.999
   try {
-    await promise
-  } catch (error: unknown) {
-    return String(error)
+    return await fn()
+  } finally {
+    Math.random = random
   }
-  throw new Error('Expected a rejection')
 }
 
 describe('SuiEngine history sweep', function () {
-  it('asks the node once when it holds every transaction', async function () {
-    const { engine, requests } = await makeFakeSui({
-      rpc: () => ({
-        result: {
-          data: [makeRpcTx('a'), makeRpcTx('b')],
-          hasNextPage: false,
-          nextCursor: 'b'
-        }
-      })
+  it('sweeps a new wallet from the beginning and completes the sync', async function () {
+    const { engine, fake, reported, ratios } = await makeWallet({
+      suiAddressTransactions: () =>
+        txPage([txRow('a', 100, FAKE_ADDRESS), txRow('b', 101)])
     })
 
-    await engine.queryTransactionsInner('to')
+    await engine.queryTransactions()
 
-    assert.deepEqual(requests, ['rpc full null'])
-    assert.deepEqual(added(engine), [
-      ['a', '5'],
-      ['b', '5']
+    assert.deepEqual(historyRequests(fake), [
+      { owner: FAKE_ADDRESS, after: null }
     ])
-    assert.equal(engine.otherData.latestTxidTo, 'b')
+    assert.deepEqual(txids(reported), ['a', 'b'])
+    assert.equal(reported[0].blockHeight, 100)
+    assert.equal(reported[0].date, 1700000000)
+    assert.equal(reported[0].networkFee, '2500')
+    assert.equal(engine.otherData.historyCheckpoint, '101')
+    assert.isTrue(engine.walletLocalDataDirty)
+    assert.equal(ratios[ratios.length - 1], 1)
   })
 
-  it('loads a page from GraphQL once the node has pruned it', async function () {
-    const { engine, requests } = await makeFakeSui({
-      rpc: (cursor, full) =>
-        full
-          ? { error: PRUNED_ERROR }
-          : {
-              result: {
-                data: [{ digest: 'a' }, { digest: 'b' }],
-                hasNextPage: false,
-                nextCursor: 'b'
-              }
-            }
-    })
-
-    await engine.queryTransactionsInner('to')
-
-    assert.deepEqual(requests, [
-      'rpc full null',
-      'rpc digests null',
-      'graphql a,b'
-    ])
-    assert.deepEqual(added(engine), [
-      ['a', '5'],
-      ['b', '5']
-    ])
-    assert.equal(engine.otherData.latestTxidTo, 'b')
-  })
-
-  it('stores the same transaction from either source', async function () {
-    const fromNode = await makeFakeSui({
-      rpc: () => ({
-        result: { data: [makeRpcTx('a')], hasNextPage: false, nextCursor: 'a' }
-      })
-    })
-    const fromGraphql = await makeFakeSui({
-      rpc: (cursor, full) =>
-        full
-          ? { error: PRUNED_ERROR }
-          : {
-              result: {
-                data: [{ digest: 'a' }],
-                hasNextPage: false,
-                nextCursor: 'a'
-              }
-            }
-    })
-
-    await fromNode.engine.queryTransactionsInner('from')
-    await fromGraphql.engine.queryTransactionsInner('from')
-
-    const [expected] = fromNode.engine.transactionEvents
-    const [actual] = fromGraphql.engine.transactionEvents
-    assert.deepEqual(actual.transaction, {
-      ...expected.transaction,
-      // The fake node's raw bytes are a placeholder, so only this differs:
-      signedTx: actual.transaction.signedTx
-    })
-    assert.equal(actual.transaction.networkFee, '2500')
-  })
-
-  it('asks the node for full transactions again on the next page', async function () {
-    const { engine, requests } = await makeFakeSui({
-      rpc: (cursor, full) => {
-        if (cursor === 'a') {
-          return {
-            result: {
-              data: [makeRpcTx('b')],
-              hasNextPage: false,
-              nextCursor: 'b'
-            }
-          }
-        }
-        if (full) return { error: PRUNED_ERROR }
-        return {
-          result: {
-            data: [{ digest: 'a' }],
-            hasNextPage: true,
-            nextCursor: 'a'
-          }
-        }
+  it('reads the saved checkpoint again without adding a transaction twice', async function () {
+    let pass = 0
+    const { engine, fake, reported } = await makeWallet({
+      suiAddressTransactions: () => {
+        pass += 1
+        return pass === 1
+          ? txPage([txRow('a', 100)])
+          : txPage([txRow('a', 100), txRow('b', 100), txRow('c', 102)])
       }
     })
 
-    await engine.queryTransactionsInner('to')
+    await engine.queryTransactions()
+    assert.equal(engine.otherData.historyCheckpoint, '100')
+    await engine.queryTransactions()
 
-    assert.deepEqual(requests, [
-      'rpc full null',
-      'rpc digests null',
-      'graphql a',
-      'rpc full a'
+    assert.deepEqual(historyRequests(fake), [
+      { owner: FAKE_ADDRESS, after: null },
+      { owner: FAKE_ADDRESS, after: null, afterCheckpoint: 99 }
     ])
+    assert.deepEqual(txids(reported), ['a', 'b', 'c'])
+    // The wallet stores each transaction once:
     assert.deepEqual(
-      added(engine).map(([txid]) => txid),
+      (await engine.getTransactions({ tokenId: null }))
+        .map(tx => tx.txid)
+        .sort((a, b) => a.localeCompare(b)),
+      ['a', 'b', 'c']
+    )
+    assert.equal(engine.otherData.historyCheckpoint, '102')
+  })
+
+  it('does not report a stored transaction as new again after a reopen', async function () {
+    let pass = 0
+    const fake = makeFakeSuiGraphql({
+      suiAddressTransactions: () => {
+        pass += 1
+        return pass === 1
+          ? txPage([txRow('a', 100)])
+          : txPage([txRow('a', 100), txRow('b', 101)])
+      }
+    })
+    const open = async (
+      events: Array<[string, boolean]>
+    ): Promise<SuiEngine> => {
+      const engine = await makeFakeSuiEngine(fake, {
+        callbacks: {
+          onTransactions: list =>
+            events.push(
+              ...list.map((event): [string, boolean] => [
+                event.transaction.txid,
+                event.isNew
+              ])
+            )
+        }
+      })
+      engine.syncTracker.setBalanceRatios([null], 1)
+      engine.engineOn = true
+      return engine
+    }
+
+    // The first session stops partway, leaving 'a' stored at checkpoint 100:
+    const firstEvents: Array<[string, boolean]> = []
+    const first = await open(firstEvents)
+    await first.queryTransactions()
+    await first.killEngine()
+    await (
+      first as unknown as { saveWalletLoop: () => Promise<void> }
+    ).saveWalletLoop()
+    assert.deepEqual(firstEvents, [['a', true]])
+
+    // The reopened wallet reads checkpoint 100 again:
+    const secondEvents: Array<[string, boolean]> = []
+    const second = await open(secondEvents)
+    assert.equal(second.otherData.historyCheckpoint, '100')
+    await second.queryTransactions()
+
+    assert.deepEqual(historyRequests(fake)[1], {
+      owner: FAKE_ADDRESS,
+      after: null,
+      afterCheckpoint: 99
+    })
+    assert.deepEqual(secondEvents, [['b', true]])
+    assert.deepEqual(
+      (await second.getTransactions({ tokenId: null }))
+        .map(tx => tx.txid)
+        .sort((a, b) => a.localeCompare(b)),
       ['a', 'b']
     )
-    assert.equal(engine.otherData.latestTxidTo, 'b')
   })
 
-  it('stops at a page GraphQL cannot load in full', async function () {
-    const { engine } = await makeFakeSui({
-      rpc: (cursor, full) => {
-        if (cursor == null) {
-          return {
-            result: {
-              data: [makeRpcTx('a')],
-              hasNextPage: true,
-              nextCursor: 'a'
-            }
-          }
-        }
-        if (full) return { error: PRUNED_ERROR }
-        return {
-          result: {
-            data: [{ digest: 'b' }, { digest: 'c' }],
-            hasNextPage: false,
-            nextCursor: 'c'
-          }
-        }
+  it('asks from a checkpoint saved by an earlier session', async function () {
+    const { engine, fake } = await makeWallet(
+      { suiAddressTransactions: () => txPage([]) },
+      { savedOtherData: { historyCheckpoint: '100' } }
+    )
+
+    await engine.queryTransactions()
+
+    assert.deepEqual(historyRequests(fake), [
+      { owner: FAKE_ADDRESS, after: null, afterCheckpoint: 99 }
+    ])
+    // An empty page leaves the checkpoint where it was:
+    assert.equal(engine.otherData.historyCheckpoint, '100')
+  })
+
+  it('tells sends from receives by sender and gas owner', async function () {
+    const { engine, reported, ratios } = await makeWallet({
+      suiAddressTransactions: () =>
+        txPage([
+          txRow('send', 100, FAKE_ADDRESS, balanceChanges(['-12500'])),
+          txRow('receive', 101, OTHER, balanceChanges(['5'])),
+          txRow('system', 102, null, balanceChanges(['7'])),
+          // Sent by the wallet, gas paid by another address:
+          txRow(
+            'sponsored',
+            103,
+            FAKE_ADDRESS,
+            balanceChanges(['-10000']),
+            OTHER
+          ),
+          // Sent by another address, gas paid by the wallet:
+          txRow('sponsor', 104, OTHER, balanceChanges(['-2500']), FAKE_ADDRESS)
+        ])
+    })
+
+    await engine.queryTransactions()
+
+    assert.deepEqual(
+      reported.map(tx => [
+        tx.txid,
+        tx.isSend,
+        tx.nativeAmount,
+        tx.networkFee,
+        tx.networkFees,
+        tx.ourReceiveAddresses
+      ]),
+      [
+        // A SUI balance change already includes the gas its payer was charged,
+        // and only the gas owner records the fee:
+        ['send', true, '-12500', '2500', SUI_FEE, []],
+        ['receive', false, '5', '0', [], [FAKE_ADDRESS]],
+        ['system', false, '7', '0', [], [FAKE_ADDRESS]],
+        ['sponsored', true, '-10000', '0', [], []],
+        ['sponsor', true, '-2500', '2500', SUI_FEE, []]
+      ]
+    )
+    assert.equal(engine.otherData.historyCheckpoint, '104')
+    assert.equal(ratios[ratios.length - 1], 1)
+  })
+
+  it('puts a token row gas fee in parentNetworkFee and takes direction per coin', async function () {
+    const { engine, reported } = await makeWallet(
+      {
+        suiAddressTransactions: () =>
+          txPage([
+            // A USDC send whose gas the wallet paid:
+            txRow(
+              'tokenSend',
+              100,
+              FAKE_ADDRESS,
+              coinChanges([
+                [SUI_REPR, '-2500'],
+                [USDC_TYPE, '-2000000']
+              ])
+            ),
+            // A swap the wallet signs, giving SUI for USDC:
+            txRow(
+              'swap',
+              101,
+              FAKE_ADDRESS,
+              coinChanges([
+                [SUI_REPR, '-1002500'],
+                [USDC_TYPE, '3000000']
+              ])
+            ),
+            // A swap the wallet signs, giving USDC for SUI:
+            txRow(
+              'swapBack',
+              102,
+              FAKE_ADDRESS,
+              coinChanges([
+                [SUI_REPR, '997500'],
+                [USDC_TYPE, '-3000000']
+              ])
+            ),
+            // A USDC receive from another address:
+            txRow('tokenReceive', 103, OTHER, coinChanges([[USDC_TYPE, '7']]))
+          ])
       },
-      graphql: {
-        [GRAPHQL_URL]: () => ({
-          data: { multiGetTransactions: [makeGraphqlTx('b'), null] }
-        })
+      { builtinTokens }
+    )
+
+    await engine.queryTransactions()
+
+    assert.deepEqual(
+      reported.map(tx => [
+        tx.txid,
+        tx.tokenId,
+        tx.isSend,
+        tx.nativeAmount,
+        tx.networkFee,
+        tx.parentNetworkFee,
+        tx.networkFees,
+        tx.ourReceiveAddresses
+      ]),
+      [
+        ['tokenSend', null, true, '-2500', '2500', undefined, SUI_FEE, []],
+        ['tokenSend', USDC_ID, true, '-2000000', '0', '2500', SUI_FEE, []],
+        ['swap', null, true, '-1002500', '2500', undefined, SUI_FEE, []],
+        [
+          'swap',
+          USDC_ID,
+          false,
+          '3000000',
+          '0',
+          '2500',
+          SUI_FEE,
+          [FAKE_ADDRESS]
+        ],
+        [
+          'swapBack',
+          null,
+          false,
+          '997500',
+          '2500',
+          undefined,
+          SUI_FEE,
+          [FAKE_ADDRESS]
+        ],
+        ['swapBack', USDC_ID, true, '-3000000', '0', '2500', SUI_FEE, []],
+        [
+          'tokenReceive',
+          USDC_ID,
+          false,
+          '7',
+          '0',
+          undefined,
+          [],
+          [FAKE_ADDRESS]
+        ]
+      ]
+    )
+  })
+
+  it('follows the page cursor and saves the checkpoint after each page', async function () {
+    const checkpoints: Array<string | undefined> = []
+    const ref: { engine?: SuiEngine } = {}
+    const wallet = await makeWallet({
+      suiAddressTransactions: variables => {
+        checkpoints.push(ref.engine?.otherData.historyCheckpoint)
+        return variables.after == null
+          ? txPage([txRow('a', 100), txRow('b', 101)], 'page2')
+          : txPage([txRow('c', 105)])
+      }
+    })
+    const { engine } = wallet
+    ref.engine = engine
+
+    await engine.queryTransactions()
+
+    assert.deepEqual(historyRequests(wallet.fake), [
+      { owner: FAKE_ADDRESS, after: null },
+      { owner: FAKE_ADDRESS, after: 'page2' }
+    ])
+    // Saved after page one, before page two was asked for:
+    assert.deepEqual(checkpoints, [undefined, '101'])
+    assert.equal(engine.otherData.historyCheckpoint, '105')
+    assert.deepEqual(txids(wallet.reported), ['a', 'b', 'c'])
+  })
+
+  it('keeps the first page when the second fails, and resumes from it', async function () {
+    let failing = true
+    const { engine, fake, reported, ratios } = await makeWallet({
+      suiAddressTransactions: variables => {
+        if (variables.after == null && variables.afterCheckpoint == null) {
+          return txPage([txRow('a', 100), txRow('b', 101)], 'page2')
+        }
+        if (variables.after === 'page2' && failing) {
+          throw new Error('Network request failed')
+        }
+        return txPage([txRow('b', 101), txRow('c', 102)])
       }
     })
 
-    const error = await rejection(engine.queryTransactionsInner('to'))
+    await engine.queryTransactions()
 
-    assert.match(error, /no transaction c/)
-    assert.deepEqual(
-      added(engine).map(([txid]) => txid),
-      ['a']
-    )
-    assert.equal(engine.otherData.latestTxidTo, 'a')
+    assert.deepEqual(txids(reported), ['a', 'b'])
+    assert.equal(engine.otherData.historyCheckpoint, '101')
+    assert.isBelow(ratios[ratios.length - 1], 1)
+
+    failing = false
+    await engine.queryTransactions()
+
+    assert.deepEqual(historyRequests(fake).slice(-1), [
+      { owner: FAKE_ADDRESS, after: null, afterCheckpoint: 100 }
+    ])
+    assert.deepEqual(txids(reported), ['a', 'b', 'c'])
+    assert.equal(engine.otherData.historyCheckpoint, '102')
+    assert.equal(ratios[ratios.length - 1], 1)
   })
 
   it('gathers balance changes past the first page', async function () {
-    const { engine, requests } = await makeFakeSui({
-      rpc: (cursor, full) =>
-        full
-          ? { error: PRUNED_ERROR }
-          : {
-              result: {
-                data: [{ digest: 'a' }],
-                hasNextPage: false,
-                nextCursor: 'a'
-              }
-            },
-      graphql: {
-        [GRAPHQL_URL]: body =>
-          body.variables.keys != null
-            ? {
-                data: {
-                  multiGetTransactions: [
-                    makeGraphqlTx('a', makeGraphqlBalanceChanges(['5'], true))
-                  ]
-                }
-              }
-            : {
-                data: {
-                  transaction: {
-                    effects: {
-                      balanceChanges: makeGraphqlBalanceChanges(['7'], false)
-                    }
-                  }
-                }
-              }
-      }
+    const { engine, fake, reported } = await makeWallet({
+      suiAddressTransactions: () =>
+        txPage([txRow('a', 100, OTHER, balanceChanges(['5'], true))]),
+      suiBalanceChanges: () => ({
+        data: {
+          transaction: {
+            effects: { balanceChanges: balanceChanges(['7']) }
+          }
+        }
+      })
     })
 
-    await engine.queryTransactionsInner('to')
+    await engine.queryTransactions()
 
-    assert.deepEqual(requests.slice(2), [
-      'graphql a',
-      'graphql balanceChanges a MA=='
+    assert.deepEqual(fake.requests.slice(1), ['suiBalanceChanges a MA=='])
+    assert.deepEqual(
+      reported.map(tx => [tx.txid, tx.nativeAmount]),
+      [['a', '12']]
+    )
+  })
+
+  it('moves to the next node when one fails', async function () {
+    const { engine, fake, reported, ratios } = await withoutShuffle(
+      async () => {
+        const wallet = await makeWallet(
+          { suiAddressTransactions: () => txPage([txRow('a', 100)]) },
+          {
+            networkInfo: {
+              graphqlNodes: [FAKE_GRAPHQL_URL, FAKE_GRAPHQL_URL_2]
+            },
+            byUrl: {
+              [FAKE_GRAPHQL_URL]: {
+                suiAddressTransactions: () => {
+                  throw new Error('Network request failed')
+                }
+              }
+            }
+          }
+        )
+        await wallet.engine.queryTransactions()
+        return wallet
+      }
+    )
+
+    assert.deepEqual(
+      fake.calls.map(call => call.url),
+      [FAKE_GRAPHQL_URL, FAKE_GRAPHQL_URL_2]
+    )
+    assert.deepEqual(txids(reported), ['a'])
+    assert.equal(engine.otherData.historyCheckpoint, '100')
+    assert.equal(ratios[ratios.length - 1], 1)
+  })
+
+  it('sweeps from the beginning for a wallet saved with JSON-RPC cursors', async function () {
+    const { engine, fake } = await makeWallet(
+      { suiAddressTransactions: () => txPage([txRow('a', 100)]) },
+      {
+        savedOtherData: {
+          latestTxidFrom: 'oldFromCursor',
+          latestTxidTo: 'oldToCursor'
+        }
+      }
+    )
+
+    assert.deepEqual(engine.otherData, { historyCheckpoint: undefined })
+
+    await engine.queryTransactions()
+
+    assert.deepEqual(historyRequests(fake), [
+      { owner: FAKE_ADDRESS, after: null }
     ])
-    assert.deepEqual(added(engine), [['a', '12']])
+    assert.equal(engine.otherData.historyCheckpoint, '100')
   })
 
-  it('tries the next GraphQL node when one fails', async function () {
-    const { engine } = await makeFakeSui({
-      rpc: (cursor, full) =>
-        full
-          ? { error: PRUNED_ERROR }
-          : {
-              result: {
-                data: [{ digest: 'a' }],
-                hasNextPage: false,
-                nextCursor: 'a'
-              }
-            },
-      graphql: {
-        [GRAPHQL_URL]: () => {
-          throw new Error('Network request failed')
-        },
-        [GRAPHQL_URL_2]: graphqlHoldsAll
+  it('stops sweeping between pages once the engine is killed', async function () {
+    let release: () => void = () => {}
+    const gate = new Promise<void>(resolve => {
+      release = resolve
+    })
+    const { engine, fake, ratios } = await makeWallet({
+      suiAddressTransactions: async variables => {
+        if (variables.after == null) {
+          return txPage([txRow('a', 100)], 'page2')
+        }
+        if (variables.after === 'page2') {
+          await gate
+          return txPage([txRow('b', 101)], 'page3')
+        }
+        return txPage([txRow('c', 102)])
       }
     })
 
-    await engine.queryTransactionsInner('to')
+    const running = engine.queryTransactions()
+    await snooze(10)
+    let killed = false
+    const kill = engine.killEngine().then(() => {
+      killed = true
+    })
+    await snooze(10)
+    // The page in flight is not cancelled:
+    assert.isFalse(killed)
 
-    assert.deepEqual(added(engine), [['a', '5']])
+    release()
+    await running
+    await kill
+
+    // No page past the one in flight, the checkpoint kept for the next sweep,
+    // and history not marked synced:
+    assert.deepEqual(historyRequests(fake), [
+      { owner: FAKE_ADDRESS, after: null },
+      { owner: FAKE_ADDRESS, after: 'page2' }
+    ])
+    assert.equal(engine.otherData.historyCheckpoint, '101')
+    assert.isBelow(ratios[ratios.length - 1] ?? 0, 1)
   })
 
-  it('leaves other node errors alone', async function () {
-    const { engine, requests } = await makeFakeSui({
-      rpc: () => ({ error: { code: -32602, message: 'Invalid params' } })
+  it('waits for a running sweep on resync, then sweeps from the beginning', async function () {
+    let release: () => void = () => {}
+    const gate = new Promise<void>(resolve => {
+      release = resolve
+    })
+    let pass = 0
+    const { engine, fake } = await makeWallet({
+      suiAddressTransactions: async () => {
+        pass += 1
+        if (pass === 1) await gate
+        return txPage([txRow('a', 100)])
+      },
+      suiBalances: () => ({
+        data: {
+          address: {
+            balances: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: []
+            }
+          }
+        }
+      })
     })
 
-    const error = await rejection(engine.queryTransactionsInner('to'))
+    const running = engine.queryTransactions()
+    await snooze(10)
+    let resynced = false
+    const resync = engine.resyncBlockchain().then(() => {
+      resynced = true
+    })
+    await snooze(10)
+    // Still waiting on the sweep that started before the resync:
+    assert.isFalse(resynced)
 
-    assert.match(error, /Invalid params/)
-    assert.deepEqual(requests, ['rpc full null'])
+    release()
+    await running
+    await resync
+
+    // The restarted engine sweeps again, with the checkpoint the running
+    // sweep saved cleared:
+    for (let i = 0; i < 100 && historyRequests(fake).length < 2; ++i) {
+      await snooze(10)
+    }
+    await engine.killEngine()
+
+    assert.deepEqual(historyRequests(fake), [
+      { owner: FAKE_ADDRESS, after: null },
+      { owner: FAKE_ADDRESS, after: null }
+    ])
+    assert.equal(engine.otherData.historyCheckpoint, '100')
   })
 })

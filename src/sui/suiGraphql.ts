@@ -1,8 +1,4 @@
-import type {
-  BalanceChange,
-  ObjectOwner,
-  SuiMoveNormalizedType
-} from '@mysten/sui/client'
+import type { ObjectOwner, SuiMoveNormalizedType } from '@mysten/sui/client'
 import {
   normalizeStructTag,
   normalizeSuiAddress,
@@ -25,14 +21,7 @@ import {
 } from 'cleaners'
 import { base64 } from 'rfc4648'
 
-import type { SuiHistoryTx } from './suiTypes'
-
-/**
- * Digests per `multiGetTransactions` request. The service takes 200 keys but
- * caps the request body at 5000 bytes, which 50 digests stay well inside. A
- * JSON-RPC page holds at most 50 transactions, so one page is one request.
- */
-export const GRAPHQL_TRANSACTIONS_PER_REQUEST = 50
+import type { SuiBalanceChange, SuiHistoryTx } from './suiTypes'
 
 /** The most balance changes the service returns for one transaction at once. */
 const BALANCE_CHANGES_PER_PAGE = 50
@@ -40,31 +29,6 @@ const BALANCE_CHANGES_PER_PAGE = 50
 const BALANCE_CHANGES_FIELDS = `
   pageInfo { hasNextPage endCursor }
   nodes { amount coinType { repr } owner { address } }
-`
-
-export const TRANSACTIONS_QUERY = `
-  query suiTransactions($keys: [String!]!) {
-    multiGetTransactions(keys: $keys) {
-      digest
-      transactionBcs
-      signatures { signatureBytes }
-      effects {
-        timestamp
-        checkpoint { sequenceNumber }
-        gasEffects {
-          gasSummary {
-            computationCost
-            storageCost
-            storageRebate
-            nonRefundableStorageFee
-          }
-        }
-        balanceChanges(first: ${BALANCE_CHANGES_PER_PAGE}) {
-          ${BALANCE_CHANGES_FIELDS}
-        }
-      }
-    }
-  }
 `
 
 export const BALANCE_CHANGES_QUERY = `
@@ -174,6 +138,41 @@ export const EXECUTE_MUTATION = `
 `
 
 /**
+ * The transactions that touch `$owner`, oldest first. `$afterCheckpoint` is
+ * exclusive, and the page cursor is only good within one sweep.
+ */
+export const ADDRESS_TRANSACTIONS_QUERY = `
+  query suiAddressTransactions(
+    $owner: SuiAddress!
+    $after: String
+    $afterCheckpoint: UInt53
+  ) {
+    transactions(
+      first: ${PAGE_SIZE}
+      after: $after
+      filter: { affectedAddress: $owner, afterCheckpoint: $afterCheckpoint }
+    ) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        digest
+        sender { address }
+        gasInput { gasSponsor { address } }
+        transactionBcs
+        signatures { signatureBytes }
+        effects {
+          timestamp
+          checkpoint { sequenceNumber }
+          gasEffects { ${GAS_SUMMARY_FIELDS} }
+          balanceChanges(first: ${BALANCE_CHANGES_PER_PAGE}) {
+            ${BALANCE_CHANGES_FIELDS}
+          }
+        }
+      }
+    }
+  }
+`
+
+/**
  * The name a query document declares, which is sent as its `operationName`.
  * The service rejects an anonymous document sent with a name, and logs can
  * only tell operations apart by name, so every document here declares one.
@@ -212,8 +211,8 @@ export type SuiGraphqlBalanceChanges = ReturnType<
 >
 
 /**
- * A transaction as `TRANSACTIONS_QUERY` returns it. Everything history sync
- * reads is required, so a partial answer fails here instead of turning into a
+ * A transaction as `ADDRESS_TRANSACTIONS_QUERY` returns it, less its sender and gas owner.
+ * Everything history sync reads is required, so a partial answer fails here instead of turning into a
  * transaction the wallet silently never shows.
  */
 const asGraphqlTransaction = asObject({
@@ -240,22 +239,6 @@ const asGraphqlErrors = asOptional(
   asEither(asArray(asObject({ message: asString })), asNull),
   null
 )
-
-const asGraphqlTransactionsResponse = asObject({
-  errors: asGraphqlErrors,
-  data: asOptional(
-    asEither(
-      asObject({
-        // The service answers null for a digest it does not hold. The row
-        // cleaner runs later, per transaction, so one bad row is reported by
-        // its digest.
-        multiGetTransactions: asArray(raw => raw)
-      }),
-      asNull
-    ),
-    null
-  )
-})
 
 const asGraphqlBalanceChangesResponse = asObject({
   errors: asGraphqlErrors,
@@ -284,40 +267,6 @@ const throwGraphqlErrors = (
   )
 }
 
-/**
- * Reads a `TRANSACTIONS_QUERY` response for `digests`, in the order asked.
- * Throws when any of them is missing or incomplete: the caller advances its
- * history cursor past every transaction it is handed, so a gap has to stop
- * the sweep, not pass through it.
- */
-export const cleanGraphqlTransactions = (
-  raw: unknown,
-  digests: string[]
-): SuiGraphqlTransaction[] => {
-  const { data, errors } = asGraphqlTransactionsResponse(raw)
-  throwGraphqlErrors(errors)
-
-  const byDigest = new Map<string, unknown>()
-  for (const row of data?.multiGetTransactions ?? []) {
-    const clean = asMaybe(asObject({ digest: asString }))(row)
-    if (clean != null) byDigest.set(clean.digest, row)
-  }
-
-  return digests.map(digest => {
-    const row = byDigest.get(digest)
-    if (row == null) {
-      throw new Error(`Sui GraphQL has no transaction ${digest}`)
-    }
-    try {
-      return asGraphqlTransaction(row)
-    } catch (error: unknown) {
-      throw new Error(
-        `Sui GraphQL transaction ${digest} is incomplete: ${String(error)}`
-      )
-    }
-  })
-}
-
 /** Reads a `BALANCE_CHANGES_QUERY` response for one transaction. */
 export const cleanGraphqlBalanceChanges = (
   raw: unknown,
@@ -344,8 +293,8 @@ const toRpcCoinType = (repr: string): string =>
 
 export const toRpcBalanceChanges = (
   nodes: SuiGraphqlBalanceChanges['nodes']
-): BalanceChange[] => {
-  const out: BalanceChange[] = []
+): SuiBalanceChange[] => {
+  const out: SuiBalanceChange[] = []
   for (const node of nodes) {
     if (node.owner == null) continue
     out.push({
@@ -395,7 +344,7 @@ const toRawTransaction = (
  * the first page.
  */
 export const toSuiHistoryTx = (
-  tx: SuiGraphqlTransaction,
+  tx: SuiGraphqlAddressTransaction,
   balanceChanges: SuiGraphqlBalanceChanges['nodes']
 ): SuiHistoryTx => {
   const { checkpoint, gasEffects, timestamp } = tx.effects
@@ -409,6 +358,8 @@ export const toSuiHistoryTx = (
 
   return {
     digest: tx.digest,
+    sender: tx.sender,
+    gasOwner: tx.gasOwner,
     checkpoint: checkpoint.sequenceNumber,
     timestampMs: timestampMs.toFixed(0),
     rawTransaction: toRawTransaction(tx.transactionBcs, tx.signatures),
@@ -851,5 +802,70 @@ export const cleanExecute = (raw: unknown): SuiGraphqlExecution => {
     digest: effects.digest,
     status: effects.status,
     error: effects.executionError?.message ?? null
+  }
+}
+
+/**
+ * A row of `ADDRESS_TRANSACTIONS_QUERY`: a full transaction, its sender and
+ * the address that paid its gas.
+ */
+export type SuiGraphqlAddressTransaction = SuiGraphqlTransaction & {
+  /** Null for a system transaction. */
+  sender: string | null
+  /**
+   * The gas sponsor, which the service names for every transaction a user
+   * sends, sponsored or not. Null for a system transaction.
+   */
+  gasOwner: string | null
+}
+
+const asNullableAddress = asEither(asNull, asObject({ address: asString }))
+
+const asSender = asObject({
+  sender: asNullableAddress,
+  gasInput: asEither(asNull, asObject({ gasSponsor: asNullableAddress }))
+})
+
+const asAddressTransactionsData = asObject({
+  transactions: asObject({
+    pageInfo: asPageInfo,
+    // Rows are cleaned one by one below, so a bad one is named by digest.
+    nodes: asArray(asUnknown)
+  })
+})
+
+export interface SuiGraphqlAddressTransactions extends SuiGraphqlPage {
+  transactions: SuiGraphqlAddressTransaction[]
+}
+
+/**
+ * Reads an `ADDRESS_TRANSACTIONS_QUERY` page, in the order returned. Throws
+ * when any row lacks what history sync reads, since the sweep moves past
+ * every transaction it is handed.
+ */
+export const cleanAddressTransactions = (
+  raw: unknown
+): SuiGraphqlAddressTransactions => {
+  const { transactions } = cleanData(raw, asAddressTransactionsData)
+  return {
+    transactions: transactions.nodes.map((row, index) => {
+      try {
+        const { sender, gasInput } = asSender(row)
+        return {
+          ...asGraphqlTransaction(row),
+          sender: sender?.address ?? null,
+          gasOwner: gasInput?.gasSponsor?.address ?? null
+        }
+      } catch (error: unknown) {
+        const digest = asMaybe(asObject({ digest: asString }))(row)?.digest
+        throw new Error(
+          `Sui GraphQL transaction ${
+            digest ?? `#${index}`
+          } is incomplete: ${String(error)}`
+        )
+      }
+    }),
+    hasNextPage: transactions.pageInfo.hasNextPage,
+    endCursor: transactions.pageInfo.endCursor
   }
 }

@@ -7,6 +7,7 @@ import { describe, it } from 'mocha'
 import { base64 } from 'rfc4648'
 
 import {
+  ADDRESS_TRANSACTIONS_QUERY,
   BALANCE_CHANGES_QUERY,
   BALANCES_QUERY,
   cleanGasPrice,
@@ -16,8 +17,7 @@ import {
   getOperationName,
   MOVE_FUNCTION_QUERY,
   OBJECTS_QUERY,
-  SIMULATE_QUERY,
-  TRANSACTIONS_QUERY
+  SIMULATE_QUERY
 } from '../../src/sui/suiGraphql'
 import { SuiGraphqlResolver } from '../../src/sui/SuiGraphqlResolver'
 import {
@@ -549,6 +549,7 @@ describe('SuiTools GraphQL transport', function () {
 
   it('sends every query document with the operation name it declares', async function () {
     const documents: { [name: string]: string } = {
+      suiAddressTransactions: ADDRESS_TRANSACTIONS_QUERY,
       suiBalanceChanges: BALANCE_CHANGES_QUERY,
       suiBalances: BALANCES_QUERY,
       suiCoins: COINS_QUERY,
@@ -556,8 +557,7 @@ describe('SuiTools GraphQL transport', function () {
       suiGasPrice: GAS_PRICE_QUERY,
       suiMoveFunction: MOVE_FUNCTION_QUERY,
       suiObjects: OBJECTS_QUERY,
-      suiSimulate: SIMULATE_QUERY,
-      suiTransactions: TRANSACTIONS_QUERY
+      suiSimulate: SIMULATE_QUERY
     }
     const routes: { [name: string]: FakeGraphqlRoute } = {}
     for (const name of Object.keys(documents)) {

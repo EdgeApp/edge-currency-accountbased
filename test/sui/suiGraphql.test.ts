@@ -4,11 +4,11 @@ import { assert } from 'chai'
 import { describe, it } from 'mocha'
 
 import {
+  cleanAddressTransactions,
   cleanBalances,
   cleanCoins,
   cleanExecute,
   cleanGraphqlBalanceChanges,
-  cleanGraphqlTransactions,
   cleanObjects,
   cleanSimulate,
   SuiMoveSignature,
@@ -27,6 +27,8 @@ const OWNER =
 
 const graphqlTransaction = {
   digest: DIGEST,
+  sender: { address: OWNER },
+  gasInput: { gasSponsor: { address: OWNER } },
   transactionBcs:
     'AAAAANJlZycwsFQP/TVpUwaCoPAu+YS3A0V3kFVOsOGTKWY6AQsfM9gXuTa1csBEkRAW6dMrVBnLPTPrVnZrjYObIiyALpXxPQAAAAAgz7sjRgMLXme5So+RfP6R0WAOGzYkwmjwk5TZMLAuWLR7pmHw5o3PoxyMIPIdQrwLlzkg7nmQS9VoPJJZqZJf32QAAAAAAAAAQA0DAAAAAAAA',
   signatures: [
@@ -67,6 +69,8 @@ const graphqlTransaction = {
 
 const jsonRpcTransaction: SuiHistoryTx = {
   digest: DIGEST,
+  sender: OWNER,
+  gasOwner: OWNER,
   checkpoint: '331457430',
   timestampMs: '1791410543883',
   rawTransaction:
@@ -89,24 +93,37 @@ const jsonRpcTransaction: SuiHistoryTx = {
 }
 
 const makeResponse = (rows: unknown[]): unknown => ({
-  data: { multiGetTransactions: rows }
+  data: {
+    transactions: {
+      pageInfo: { hasNextPage: false, endCursor: null },
+      nodes: rows
+    }
+  }
 })
 
 describe('toSuiHistoryTx', function () {
   it('rebuilds the transaction JSON-RPC returns', function () {
-    const [tx] = cleanGraphqlTransactions(makeResponse([graphqlTransaction]), [
-      DIGEST
-    ])
+    const [tx] = cleanAddressTransactions(
+      makeResponse([graphqlTransaction])
+    ).transactions
     assert.deepEqual(
       toSuiHistoryTx(tx, tx.effects.balanceChanges.nodes),
       jsonRpcTransaction
     )
   })
 
+  it('keeps a null sender', function () {
+    const [tx] = cleanAddressTransactions(
+      makeResponse([{ ...graphqlTransaction, sender: null }])
+    ).transactions
+    const out = toSuiHistoryTx(tx, tx.effects.balanceChanges.nodes)
+    assert.isNull(out.sender)
+  })
+
   it('uses the balance changes it is handed', function () {
-    const [tx] = cleanGraphqlTransactions(makeResponse([graphqlTransaction]), [
-      DIGEST
-    ])
+    const [tx] = cleanAddressTransactions(
+      makeResponse([graphqlTransaction])
+    ).transactions
     const { nodes } = tx.effects.balanceChanges
     const out = toSuiHistoryTx(tx, [...nodes, ...nodes])
     assert.equal(out.balanceChanges?.length, 2)
@@ -129,61 +146,6 @@ describe('toRpcBalanceChanges', function () {
       { amount: '5', coinType: { repr: usdc }, owner: null }
     ])
     assert.deepEqual(changes, [])
-  })
-})
-
-describe('cleanGraphqlTransactions', function () {
-  const other = { ...graphqlTransaction, digest: 'other' }
-
-  it('returns transactions in the order asked', function () {
-    const txs = cleanGraphqlTransactions(
-      makeResponse([graphqlTransaction, other]),
-      ['other', DIGEST]
-    )
-    assert.deepEqual(
-      txs.map(tx => tx.digest),
-      ['other', DIGEST]
-    )
-  })
-
-  it('throws when the service does not hold a digest', function () {
-    assert.throws(
-      () =>
-        cleanGraphqlTransactions(makeResponse([graphqlTransaction, null]), [
-          DIGEST,
-          'other'
-        ]),
-      /no transaction other/
-    )
-  })
-
-  it('throws when a transaction is missing what history sync reads', function () {
-    for (const effects of [
-      null,
-      { ...graphqlTransaction.effects, checkpoint: null },
-      { ...graphqlTransaction.effects, timestamp: null },
-      { ...graphqlTransaction.effects, gasEffects: null }
-    ]) {
-      assert.throws(
-        () =>
-          cleanGraphqlTransactions(
-            makeResponse([{ ...graphqlTransaction, effects }]),
-            [DIGEST]
-          ),
-        /is incomplete/
-      )
-    }
-  })
-
-  it('throws on a GraphQL error', function () {
-    assert.throws(
-      () =>
-        cleanGraphqlTransactions(
-          { data: null, errors: [{ message: 'Request timed out' }] },
-          [DIGEST]
-        ),
-      /Request timed out/
-    )
   })
 })
 
@@ -561,5 +523,71 @@ describe('cleanExecute', function () {
 
   it('throws on a GraphQL error', function () {
     assert.throws(() => cleanExecute(GRAPHQL_ERROR), /Request timed out/)
+  })
+})
+
+describe('cleanAddressTransactions', function () {
+  const page = (nodes: unknown[]): unknown => ({
+    data: { transactions: { pageInfo: PAGE_INFO, nodes } }
+  })
+  const system = {
+    ...graphqlTransaction,
+    digest: 'system',
+    sender: null,
+    gasInput: { gasSponsor: null }
+  }
+  const sent = { ...graphqlTransaction, sender: { address: OWNER } }
+  const SPONSOR = `0x${'5'.repeat(64)}`
+  const sponsored = {
+    ...sent,
+    digest: 'sponsored',
+    gasInput: { gasSponsor: { address: SPONSOR } }
+  }
+
+  it('reads the sender and gas owner, keeps nulls, and keeps page order', function () {
+    const out = cleanAddressTransactions(page([sent, system, sponsored]))
+    assert.deepEqual(
+      out.transactions.map(tx => [tx.digest, tx.sender, tx.gasOwner]),
+      [
+        [DIGEST, OWNER, OWNER],
+        ['system', null, null],
+        ['sponsored', OWNER, SPONSOR]
+      ]
+    )
+    assert.equal(
+      out.transactions[0].effects.checkpoint.sequenceNumber,
+      '331457430'
+    )
+    assert.equal(out.hasNextPage, true)
+    assert.equal(out.endCursor, 'next')
+  })
+
+  it('throws when a row lacks a field history reads', function () {
+    const { sender, ...noSender } = sent
+    const { gasInput, ...noGasInput } = sent
+    for (const row of [
+      noSender,
+      noGasInput,
+      { ...sent, transactionBcs: null },
+      { ...sent, effects: { ...sent.effects, checkpoint: null } },
+      { ...sent, effects: { ...sent.effects, gasEffects: null } },
+      { ...sent, effects: { ...sent.effects, balanceChanges: null } }
+    ]) {
+      assert.throws(
+        () => cleanAddressTransactions(page([system, row])),
+        new RegExp(`${DIGEST} is incomplete`)
+      )
+    }
+    assert.throws(
+      () => cleanAddressTransactions(page([{ sender: null }])),
+      /#0 is incomplete/
+    )
+  })
+
+  it('throws on a GraphQL error', function () {
+    assert.throws(
+      () => cleanAddressTransactions(GRAPHQL_ERROR),
+      /Request timed out/
+    )
   })
 })

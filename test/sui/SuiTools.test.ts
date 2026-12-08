@@ -35,9 +35,7 @@ describe('Sui info payload', function () {
   })
 
   it('updates the network info and drops the JSON-RPC node lists', async function () {
-    const env = makeFakeSuiEnv(makeFakeSuiGraphql({}), {
-      rpcNodesArchival: ['https://built-in.example']
-    })
+    const env = makeFakeSuiEnv(makeFakeSuiGraphql({}))
 
     await updateInfoPayload(
       env,
@@ -52,11 +50,7 @@ describe('Sui info payload', function () {
     assert.deepEqual(env.networkInfo.graphqlNodes, [GRAPHQL])
     assert.equal(env.networkInfo.maxRequestsPerSecond, 5)
     assert.notProperty(env.networkInfo, 'rpcNodes')
-    // The built-in list stays until history leaves JSON-RPC, and the
-    // payload's list is not merged into it:
-    assert.deepEqual(env.networkInfo.rpcNodesArchival, [
-      'https://built-in.example'
-    ])
+    assert.notProperty(env.networkInfo, 'rpcNodesArchival')
     assert.equal(env.networkInfo.totalSupply, '10000000000000000000')
   })
 })

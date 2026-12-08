@@ -1,4 +1,3 @@
-import type { BalanceChange, GasCostSummary } from '@mysten/sui/client'
 import type { SignatureWithBytes } from '@mysten/sui/cryptography'
 import { SUI_TYPE_ARG } from '@mysten/sui/utils'
 import { gt } from 'biggystring'
@@ -33,19 +32,9 @@ export interface SuiNetworkInfo {
   totalSupply: string
 
   /**
-   * Nodes that index every transaction digest of an address back to its first.
-   * Transaction queries must begin here: the engine walks history from the
-   * oldest transaction, and a node without the full index rejects both that
-   * walk and any cursor older than its retention window. These nodes may still
-   * have pruned the transactions themselves, which `graphqlNodes` covers.
-   */
-  rpcNodesArchival: string[]
-
-  /**
-   * Mysten GraphQL services. They serve balances, coins, gas price, object
-   * and Move function lookups, simulation and broadcast, and load history
-   * transactions in full by digest when a node in `rpcNodesArchival` lists
-   * them but has pruned their contents.
+   * Mysten GraphQL services. They serve every read and write: balances,
+   * coins, history, gas price, object and Move function lookups, simulation
+   * and broadcast.
    */
   graphqlNodes: string[]
 
@@ -103,23 +92,48 @@ export const checkSuiBalances = (
   }
 }
 
+/** A transaction's gas, as JSON-RPC and the engine's fee sum read it. */
+export interface SuiGasCostSummary {
+  computationCost: string
+  storageCost: string
+  storageRebate: string
+  nonRefundableStorageFee: string
+}
+
+/** One balance change of a transaction, in the JSON-RPC shape. */
+export interface SuiBalanceChange {
+  amount: string
+  coinType: string
+  owner: { AddressOwner: string }
+}
+
 /**
- * The parts of a transaction that history sync reads. A JSON-RPC
- * `SuiTransactionBlockResponse` already has this shape, and a transaction
- * loaded from GraphQL is converted into it.
+ * The parts of a transaction that history sync reads, in the JSON-RPC shape,
+ * converted from a GraphQL transaction.
  */
 export interface SuiHistoryTx {
   digest: string
+  /** Null for a system transaction, which no wallet sends. */
+  sender: string | null
+  /**
+   * The address that paid the gas: the sponsor of a sponsored transaction,
+   * else the sender. Null for a system transaction.
+   */
+  gasOwner: string | null
   checkpoint?: string | null
   timestampMs?: string | null
   rawTransaction?: string
-  effects?: { gasUsed: GasCostSummary } | null
-  balanceChanges?: BalanceChange[] | null
+  effects?: { gasUsed: SuiGasCostSummary } | null
+  balanceChanges?: SuiBalanceChange[] | null
 }
 
+/**
+ * `historyCheckpoint` is the checkpoint of the last transaction the history
+ * sweep processed. A wallet saved by an older version carries JSON-RPC
+ * cursors instead, which this drops, so it sweeps once from the beginning.
+ */
 export const asSuiWalletOtherData = asObject({
-  latestTxidFrom: asOptional(asString),
-  latestTxidTo: asOptional(asString)
+  historyCheckpoint: asOptional(asString)
 })
 export type SuiWalletOtherData = ReturnType<typeof asSuiWalletOtherData>
 

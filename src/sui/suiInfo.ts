@@ -22,15 +22,6 @@ const networkInfo: SuiNetworkInfo = {
   pluginMnemonicKeyName: 'suiMnemonic',
   totalSupply: '10000000000000000000',
 
-  rpcNodesArchival: [
-    // Both list an address's digests back to its first transaction, but keep
-    // the transactions themselves for only days:
-    'https://sui-rpc.publicnode.com',
-    'https://rpc-mainnet.suiscan.xyz'
-    // blockvision's public endpoint rate-limits below the 5 req/s its own docs
-    // advertise, and returns no Retry-After to pace against. Left out rather
-    // than have sweeps stall on it.
-  ],
   // Mysten's own service. It serves every read and write, and holds every
   // transaction in full:
   graphqlNodes: ['https://graphql.mainnet.sui.io/graphql'],

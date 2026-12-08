@@ -1,5 +1,4 @@
 import { fromHex } from '@mysten/bcs'
-import { SuiClient, SuiHTTPTransport } from '@mysten/sui/client'
 import {
   decodeSuiPrivateKey,
   encodeSuiPrivateKey
@@ -37,21 +36,12 @@ import {
 import {
   BALANCE_CHANGES_QUERY,
   cleanGraphqlBalanceChanges,
-  cleanGraphqlTransactions,
   getOperationName,
-  GRAPHQL_TRANSACTIONS_PER_REQUEST,
   SuiGraphqlBalanceChanges,
-  SuiGraphqlTransaction,
-  toSuiHistoryTx,
-  TRANSACTIONS_QUERY
+  SuiGraphqlTransaction
 } from './suiGraphql'
 import { SuiGraphqlResolver } from './SuiGraphqlResolver'
-import {
-  asSuiPrivateKeys,
-  SuiHistoryTx,
-  SuiInfoPayload,
-  SuiNetworkInfo
-} from './suiTypes'
+import { asSuiPrivateKeys, SuiInfoPayload, SuiNetworkInfo } from './suiTypes'
 
 /**
  * Ceiling on a single node's response. `asyncStaggeredRace` has no timeout of
@@ -71,7 +61,6 @@ export class SuiTools implements EdgeCurrencyTools {
   initOptions: JsonObject
 
   private readonly env: PluginEnvironment<SuiNetworkInfo>
-  private readonly clients = new Map<string, SuiClient>()
 
   /** Earliest time each node may be called again, keyed by URL. */
   private readonly nextSlot = new Map<string, number>()
@@ -97,26 +86,8 @@ export class SuiTools implements EdgeCurrencyTools {
     return this.env.networkInfo
   }
 
-  get rpcNodesArchival(): string[] {
-    return this.networkInfo.rpcNodesArchival
-  }
-
   get graphqlNodes(): string[] {
     return this.networkInfo.graphqlNodes
-  }
-
-  getClient(url: string): SuiClient {
-    let client = this.clients.get(url)
-    if (client == null) {
-      client = new SuiClient({
-        transport: new SuiHTTPTransport({
-          url,
-          fetch: this.io.fetch as typeof fetch
-        })
-      })
-      this.clients.set(url, client)
-    }
-    return client
   }
 
   /**
@@ -131,19 +102,6 @@ export class SuiTools implements EdgeCurrencyTools {
     const slot = Math.max(now, this.nextSlot.get(url) ?? 0)
     this.nextSlot.set(url, slot + gapMs)
     if (slot > now) await snooze(slot - now)
-  }
-
-  /** Run `fn` against one node, throttled and time-boxed. */
-  async callRpc<T>(
-    url: string,
-    fn: (client: SuiClient) => Promise<T>
-  ): Promise<T> {
-    await this.throttle(url)
-    return await timeout(
-      fn(this.getClient(url)),
-      RPC_TIMEOUT_MS,
-      new Error(`Sui RPC timed out: ${url}`)
-    )
   }
 
   /**
@@ -237,49 +195,6 @@ export class SuiTools implements EdgeCurrencyTools {
       after = page.pageInfo.endCursor
     }
     return balanceChanges
-  }
-
-  private async fetchGraphqlTransactionsFrom(
-    url: string,
-    digests: string[]
-  ): Promise<SuiHistoryTx[]> {
-    const out: SuiHistoryTx[] = []
-    for (let i = 0; i < digests.length; i += GRAPHQL_TRANSACTIONS_PER_REQUEST) {
-      const keys = digests.slice(i, i + GRAPHQL_TRANSACTIONS_PER_REQUEST)
-      const txs = await this.queryGraphql(
-        url,
-        TRANSACTIONS_QUERY,
-        { keys },
-        raw => cleanGraphqlTransactions(raw, keys)
-      )
-      for (const tx of txs) {
-        out.push(toSuiHistoryTx(tx, await this.loadBalanceChanges(url, tx)))
-      }
-    }
-    return out
-  }
-
-  /**
-   * Loads transactions in full by digest, in the order given. Either every
-   * digest comes back or this throws: history sync moves its cursor past
-   * whatever it is handed, so a partial answer would lose transactions.
-   */
-  async fetchGraphqlTransactions(digests: string[]): Promise<SuiHistoryTx[]> {
-    const urls = shuffleArray([...this.graphqlNodes])
-    let lastError: Error | undefined
-    for (const url of urls) {
-      try {
-        return await this.fetchGraphqlTransactionsFrom(url, digests)
-      } catch (error: unknown) {
-        lastError = error instanceof Error ? error : new Error(String(error))
-      }
-    }
-    throw (
-      lastError ??
-      new Error(
-        `No Sui GraphQL nodes configured for ${this.currencyInfo.pluginId}`
-      )
-    )
   }
 
   /**

@@ -141,7 +141,6 @@ export function makeFakeSuiEnv(
       network: 'mainnet',
       pluginMnemonicKeyName: 'suiMnemonic',
       totalSupply: '10000000000000000000',
-      rpcNodesArchival: [],
       graphqlNodes: [FAKE_GRAPHQL_URL],
       maxRequestsPerSecond: 1000,
       ...networkInfo

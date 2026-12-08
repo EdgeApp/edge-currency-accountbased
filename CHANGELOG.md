@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: (Sui) Sync balances, history and sends through Mysten GraphQL, replacing the JSON-RPC nodes that no longer answer. History re-syncs once.
+
 ## 4.104.0 (2026-11-05)
 
 - changed: (Base) Look back 600 blocks for new transactions and read 1024 blocks of fee history, sized for the 200ms blocks of the Denim upgrade on 2026-11-05
