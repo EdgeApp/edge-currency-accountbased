@@ -159,13 +159,18 @@ export abstract class NetworkAdapter<
       : this.ethEngine.error(funcName, e)
   }
 
+  /**
+   * Tries `servers` (by default every server in the config) in random order
+   * until one answers, backing off and trying again on a rate limit.
+   */
   protected async serialServers<T>(
-    fn: (server: string) => Promise<T>
+    fn: (server: string) => Promise<T>,
+    servers?: string[]
   ): Promise<T> {
     const callServers = async (): Promise<T> => {
       if (!('servers' in this.config))
         throw new Error(`No servers for config type ${this.config.type}`)
-      const funcs = (this.config.servers ?? []).map(
+      const funcs = (servers ?? this.config.servers ?? []).map(
         server => async () => await fn(server)
       )
 
@@ -247,9 +252,30 @@ export abstract class NetworkAdapter<
 }
 
 export class RateLimitError extends Error {
-  constructor(message: string) {
+  /** The API key the throttled request carried, when the caller knows it */
+  readonly apiKey: string | undefined
+
+  constructor(message: string, apiKey?: string) {
     super(message)
     this.name = 'RateLimitError'
+    this.apiKey = apiKey
+  }
+}
+
+/**
+ * The explorer refused the API key or its plan (Etherscan's "Free API access
+ * is not supported for this chain", "Invalid API Key"), or the app configured
+ * no key for a server that needs one: a configuration problem that no retry
+ * fixes, unlike a `RateLimitError`.
+ */
+export class EvmScanAccessError extends Error {
+  /** The rejected API key ('' for none); undefined when none was configured */
+  readonly apiKey: string | undefined
+
+  constructor(message: string, apiKey?: string) {
+    super(message)
+    this.name = 'EvmScanAccessError'
+    this.apiKey = apiKey
   }
 }
 

@@ -155,7 +155,8 @@ const asNetworkAdaptorConfigType = asValue(
 const asNetworkAdaptorConfig = asObject({
   type: asNetworkAdaptorConfigType,
   servers: asArray(asString),
-  ethBalCheckerContract: asOptional(asString)
+  ethBalCheckerContract: asOptional(asString),
+  servesInternalTxs: asOptional(asBoolean)
 })
 
 /**

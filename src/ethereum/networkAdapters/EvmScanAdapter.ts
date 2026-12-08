@@ -41,6 +41,7 @@ import { getEvmScanApiKey } from '../fees/feeProviders'
 import type { BlockscoutAdapterConfig } from './BlockscoutAdapter'
 import { makeEvmScanUrl } from './evmScanUrl'
 import {
+  EvmScanAccessError,
   GetTxsParams,
   NetworkAdapter,
   RateLimitError
@@ -54,6 +55,10 @@ interface GetEthscanAllTxsOptions {
    */
   nativeInterfaceScale?: string
   searchRegularTxs?: boolean
+  /** The servers to ask, a subset of the config's; all of them by default */
+  servers?: string[]
+  /** Told of each server's failure, before the waterfall moves on */
+  onServerError?: (server: string, error: unknown) => void
 }
 
 interface GetEthscanAllTxsResponse {
@@ -63,12 +68,41 @@ interface GetEthscanAllTxsResponse {
 
 const NUM_TRANSACTIONS_TO_QUERY = 50
 
+/**
+ * Per chain and server list, then per server and API key ('' for none), the
+ * moment (ms since epoch) before which `fetchInternalTxs` counts that key as
+ * paused on that server. Explorer keys are shared by every wallet, so one
+ * wallet's throttle or key rejection pauses all of them instead of each
+ * rediscovering it through its own retries on every native-asset sync.
+ * A server is left out of the call once every key it takes is paused, and
+ * the call is skipped once every server is: a rejected `blockscoutApiKey`
+ * drops the hosted Blockscout API while the keyless instance beside it still
+ * answers. Keys pause one by one because `fetchGetEtherscan` picks one at
+ * random per request: a revoked key in an `etherscanApiKey` array leaves the
+ * others working. A random pick can still land on a paused key; that request
+ * fails and the waterfall moves on.
+ */
+const internalTxsCooldownUntil = new Map<string, Map<string, number>>()
+const INTERNAL_TXS_RATE_LIMIT_COOLDOWN_MS = 60 * 1000
+/**
+ * A key or plan rejection does not clear by retrying, so wait longer before
+ * asking again; the pause is time-based, held in memory for this process
+ */
+const INTERNAL_TXS_ACCESS_COOLDOWN_MS = 10 * 60 * 1000
+
 export interface EvmScanAdapterConfig {
   type: 'evmscan'
   servers: string[]
 
   /** Whether the API supports gastracker module */
   gastrackerSupport?: boolean
+
+  /**
+   * Also answer `fetchInternalTxs`, so a chain whose primary history source
+   * cannot see internal transactions asks this adapter for them, in config
+   * order, before any adapter listed after it.
+   */
+  servesInternalTxs?: boolean
 }
 
 export class EvmScanAdapter<
@@ -76,10 +110,26 @@ export class EvmScanAdapter<
     | EvmScanAdapterConfig
     | BlockscoutAdapterConfig = EvmScanAdapterConfig
 > extends NetworkAdapter<Config> {
-  /** Blockscout serves these separately; see `BlockscoutAdapter` */
+  /**
+   * Internal transactions served on their own, for the engine to merge into
+   * a native-asset history whose source left them out. Blockscout always
+   * serves them this way (see `BlockscoutAdapter`); an `evmscan` adapter does
+   * so when its config sets `servesInternalTxs` and the chain does not set
+   * `disableEvmScanInternal`, which `fetchTxs` honours too. The server-count
+   * guard keeps an empty server list out: `getAllTxsEthscan` answers one with
+   * zero rows, which would be marked `includesInternal` without having been
+   * fetched.
+   */
   fetchInternalTxs:
     | ((params: GetTxsParams) => Promise<EthereumNetworkUpdate>)
-    | null = null
+    | null =
+    this.config.type === 'evmscan' &&
+    this.config.servesInternalTxs === true &&
+    this.ethEngine.networkInfo.disableEvmScanInternal !== true &&
+    this.config.servers.length > 0
+      ? async (params: GetTxsParams): Promise<EthereumNetworkUpdate> =>
+          await this.fetchInternalTxsWithCooldown(params)
+      : null
 
   /** Extra headers on every `/api` request; subclasses set them per provider */
   protected requestHeaders: Record<string, string> | undefined = undefined
@@ -136,6 +186,15 @@ export class EvmScanAdapter<
       // RSK also uses the "eth_sendRaw" syntax
       const urlSuffix = `?module=proxy&action=eth_sendRawTransaction&hex=${edgeTransaction.signedTx}`
       const response = await this.fetchGetEtherscan(baseUrl, urlSuffix)
+      // A NOTOK reply carries its reason as a string `result`, which
+      // `broadcastResponseHandler` would take for a txid
+      if ('status' in response && response.status === '0') {
+        this.handledUnexpectedResponse(
+          baseUrl,
+          'eth_sendRawTransaction',
+          response
+        )
+      }
       return {
         result: this.broadcastResponseHandler(
           response,
@@ -222,6 +281,9 @@ export class EvmScanAdapter<
       }
       cleanedResponseObj = asRpcResultString(jsonObj)
     } catch (e: any) {
+      // Logged where it was detected; keep its type so callers can tell a
+      // key or plan rejection from a bad reply
+      if (e instanceof EvmScanAccessError) throw e
       this.ethEngine.error(
         `checkTokenBalEthscan token ${tokenId} response ${String(
           response ?? ''
@@ -340,20 +402,12 @@ export class EvmScanAdapter<
     server: string,
     cmd: string
   ): Promise<EvmScanResponse<unknown>> {
-    const scanApiKey = getEvmScanApiKey(
-      this.ethEngine.initOptions,
-      this.ethEngine.currencyInfo,
-      this.ethEngine.log,
-      server
-    )
+    const apiKey = pickRandom(this.getApiKeys(server), 1)[0]
 
     // Quick hack to signal to use slower engineFetch over fetch from EdgeIo
     const useFetchCors = server.indexOf('cors-http') === 0
     if (useFetchCors) server = server.replace(/^cors-http/, 'http')
 
-    const apiKey = Array.isArray(scanApiKey)
-      ? pickRandom(scanApiKey, 1)[0]
-      : scanApiKey ?? ''
     const apiKeyParam = apiKey !== '' ? `&apikey=${apiKey}` : ''
 
     const url = makeEvmScanUrl(
@@ -379,9 +433,50 @@ export class EvmScanAdapter<
       cleanData.status === '0' &&
       isEvmScanRateLimitResponse(cleanData)
     ) {
-      throw new RateLimitError(`fetchGetEtherscan rate limit for ${server}`)
+      throw new RateLimitError(
+        `fetchGetEtherscan rate limit for ${server}`,
+        apiKey
+      )
+    }
+    if (
+      'status' in cleanData &&
+      cleanData.status === '0' &&
+      typeof cleanData.result === 'string' &&
+      /api plan|api key/i.test(cleanData.result)
+    ) {
+      const action = /[?&]action=([^&]*)/.exec(cmd)?.[1] ?? cmd
+      const message = `Unexpected response from ${server} for action '${action}': ${cleanData.status} ${cleanData.message}: ${cleanData.result}`
+      // Etherscan's free plan leaves some chains out, so a build without a
+      // paid key gets this on every request there: warn. A rejected or
+      // missing key is a broken config on any chain: error.
+      if (/api plan/i.test(cleanData.result)) this.ethEngine.warn(message)
+      else this.ethEngine.error(message)
+      throw new EvmScanAccessError(message, apiKey)
     }
     return cleanData
+  }
+
+  /**
+   * The API keys `fetchGetEtherscan` picks from for `server`, '' standing for
+   * none. Throws `EvmScanAccessError` when the server needs a key and the app
+   * configured none.
+   */
+  protected getApiKeys(server: string): string[] {
+    let scanApiKey: string | string[] | undefined
+    try {
+      scanApiKey = getEvmScanApiKey(
+        this.ethEngine.initOptions,
+        this.ethEngine.currencyInfo,
+        this.ethEngine.log,
+        server
+      )
+    } catch (error: unknown) {
+      throw new EvmScanAccessError(
+        error instanceof Error ? error.message : String(error)
+      )
+    }
+    if (!Array.isArray(scanApiKey)) return [scanApiKey ?? '']
+    return scanApiKey.length > 0 ? scanApiKey : ['']
   }
 
   protected async getAllTxsEthscan(
@@ -395,7 +490,9 @@ export class EvmScanAdapter<
     const {
       contractAddress,
       nativeInterfaceScale,
-      searchRegularTxs = false
+      onServerError,
+      searchRegularTxs = false,
+      servers = this.config.servers
     } = options
     const address = this.ethEngine.walletLocalData.publicKey
     let page = 1
@@ -417,27 +514,32 @@ export class EvmScanAdapter<
       const url = `${startUrl}&address=${address}&startblock=${startBlock}&endblock=999999999&sort=asc&page=${page}&offset=${offset}`
 
       const response =
-        this.config.servers.length === 0
+        servers.length === 0
           ? // HACK: If a currency doesn't have an etherscan API compatible
             // server we need to return an empty array
             { response: { result: [] }, server: undefined }
           : await this.serialServers(async server => {
-              const response = await this.fetchGetEtherscan(server, url)
-              if (
-                'status' in response &&
-                response.status === '0' &&
-                response.message !== 'No transactions found' &&
-                response.message !== 'No internal transactions found' &&
-                response.message !== 'No token transfers found'
-              ) {
-                this.handledUnexpectedResponse(
-                  server,
-                  'getTransactions',
-                  response
-                )
+              try {
+                const response = await this.fetchGetEtherscan(server, url)
+                if (
+                  'status' in response &&
+                  response.status === '0' &&
+                  response.message !== 'No transactions found' &&
+                  response.message !== 'No internal transactions found' &&
+                  response.message !== 'No token transfers found'
+                ) {
+                  this.handledUnexpectedResponse(
+                    server,
+                    'getTransactions',
+                    response
+                  )
+                }
+                return { server, response }
+              } catch (error: unknown) {
+                onServerError?.(server, error)
+                throw error
               }
-              return { server, response }
-            })
+            }, servers)
 
       server = response.server
       const transactions = asArray(asUnknown)(response.response.result)
@@ -520,14 +622,129 @@ export class EvmScanAdapter<
     return l1RollupFee
   }
 
+  /**
+   * `txlistinternal` for a native-asset sync, skipped while an earlier
+   * throttle (`RateLimitError`) or key rejection (`EvmScanAccessError`) on
+   * the same chain and servers is cooling down, so the waterfall moves on to
+   * the next source without spending a request or a retry here.
+   */
+  protected async fetchInternalTxsWithCooldown(
+    params: GetTxsParams
+  ): Promise<EthereumNetworkUpdate> {
+    const { startBlock } = params
+    const cooldownKey = `${String(
+      this.ethEngine.networkInfo.chainParams.chainId
+    )}:${this.config.servers.join(',')}`
+    const keyCooldowns =
+      internalTxsCooldownUntil.get(cooldownKey) ?? new Map<string, number>()
+    internalTxsCooldownUntil.set(cooldownKey, keyCooldowns)
+
+    const pauseId = (server: string, apiKey: string): string =>
+      `${server} ${apiKey}`
+    const serverKeys = (server: string): string[] => {
+      try {
+        return this.getApiKeys(server)
+      } catch (error: unknown) {
+        // No key configured: the request fails and pauses the server's ''
+        return ['']
+      }
+    }
+    const pausedUntil = (server: string): number =>
+      Math.min(
+        ...serverKeys(server).map(
+          apiKey => keyCooldowns.get(pauseId(server, apiKey)) ?? 0
+        )
+      )
+    const pause = (server: string, apiKey: string, ms: number): void => {
+      keyCooldowns.set(pauseId(server, apiKey), Date.now() + ms)
+    }
+
+    const now = Date.now()
+    const servers = this.config.servers.filter(
+      server => pausedUntil(server) <= now
+    )
+    if (servers.length === 0) {
+      const cooldownUntil = Math.min(...this.config.servers.map(pausedUntil))
+      throw new Error(
+        `Internal transactions from ${this.config.servers.join(
+          ', '
+        )} paused ${Math.ceil(
+          (cooldownUntil - now) / 1000
+        )}s after a rate limit or key rejection`
+      )
+    }
+
+    let response: GetEthscanAllTxsResponse
+    try {
+      response = await this.getAllTxsEthscan(
+        startBlock,
+        null,
+        asEvmScanInternalTransaction,
+        {
+          searchRegularTxs: false,
+          servers,
+          // A rejected key pauses only itself on the server that rejected
+          // it, even when another server then answers, so the chain's other
+          // keys and servers still ask
+          onServerError: (server, error) => {
+            if (error instanceof EvmScanAccessError) {
+              pause(server, error.apiKey ?? '', INTERNAL_TXS_ACCESS_COOLDOWN_MS)
+            }
+          }
+        }
+      )
+    } catch (error: unknown) {
+      // A throttle that outlasted the retries pauses every key on every
+      // server asked: the waterfall rethrows whichever server failed last, so
+      // the key it carries says nothing about the servers that failed before
+      if (error instanceof RateLimitError) {
+        for (const server of servers) {
+          for (const apiKey of serverKeys(server)) {
+            pause(server, apiKey, INTERNAL_TXS_RATE_LIMIT_COOLDOWN_MS)
+          }
+        }
+      }
+      throw error
+    }
+    const { allTransactions, server } = response
+    return this.makeTxsUpdate(null, startBlock, allTransactions, server, {
+      includesInternal: true
+    })
+  }
+
+  protected makeTxsUpdate(
+    tokenId: EdgeTokenId,
+    startBlock: number,
+    edgeTransactions: EdgeTransactionsBlockHeightTuple['edgeTransactions'],
+    server: string | undefined,
+    options: { includesInternal: boolean }
+  ): EthereumNetworkUpdate {
+    const tuple: EdgeTransactionsBlockHeightTuple = {
+      blockHeight: startBlock,
+      edgeTransactions,
+      includesInternal: options.includesInternal
+    }
+    const maxBlockHeight = edgeTransactions.reduce((max, tx) => {
+      return Math.max(max, tx.blockHeight)
+    }, 0)
+    return {
+      tokenTxs: new Map([[tokenId, tuple]]),
+      blockHeight: maxBlockHeight,
+      server: server ?? ''
+    }
+  }
+
   protected handledUnexpectedResponse(
     server: string,
     action: string,
     response: EvmScanErrorResponse
   ): never {
-    const message = `Unexpected response from ${server} for action '${action}': ${
-      response.status
-    } ${response.message} (results: ${typeof response.result})`
+    // A NOTOK reply explains itself in a string `result`; keep that text
+    const detail =
+      typeof response.result === 'string'
+        ? `: ${response.result}`
+        : ` (results: ${typeof response.result})`
+    const message = `Unexpected response from ${server} for action '${action}': ${response.status} ${response.message}${detail}`
     this.ethEngine.error(message)
     throw new Error(message)
   }
