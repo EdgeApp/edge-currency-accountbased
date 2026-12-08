@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- changed: (Robinhood Chain) Add Etherscan as the first source of internal transactions and the transaction history fallback behind Alchemy, keeping Blockscout as the last fallback
+- changed: (Robinhood Chain) Open explorer links on robin.etherscan.io
+
 ## 4.103.0 (2026-10-28)
 
 - changed: Update chain-registry

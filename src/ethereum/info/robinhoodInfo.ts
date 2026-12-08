@@ -111,14 +111,14 @@ const networkFees: EthereumFees = {
   }
 }
 
-const networkInfo: EthereumNetworkInfo = {
+export const networkInfo: EthereumNetworkInfo = {
   // Blocks arrive about every 96ms, so this is the usual ~2 minute overlap
   addressQueryLookbackBlocks: 1250,
   networkAdapterConfigs: [
     {
       // Keyed history source. Alchemy does not serve the `internal` category
-      // on this network; the `blockscout` adapter below supplies those rows,
-      // merged into every native-asset sync.
+      // on this network; the `evmscan` adapter below supplies those rows,
+      // merged into every native-asset sync, with `blockscout` as fallback.
       type: 'alchemy',
       servers: ['https://robinhood-mainnet.g.alchemy.com/v2/{{alchemyApiKey}}']
     },
@@ -132,10 +132,17 @@ const networkInfo: EthereumNetworkInfo = {
       ethBalCheckerContract: '0x8950F12786CAE64F94a02733A260ca6FecDaeD7f'
     },
     {
-      // Etherscan V2 does not support chain 4663 and Alchemy does not serve
-      // the `internal` category here, so Blockscout is this chain's only
-      // source for the internal transactions the engine merges into every
-      // native-asset sync, and its history fallback when Alchemy fails.
+      // Etherscan V2 serves chain 4663 on the paid plan, with the
+      // `etherscanApiKey` init option. It is the history fallback when
+      // Alchemy fails, and `servesInternalTxs` makes it the first source for
+      // the internal transactions merged into every native-asset sync.
+      type: 'evmscan',
+      servers: ['https://api.etherscan.io'],
+      servesInternalTxs: true
+    },
+    {
+      // Fallback for both history and internal transactions when Etherscan
+      // fails or is slow.
       //
       // Blockscout's hosted API is the one that answers: it needs the
       // `blockscoutApiKey` init option and drops out of the list without it.
@@ -185,8 +192,8 @@ export const currencyInfo: EdgeCurrencyInfo = {
   walletType: 'wallet:robinhood',
 
   // Explorers:
-  addressExplorer: 'https://robinhoodchain.blockscout.com/address/%s',
-  transactionExplorer: 'https://robinhoodchain.blockscout.com/tx/%s',
+  addressExplorer: 'https://robin.etherscan.io/address/%s',
+  transactionExplorer: 'https://robin.etherscan.io/tx/%s',
 
   denominations: [
     {
