@@ -1,10 +1,20 @@
+import type { SuiMoveNormalizedType } from '@mysten/sui/client'
+import { normalizedTypeToMoveTypeSignature } from '@mysten/sui/transactions'
 import { assert } from 'chai'
 import { describe, it } from 'mocha'
 
 import {
+  cleanBalances,
+  cleanCoins,
+  cleanExecute,
   cleanGraphqlBalanceChanges,
   cleanGraphqlTransactions,
+  cleanObjects,
+  cleanSimulate,
+  SuiMoveSignature,
+  toNormalizedMoveType,
   toRpcBalanceChanges,
+  toRpcOwner,
   toSuiHistoryTx
 } from '../../src/sui/suiGraphql'
 import type { SuiHistoryTx } from '../../src/sui/suiTypes'
@@ -193,5 +203,363 @@ describe('cleanGraphqlBalanceChanges', function () {
       () => cleanGraphqlBalanceChanges({ data: { transaction: null } }, DIGEST),
       /no transaction/
     )
+  })
+})
+
+const SUI_REPR =
+  '0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI'
+const USDC =
+  '0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC'
+const PAGE_INFO = { hasNextPage: true, endCursor: 'next' }
+const GRAPHQL_ERROR = { data: null, errors: [{ message: 'Request timed out' }] }
+
+describe('cleanBalances', function () {
+  it('reads SUI as 0x2::sui::SUI and leaves tokens as they are', function () {
+    const page = cleanBalances({
+      data: {
+        address: {
+          balances: {
+            pageInfo: PAGE_INFO,
+            nodes: [
+              { coinType: { repr: SUI_REPR }, totalBalance: '1000' },
+              { coinType: { repr: USDC }, totalBalance: 25 }
+            ]
+          }
+        }
+      }
+    })
+    assert.deepEqual(page, {
+      balances: [
+        { coinType: '0x2::sui::SUI', totalBalance: '1000' },
+        { coinType: USDC, totalBalance: '25' }
+      ],
+      hasNextPage: true,
+      endCursor: 'next'
+    })
+  })
+
+  it('throws on a GraphQL error', function () {
+    assert.throws(() => cleanBalances(GRAPHQL_ERROR), /Request timed out/)
+  })
+
+  it('throws on a null address', function () {
+    assert.throws(
+      () => cleanBalances({ data: { address: null } }),
+      /no address/
+    )
+  })
+
+  it('throws on a response with no data', function () {
+    assert.throws(() => cleanBalances({}), /no data/)
+  })
+})
+
+describe('cleanCoins', function () {
+  const coin = {
+    address: '0xc0',
+    version: 1127443355,
+    digest: 'BfJd',
+    contents: { json: { id: '0xc0', balance: '2305151871' } }
+  }
+
+  it('reads the balance from contents.json and the version as a string', function () {
+    const page = cleanCoins({
+      data: {
+        address: {
+          objects: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [coin]
+          }
+        }
+      }
+    })
+    assert.deepEqual(page, {
+      coins: [
+        {
+          coinObjectId: '0xc0',
+          version: '1127443355',
+          digest: 'BfJd',
+          balance: '2305151871'
+        }
+      ],
+      hasNextPage: false,
+      endCursor: null
+    })
+  })
+
+  it('throws on a coin without contents.json.balance', function () {
+    for (const contents of [null, { json: null }, { json: { id: '0xc0' } }]) {
+      assert.throws(() =>
+        cleanCoins({
+          data: {
+            address: {
+              objects: { pageInfo: PAGE_INFO, nodes: [{ ...coin, contents }] }
+            }
+          }
+        })
+      )
+    }
+  })
+
+  it('throws on a null address', function () {
+    assert.throws(() => cleanCoins({ data: { address: null } }), /no address/)
+  })
+})
+
+describe('cleanObjects', function () {
+  const row = (address: string, owner: unknown): unknown => ({
+    address,
+    version: 7,
+    digest: `digest${address}`,
+    owner
+  })
+
+  it('reads each owner kind and maps a null row to a missing object', function () {
+    const objects = cleanObjects(
+      {
+        data: {
+          multiGetObjects: [
+            row('0x6', { __typename: 'Shared', initialSharedVersion: 1 }),
+            row('0xa', {
+              __typename: 'ConsensusAddressOwner',
+              startVersion: 9,
+              address: { address: OWNER }
+            }),
+            row('0xb', {
+              __typename: 'AddressOwner',
+              address: { address: OWNER }
+            }),
+            row('0xc', { __typename: 'Immutable' }),
+            null
+          ]
+        }
+      },
+      ['0x6', '0xa', '0xb', '0xc', '0xd']
+    )
+    assert.deepEqual(
+      objects.map(object => object?.owner ?? null),
+      [
+        { kind: 'Shared', initialSharedVersion: '1' },
+        { kind: 'ConsensusAddressOwner', startVersion: '9', address: OWNER },
+        { kind: 'AddressOwner' },
+        { kind: 'Immutable' },
+        null
+      ]
+    )
+    assert.equal(objects[0]?.version, '7')
+    assert.equal(
+      objects[0]?.objectId,
+      '0x0000000000000000000000000000000000000000000000000000000000000006'
+    )
+  })
+
+  it('throws on a shared owner without its version', function () {
+    for (const owner of [
+      { __typename: 'Shared' },
+      { __typename: 'ConsensusAddressOwner', startVersion: 9 }
+    ]) {
+      assert.throws(() =>
+        cleanObjects({ data: { multiGetObjects: [row('0x6', owner)] } }, [
+          '0x6'
+        ])
+      )
+    }
+  })
+})
+
+describe('toRpcOwner', function () {
+  it('gives the shapes the SDK resolver reads', function () {
+    assert.deepEqual(
+      toRpcOwner({ kind: 'Shared', initialSharedVersion: '1' }),
+      {
+        Shared: { initial_shared_version: '1' }
+      }
+    )
+    assert.deepEqual(
+      toRpcOwner({
+        kind: 'ConsensusAddressOwner',
+        startVersion: '9',
+        address: OWNER
+      }),
+      { ConsensusAddressOwner: { owner: OWNER, start_version: '9' } }
+    )
+    for (const kind of ['AddressOwner', 'Immutable', 'ObjectOwner']) {
+      assert.equal(toRpcOwner({ kind }), 'Immutable')
+    }
+  })
+})
+
+describe('toNormalizedMoveType', function () {
+  const coinOf = (typeParameter: unknown): unknown => ({
+    datatype: {
+      package:
+        '0x0000000000000000000000000000000000000000000000000000000000000002',
+      module: 'coin',
+      type: 'Coin',
+      typeParameters: [typeParameter]
+    }
+  })
+  const txContext = {
+    datatype: {
+      package:
+        '0x0000000000000000000000000000000000000000000000000000000000000002',
+      module: 'tx_context',
+      type: 'TxContext',
+      typeParameters: []
+    }
+  }
+
+  it('converts every primitive', function () {
+    const pairs: Array<[string, SuiMoveNormalizedType]> = [
+      ['address', 'Address'],
+      ['bool', 'Bool'],
+      ['signer', 'Signer'],
+      ['u8', 'U8'],
+      ['u16', 'U16'],
+      ['u32', 'U32'],
+      ['u64', 'U64'],
+      ['u128', 'U128'],
+      ['u256', 'U256']
+    ]
+    for (const [body, out] of pairs) {
+      assert.equal(toNormalizedMoveType({ body }), out)
+    }
+    assert.throws(() => toNormalizedMoveType({ body: 'u7' }), /Unknown/)
+  })
+
+  it('converts vectors, datatypes, type parameters and references', function () {
+    assert.deepEqual(toNormalizedMoveType({ body: { vector: 'u8' } }), {
+      Vector: 'U8'
+    })
+    assert.deepEqual(
+      toNormalizedMoveType({
+        ref: '&mut',
+        body: coinOf({ typeParameter: 0 }) as SuiMoveSignature['body']
+      }),
+      {
+        MutableReference: {
+          Struct: {
+            // Without leading zeros, as JSON-RPC wrote it:
+            address: '0x2',
+            module: 'coin',
+            name: 'Coin',
+            typeArguments: [{ TypeParameter: 0 }]
+          }
+        }
+      }
+    )
+    assert.deepEqual(toNormalizedMoveType({ ref: '&', body: 'u64' }), {
+      Reference: 'U64'
+    })
+  })
+
+  it('round-trips through the SDK to the GraphQL signature, less leading zeros', function () {
+    const signatures = [
+      { body: 'u64' },
+      { body: 'address' },
+      { body: { vector: 'u8' } },
+      { body: { typeParameter: 1 } },
+      { ref: '&mut', body: coinOf({ typeParameter: 0 }) },
+      { ref: '&', body: coinOf('u64') },
+      { ref: '&mut', body: txContext }
+    ] as SuiMoveSignature[]
+    for (const signature of signatures) {
+      const body = JSON.parse(
+        JSON.stringify(signature.body).replace(/"0x0+2"/g, '"0x2"')
+      )
+      assert.deepEqual(
+        normalizedTypeToMoveTypeSignature(toNormalizedMoveType(signature)),
+        { ref: signature.ref ?? null, body }
+      )
+    }
+  })
+})
+
+describe('cleanSimulate', function () {
+  const gasSummary = {
+    computationCost: 100000,
+    storageCost: '1976000',
+    storageRebate: '978120',
+    nonRefundableStorageFee: 9880
+  }
+  const simulation = (effects: unknown): unknown => ({
+    data: { simulateTransaction: { effects } }
+  })
+
+  it('returns SUCCESS with the gas used', function () {
+    assert.deepEqual(
+      cleanSimulate(
+        simulation({
+          status: 'SUCCESS',
+          executionError: null,
+          gasEffects: { gasSummary }
+        })
+      ),
+      {
+        status: 'SUCCESS',
+        error: null,
+        gasUsed: {
+          computationCost: '100000',
+          storageCost: '1976000',
+          storageRebate: '978120',
+          nonRefundableStorageFee: '9880'
+        }
+      }
+    )
+  })
+
+  it('returns FAILURE with its message, and zero gas when none is given', function () {
+    const out = cleanSimulate(
+      simulation({
+        status: 'FAILURE',
+        executionError: { message: 'Insufficient coin balance for operation' },
+        gasEffects: null
+      })
+    )
+    assert.equal(out.status, 'FAILURE')
+    assert.equal(out.error, 'Insufficient coin balance for operation')
+    assert.deepEqual(out.gasUsed, {
+      computationCost: '0',
+      storageCost: '0',
+      storageRebate: '0',
+      nonRefundableStorageFee: '0'
+    })
+  })
+
+  it('throws on a SUCCESS with no gas', function () {
+    assert.throws(
+      () => cleanSimulate(simulation({ status: 'SUCCESS', gasEffects: null })),
+      /no gas/
+    )
+  })
+
+  it('throws on a top-level error', function () {
+    assert.throws(
+      () =>
+        cleanSimulate({
+          data: null,
+          errors: [{ message: 'Gas budget: 5 is lower than min: 1000000' }]
+        }),
+      /Gas budget: 5 is lower than min/
+    )
+  })
+})
+
+describe('cleanExecute', function () {
+  it('returns the digest and status', function () {
+    assert.deepEqual(
+      cleanExecute({
+        data: {
+          executeTransaction: {
+            effects: { digest: DIGEST, status: 'SUCCESS', executionError: null }
+          }
+        }
+      }),
+      { digest: DIGEST, status: 'SUCCESS', error: null }
+    )
+  })
+
+  it('throws on a GraphQL error', function () {
+    assert.throws(() => cleanExecute(GRAPHQL_ERROR), /Request timed out/)
   })
 })
