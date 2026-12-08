@@ -33,12 +33,6 @@ export interface SuiNetworkInfo {
   totalSupply: string
 
   /**
-   * Nodes for balances, fees, and broadcasts. These may be pruned, since none
-   * of those operations reach back into history.
-   */
-  rpcNodes: string[]
-
-  /**
    * Nodes that index every transaction digest of an address back to its first.
    * Transaction queries must begin here: the engine walks history from the
    * oldest transaction, and a node without the full index rejects both that
@@ -48,8 +42,9 @@ export interface SuiNetworkInfo {
   rpcNodesArchival: string[]
 
   /**
-   * GraphQL RPC services holding every transaction in full. History sync
-   * loads transactions here by digest when a node in `rpcNodesArchival` lists
+   * Mysten GraphQL services. They serve balances, coins, gas price, object
+   * and Move function lookups, simulation and broadcast, and load history
+   * transactions in full by digest when a node in `rpcNodesArchival` lists
    * them but has pruned their contents.
    */
   graphqlNodes: string[]
@@ -67,6 +62,8 @@ export interface SuiNetworkInfo {
 //
 
 export const asSuiInfoPayload = asObject({
+  // The info server still sends these JSON-RPC node lists. They are accepted
+  // so the payload still cleans, and `updateInfoPayload` ignores them.
   rpcNodes: asOptional(asArray(asString)),
   rpcNodesArchival: asOptional(asArray(asString)),
   graphqlNodes: asOptional(asArray(asString)),

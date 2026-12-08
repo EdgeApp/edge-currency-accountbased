@@ -97,10 +97,6 @@ export class SuiTools implements EdgeCurrencyTools {
     return this.env.networkInfo
   }
 
-  get rpcNodes(): string[] {
-    return this.networkInfo.rpcNodes
-  }
-
   get rpcNodesArchival(): string[] {
     return this.networkInfo.rpcNodesArchival
   }
@@ -151,36 +147,6 @@ export class SuiTools implements EdgeCurrencyTools {
   }
 
   /**
-   * Race `fn` across nodes, staggered. Shuffled because the race only reaches
-   * past the first node when that one is slow or failing, so a fixed order
-   * would send every healthy request to one provider and leave the rest as
-   * untested spares.
-   */
-  async raceRpc<T>(
-    urls: string[],
-    fn: (client: SuiClient) => Promise<T>
-  ): Promise<T> {
-    this.assertNodes(urls)
-    const funcs = shuffleArray([...urls]).map(
-      url => async () => await this.callRpc(url, fn)
-    )
-    return await asyncStaggeredRace(funcs, STAGGER_INTERVAL_MS)
-  }
-
-  /**
-   * Run `fn` against every node at once, resolving on the first success. For
-   * idempotent writes, where submitting more than once is harmless and
-   * redundancy matters more than choosing a single node.
-   */
-  async blastRpc<T>(
-    urls: string[],
-    fn: (client: SuiClient) => Promise<T>
-  ): Promise<T> {
-    this.assertNodes(urls)
-    return await promiseAny(urls.map(async url => await this.callRpc(url, fn)))
-  }
-
-  /**
    * Send one GraphQL document to one node, throttled and time-boxed, and
    * clean the answer. The document's declared operation name goes along as
    * `operationName`, so logs and the service can tell requests apart.
@@ -215,8 +181,11 @@ export class SuiTools implements EdgeCurrencyTools {
   }
 
   /**
-   * Race `fn` across the GraphQL nodes, staggered and shuffled (see
-   * `raceRpc`). `fn` gets one URL and runs every request it needs there.
+   * Race `fn` across the GraphQL nodes, staggered. Shuffled because the race
+   * only reaches past the first node when that one is slow or failing, so a
+   * fixed order would send every healthy request to one node and leave the
+   * rest as untested spares. `fn` gets one URL and runs every request it
+   * needs there.
    */
   async raceGraphql<T>(fn: (url: string) => Promise<T>): Promise<T> {
     const urls = this.graphqlNodes
@@ -524,8 +493,9 @@ export async function updateInfoPayload(
   env: PluginEnvironment<SuiNetworkInfo>,
   infoPayload: SuiInfoPayload
 ): Promise<void> {
-  // In the future, other fields might not be "network info" fields
-  const { ...networkInfo } = infoPayload
+  // The info server still sends the JSON-RPC node lists. Nothing reads them
+  // any more, so they stay out of the network info:
+  const { rpcNodes, rpcNodesArchival, ...networkInfo } = infoPayload
 
   // Update plugin NetworkInfo:
   env.networkInfo = mergeDeeply(env.networkInfo, networkInfo)

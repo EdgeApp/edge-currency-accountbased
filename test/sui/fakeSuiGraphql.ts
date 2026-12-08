@@ -1,6 +1,15 @@
-import { EdgeIo, makeFakeIo } from 'edge-core-js'
+import { Ed25519PublicKey } from '@mysten/sui/keypairs/ed25519'
+import {
+  EdgeCurrencyEngineCallbacks,
+  EdgeCurrencyEngineOptions,
+  EdgeIo,
+  EdgeLog,
+  EdgeTokenMap,
+  makeFakeIo
+} from 'edge-core-js'
 
 import { PluginEnvironment } from '../../src/common/innerPlugin'
+import { SuiEngine } from '../../src/sui/SuiEngine'
 import { currencyInfo } from '../../src/sui/suiInfo'
 import { SuiTools } from '../../src/sui/SuiTools'
 import type { SuiNetworkInfo } from '../../src/sui/suiTypes'
@@ -116,13 +125,14 @@ export function makeFakeSuiGraphql(
   return { io, requests, calls }
 }
 
-/** Real `SuiTools` over a fake service. */
-export function makeFakeSuiTools(
+/** A plugin environment over a fake service. */
+export function makeFakeSuiEnv(
   fake: FakeSuiGraphql,
-  networkInfo: Partial<SuiNetworkInfo> = {}
-): SuiTools {
-  const env = {
-    builtinTokens: {},
+  networkInfo: Partial<SuiNetworkInfo> = {},
+  builtinTokens: EdgeTokenMap = {}
+): PluginEnvironment<SuiNetworkInfo> {
+  return {
+    builtinTokens,
     currencyInfo,
     initOptions: {},
     io: fake.io,
@@ -131,12 +141,80 @@ export function makeFakeSuiTools(
       network: 'mainnet',
       pluginMnemonicKeyName: 'suiMnemonic',
       totalSupply: '10000000000000000000',
-      rpcNodes: [],
       rpcNodesArchival: [],
       graphqlNodes: [FAKE_GRAPHQL_URL],
       maxRequestsPerSecond: 1000,
       ...networkInfo
     }
   } as unknown as PluginEnvironment<SuiNetworkInfo>
-  return new SuiTools(env)
+}
+
+/** Real `SuiTools` over a fake service. */
+export function makeFakeSuiTools(
+  fake: FakeSuiGraphql,
+  networkInfo: Partial<SuiNetworkInfo> = {}
+): SuiTools {
+  return new SuiTools(makeFakeSuiEnv(fake, networkInfo))
+}
+
+/** The wallet `makeFakeSuiEngine` opens, watch-only. */
+export const FAKE_PUBLIC_KEY = 'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE='
+export const FAKE_ADDRESS = new Ed25519PublicKey(FAKE_PUBLIC_KEY).toSuiAddress()
+
+export interface FakeSuiEngineOptions {
+  networkInfo?: Partial<SuiNetworkInfo>
+  builtinTokens?: EdgeTokenMap
+  enabledTokenIds?: string[]
+  callbacks?: Partial<EdgeCurrencyEngineCallbacks>
+  log?: EdgeLog
+}
+
+/** A loaded `SuiEngine` and real `SuiTools` over a fake service. */
+export async function makeFakeSuiEngine(
+  fake: FakeSuiGraphql,
+  opts: FakeSuiEngineOptions = {}
+): Promise<SuiEngine> {
+  const env = makeFakeSuiEnv(fake, opts.networkInfo, opts.builtinTokens)
+  const noop = (): void => {}
+  const callbacks: EdgeCurrencyEngineCallbacks = {
+    onAddressChanged: noop,
+    onAddressesChecked: noop,
+    onBalanceChanged: noop,
+    onBlockHeightChanged: noop,
+    onNewTokens: noop,
+    onSeenTxCheckpoint: noop,
+    onStakingStatusChanged: noop,
+    onSubscribeAddresses: noop,
+    onSyncStatusChanged: noop,
+    onTokenBalanceChanged: noop,
+    onTransactions: noop,
+    onTransactionsChanged: noop,
+    onTxidsChanged: noop,
+    onUnactivatedTokenIdsChanged: noop,
+    onWcNewContractCall: noop,
+    ...opts.callbacks
+  }
+  const engineOptions: EdgeCurrencyEngineOptions = {
+    callbacks,
+    customTokens: {},
+    enabledTokenIds: opts.enabledTokenIds ?? [],
+    log: opts.log ?? fakeLog,
+    seenTxCheckpoint: '0',
+    userSettings: {},
+    walletLocalDisklet: fake.io.disklet,
+    walletLocalEncryptedDisklet: fake.io.disklet,
+    walletSettings: {}
+  }
+  const engine = new SuiEngine(
+    env,
+    new SuiTools(env),
+    {
+      id: 'wallet-1',
+      type: 'wallet:sui',
+      keys: { publicKey: FAKE_PUBLIC_KEY }
+    },
+    engineOptions
+  )
+  await engine.loadEngine()
+  return engine
 }

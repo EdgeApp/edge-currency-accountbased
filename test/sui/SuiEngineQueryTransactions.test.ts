@@ -166,7 +166,6 @@ async function makeFakeSui(opts: {
     network: 'mainnet',
     pluginMnemonicKeyName: 'suiMnemonic',
     totalSupply: '10000000000000000000',
-    rpcNodes: [RPC_URL],
     rpcNodesArchival: [RPC_URL],
     graphqlNodes: Object.keys(graphql),
     maxRequestsPerSecond: 1000

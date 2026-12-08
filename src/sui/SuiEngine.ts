@@ -1,8 +1,4 @@
-import {
-  CoinStruct,
-  GasCostSummary,
-  TransactionFilter
-} from '@mysten/sui/client'
+import type { SuiClient, TransactionFilter } from '@mysten/sui/client'
 import { SignatureWithBytes } from '@mysten/sui/cryptography'
 import { Ed25519Keypair, Ed25519PublicKey } from '@mysten/sui/keypairs/ed25519'
 import { Transaction } from '@mysten/sui/transactions'
@@ -38,6 +34,20 @@ import {
   makeMutex,
   shuffleArray
 } from '../common/utils'
+import { SuiDryRunError } from './SuiDryRunError'
+import {
+  BALANCES_QUERY,
+  cleanBalances,
+  cleanCoins,
+  cleanExecute,
+  cleanSimulate,
+  COINS_QUERY,
+  EXECUTE_MUTATION,
+  SIMULATE_QUERY,
+  SuiCoin,
+  SuiGraphqlBalances,
+  SuiGraphqlCoins
+} from './suiGraphql'
 import { SuiTools } from './SuiTools'
 import {
   asSuiPrivateKeys,
@@ -119,17 +129,34 @@ export class SuiEngine extends CurrencyEngine<
           throw new Error('Unrecognized makeTx type')
         }
         const { unsignedTx, metadata } = makeTxParams
-        const { serialized, networkFee } = await this.buildAndDryRun(unsignedTx)
+
+        // Check balance for fees
+        const mainnetBalance = this.getBalance({ tokenId: null })
+        let built: { serialized: Uint8Array; networkFee: string }
+        try {
+          built = await this.buildAndDryRun(unsignedTx)
+        } catch (error) {
+          // A transaction the wallet cannot pay the gas for aborts in
+          // simulation, so check the fee before reporting the abort itself:
+          if (
+            error instanceof SuiDryRunError &&
+            gt(error.networkFee, mainnetBalance)
+          ) {
+            throw new InsufficientFundsError({
+              tokenId: null,
+              networkFee: error.networkFee
+            })
+          }
+          throw error
+        }
+        const { serialized, networkFee } = built
+        if (gt(networkFee, mainnetBalance)) {
+          throw new InsufficientFundsError({ tokenId: null, networkFee })
+        }
 
         // For pre-built transactions, we can't determine the exact amount being sent
         // from the transaction data alone, so we set nativeAmount to '0'
         const nativeAmount = '0'
-
-        // Check balance for fees
-        const mainnetBalance = this.getBalance({ tokenId: null })
-        if (gt(networkFee, mainnetBalance)) {
-          throw new InsufficientFundsError({ tokenId: null, networkFee })
-        }
 
         // Create the EdgeTransaction
         const edgeTx: EdgeTransaction = {
@@ -174,33 +201,73 @@ export class SuiEngine extends CurrencyEngine<
    * to see one node's view of the chain -- but racing the pair as a unit still
    * spreads load. Each attempt deserializes its own `Transaction` so that
    * parallel builds cannot interleave on shared internal state.
+   *
+   * A simulation that aborts throws `SuiDryRunError`. The race rejects with
+   * whichever error arrives last, which could be another node's timeout, so
+   * a dry-run failure from any node is kept here and thrown in its place:
+   * callers need to recognise it.
    */
   async buildAndDryRun(
     unsignedTx: string | Uint8Array
   ): Promise<{ serialized: Uint8Array; networkFee: string }> {
-    return await this.tools.raceRpc(this.tools.rpcNodes, async client => {
-      const serialized = await Transaction.from(unsignedTx).build({ client })
-      const dryRun = await client.dryRunTransactionBlock({
-        transactionBlock: serialized
+    let dryRunError: SuiDryRunError | undefined
+    try {
+      return await this.tools.raceGraphql(async url => {
+        try {
+          const serialized = await Transaction.from(unsignedTx).build({
+            // The resolver answers only the `SuiClient` methods the SDK's
+            // JSON-RPC resolver calls, which is all `build` needs:
+            client: this.tools.makeResolverClient(url) as unknown as SuiClient
+          })
+          const simulation = await this.tools.queryGraphql(
+            url,
+            SIMULATE_QUERY,
+            { bcs: base64.stringify(serialized) },
+            cleanSimulate
+          )
+          const networkFee = this.feeSum(simulation.gasUsed)
+          if (simulation.status === 'FAILURE') {
+            throw new SuiDryRunError(
+              simulation.error ?? 'unknown error',
+              networkFee
+            )
+          }
+          return { serialized, networkFee }
+        } catch (error) {
+          if (error instanceof SuiDryRunError) dryRunError = error
+          throw error
+        }
       })
-      return { serialized, networkFee: this.feeSum(dryRun.effects.gasUsed) }
-    })
+    } catch (error) {
+      throw dryRunError ?? error
+    }
   }
 
   async queryBalance(): Promise<void> {
     try {
-      const balances = await this.tools.raceRpc(
-        this.tools.rpcNodes,
-        async client => {
-          const nodeBalances = await client.getAllBalances({
-            owner: this.suiAddress
-          })
-          // Validate inside the race, so a node with a corrupt SUI total
-          // loses to the next one instead of setting the balance:
-          checkSuiBalances(nodeBalances, this.networkInfo.totalSupply)
-          return nodeBalances
+      const balances = await this.tools.raceGraphql(async url => {
+        const nodeBalances: Array<{ coinType: string; totalBalance: string }> =
+          []
+        let after: string | null = null
+        while (true) {
+          const page: SuiGraphqlBalances = await this.tools.queryGraphql(
+            url,
+            BALANCES_QUERY,
+            { owner: this.suiAddress, after },
+            cleanBalances
+          )
+          nodeBalances.push(...page.balances)
+          if (!page.hasNextPage) break
+          if (page.endCursor == null) {
+            throw new Error('Sui GraphQL gave no cursor for the next balances')
+          }
+          after = page.endCursor
         }
-      )
+        // Validate inside the race, so a node with a corrupt SUI total
+        // loses to the next one instead of setting the balance:
+        checkSuiBalances(nodeBalances, this.networkInfo.totalSupply)
+        return nodeBalances
+      })
 
       const detectedTokenIds: string[] = []
 
@@ -284,11 +351,7 @@ export class SuiEngine extends CurrencyEngine<
    * nodes can answer. Once caught up the cursor is recent enough for any node.
    */
   private getTxQueryUrls(): string[] {
-    const { rpcNodes, rpcNodesArchival } = this.tools
-    if (!this.historySynced || this.shallowCursorRejected) {
-      return rpcNodesArchival
-    }
-    return [...new Set([...rpcNodes, ...rpcNodesArchival])]
+    return this.tools.rpcNodesArchival
   }
 
   /**
@@ -489,39 +552,41 @@ export class SuiEngine extends CurrencyEngine<
     url: string,
     coinType: string,
     amount: string
-  ): Promise<{ coins: CoinStruct[]; total: string }> {
-    const coins: CoinStruct[] = []
+  ): Promise<{ coins: SuiCoin[]; total: string }> {
+    const coins: SuiCoin[] = []
     let total = '0'
-    let cursor: string | null | undefined
+    let after: string | null = null
 
     while (true) {
-      // Page through `callRpc` so each request is throttled and time-boxed on
-      // its own, the way `sweepTransactions` does. The node stays pinned for
-      // the whole walk, so pagination follows a single provider's view.
-      const { data, hasNextPage, nextCursor } = await this.tools.callRpc(
+      // Each page is its own throttled, time-boxed request. The node stays
+      // pinned for the whole walk, so pagination follows one node's view.
+      const page: SuiGraphqlCoins = await this.tools.queryGraphql(
         url,
-        async client =>
-          await client.getCoins({
-            owner: this.suiAddress,
-            coinType,
-            cursor
-          })
+        COINS_QUERY,
+        {
+          owner: this.suiAddress,
+          type: `0x2::coin::Coin<${coinType}>`,
+          after
+        },
+        cleanCoins
       )
 
-      for (const coin of data) {
+      for (const coin of page.coins) {
         coins.push(coin)
         total = add(total, coin.balance)
         if (!lt(total, amount)) return { coins, total }
       }
 
-      // This loop used to page without passing a cursor, so a wallet whose
-      // first page did not cover the amount re-read that same page forever.
-      if (!hasNextPage || nextCursor == null) return { coins, total }
-      cursor = nextCursor
+      if (!page.hasNextPage || page.endCursor == null) return { coins, total }
+      after = page.endCursor
     }
   }
 
-  feeSum(gasUsed: GasCostSummary): string {
+  feeSum(gasUsed: {
+    computationCost: string
+    storageCost: string
+    storageRebate: string
+  }): string {
     const { computationCost, storageCost, storageRebate } = gasUsed
     return sub(add(computationCost, storageCost), storageRebate)
   }
@@ -629,15 +694,13 @@ export class SuiEngine extends CurrencyEngine<
       }
 
       // Gather coins from one node at a time, shuffled, paging that node with
-      // per-page throttle + timeout (like `sweepTransactions`). Running the
-      // whole pagination inside a single `raceRpc` call throttled only once
-      // and had to finish within one RPC timeout, so a wallet with many coin
-      // objects could burst a provider's rate limit or time out. Rotating on
-      // failure OR shortfall also drops a lagging node that under-reports
-      // coins in favor of a healthy one; `InsufficientFundsError` surfaces
-      // only once every node comes up short.
-      const coinUrls = shuffleArray([...this.tools.rpcNodes])
-      let coins: CoinStruct[] | undefined
+      // a throttle and timeout per page, so a wallet with many coin objects
+      // neither bursts a node's rate limit nor has to finish within one
+      // request's timeout. Rotating on failure OR shortfall also drops a
+      // lagging node that under-reports coins in favor of a healthy one;
+      // `InsufficientFundsError` surfaces only once every node comes up short.
+      const coinUrls = shuffleArray([...this.tools.graphqlNodes])
+      let coins: SuiCoin[] | undefined
       let total: string | undefined
       let lastCoinError: Error | undefined
       for (const url of coinUrls) {
@@ -667,7 +730,7 @@ export class SuiEngine extends CurrencyEngine<
       if (gt(total, amount)) {
         // The final coin overshoots, so split off exactly what is needed and
         // send that alongside the whole coins gathered before it.
-        const overshoot = transferCoins.pop() as CoinStruct
+        const overshoot = transferCoins.pop() as SuiCoin
         const amountNeeded = sub(overshoot.balance, sub(total, amount))
         const [newCoin] = tx.splitCoins(overshoot.coinObjectId, [amountNeeded])
 
@@ -687,27 +750,26 @@ export class SuiEngine extends CurrencyEngine<
     }
 
     tx.setSender(this.suiAddress)
-    const { serialized, networkFee: estimatedFee } = await this.buildAndDryRun(
-      await tx.toJSON()
-    )
-    let networkFee = estimatedFee
+    let built: { serialized: Uint8Array; networkFee: string }
+    try {
+      built = await this.buildAndDryRun(await tx.toJSON())
+    } catch (error) {
+      // A spend above the balance still builds, then aborts in simulation, so
+      // check the funds before reporting the abort itself:
+      if (error instanceof SuiDryRunError) {
+        this.checkSpendFunds(tokenId, amount, error.networkFee)
+      }
+      throw error
+    }
+    const { serialized } = built
+    let networkFee = built.networkFee
+    this.checkSpendFunds(tokenId, amount, networkFee)
 
-    const mainnetBalance = this.getBalance({ tokenId: null })
     let nativeAmount = amount
     let parentNetworkFee: string | undefined
     if (tokenId == null) {
       nativeAmount = add(amount, networkFee)
-      if (gt(nativeAmount, mainnetBalance)) {
-        throw new InsufficientFundsError({ tokenId: null, networkFee })
-      }
     } else {
-      const tokenBalance = this.getBalance({ tokenId })
-      if (gt(nativeAmount, tokenBalance)) {
-        throw new InsufficientFundsError({ tokenId })
-      }
-      if (gt(networkFee, mainnetBalance)) {
-        throw new InsufficientFundsError({ tokenId: null, networkFee })
-      }
       parentNetworkFee = networkFee
       networkFee = '0'
     }
@@ -734,6 +796,28 @@ export class SuiEngine extends CurrencyEngine<
       walletId: this.walletId
     }
     return edgeTx
+  }
+
+  /** Throws `InsufficientFundsError` if the wallet cannot cover a spend. */
+  private checkSpendFunds(
+    tokenId: string | null,
+    amount: string,
+    networkFee: string
+  ): void {
+    const mainnetBalance = this.getBalance({ tokenId: null })
+    if (tokenId == null) {
+      if (gt(add(amount, networkFee), mainnetBalance)) {
+        throw new InsufficientFundsError({ tokenId: null, networkFee })
+      }
+      return
+    }
+    const tokenBalance = this.getBalance({ tokenId })
+    if (gt(amount, tokenBalance)) {
+      throw new InsufficientFundsError({ tokenId })
+    }
+    if (gt(networkFee, mainnetBalance)) {
+      throw new InsufficientFundsError({ tokenId: null, networkFee })
+    }
   }
 
   async signTx(
@@ -770,19 +854,30 @@ export class SuiEngine extends CurrencyEngine<
       // Submit to every node at once. Execution is idempotent by digest, so
       // the duplicates are harmless, and a node reporting the transaction as
       // already executed is ignored as long as one submission succeeds.
-      const broadcastResult = await formatAggregateError(
-        this.tools.blastRpc(
-          this.tools.rpcNodes,
-          async client =>
-            await client.executeTransactionBlock({
-              transactionBlock: signedTxObj.bytes,
-              signature: signedTxObj.signature
-            })
+      const execution = await formatAggregateError(
+        this.tools.blastGraphql(
+          async url =>
+            await this.tools.queryGraphql(
+              url,
+              EXECUTE_MUTATION,
+              {
+                bytes: signedTxObj.bytes,
+                signatures: [signedTxObj.signature]
+              },
+              cleanExecute
+            )
         ),
         'Sui broadcast failed:'
       )
 
-      edgeTransaction.txid = broadcastResult.digest
+      // An aborted transaction is still on chain and still charged gas, so
+      // it is a broadcast like any other:
+      if (execution.status === 'FAILURE') {
+        this.warn(
+          `broadcastTx executed with failure: ${String(execution.error)}`
+        )
+      }
+      edgeTransaction.txid = execution.digest
       edgeTransaction.date = Date.now() / 1000
       this.warn(`SUCCESS broadcastTx\n${cleanTxLogs(edgeTransaction)}`)
       return edgeTransaction
