@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- added: (Robinhood Chain) Etherscan as a transaction-history source, ahead of Blockscout
+- changed: (Robinhood Chain) Explorer links open Etherscan
+- fixed: (EVM) A refused Etherscan-family broadcast no longer counts as a successful send
+
 ## 4.103.0 (2026-10-28)
 
 - changed: Update chain-registry
