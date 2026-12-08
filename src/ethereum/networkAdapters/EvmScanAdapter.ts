@@ -63,6 +63,9 @@ interface GetEthscanAllTxsResponse {
 
 const NUM_TRANSACTIONS_TO_QUERY = 50
 
+/** Longest explorer refusal text kept in an error message */
+const MAX_ERROR_RESULT_LENGTH = 300
+
 export interface EvmScanAdapterConfig {
   type: 'evmscan'
   servers: string[]
@@ -136,6 +139,16 @@ export class EvmScanAdapter<
       // RSK also uses the "eth_sendRaw" syntax
       const urlSuffix = `?module=proxy&action=eth_sendRawTransaction&hex=${edgeTransaction.signedTx}`
       const response = await this.fetchGetEtherscan(baseUrl, urlSuffix)
+      // A refusal (bad key, plan without this chain, throttle) answers
+      // `status: "0"` with its reason as a string `result`, which
+      // `broadcastResponseHandler` would otherwise take for a txid:
+      if ('status' in response && response.status === '0') {
+        this.handledUnexpectedResponse(
+          baseUrl,
+          'eth_sendRawTransaction',
+          response
+        )
+      }
       return {
         result: this.broadcastResponseHandler(
           response,
@@ -525,9 +538,13 @@ export class EvmScanAdapter<
     action: string,
     response: EvmScanErrorResponse
   ): never {
-    const message = `Unexpected response from ${server} for action '${action}': ${
-      response.status
-    } ${response.message} (results: ${typeof response.result})`
+    // A refusal carries its reason in `result` (e.g. "Free API access is not
+    // supported for this chain"); keep it, trimmed, so the log says why.
+    const detail =
+      typeof response.result === 'string'
+        ? `: ${response.result.slice(0, MAX_ERROR_RESULT_LENGTH)}`
+        : ` (results: ${typeof response.result})`
+    const message = `Unexpected response from ${server} for action '${action}': ${response.status} ${response.message}${detail}`
     this.ethEngine.error(message)
     throw new Error(message)
   }
