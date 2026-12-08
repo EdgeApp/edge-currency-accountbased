@@ -1,7 +1,12 @@
 import { assert } from 'chai'
 import { describe, it } from 'mocha'
 
-import { asSuiBalance, checkSuiBalances } from '../../src/sui/suiTypes'
+import {
+  asSuiBalance,
+  asSuiInfoPayload,
+  asSuiWalletOtherData,
+  checkSuiBalances
+} from '../../src/sui/suiTypes'
 
 // What a node returned for an address holding 14917824207:
 const WRAPPED_BALANCE = '340282366920938463463374607429894374056'
@@ -65,5 +70,43 @@ describe('checkSuiBalances', function () {
       ],
       TOTAL_SUPPLY
     )
+  })
+})
+
+describe('asSuiWalletOtherData', function () {
+  it('keeps the history cursor', function () {
+    assert.deepEqual(asSuiWalletOtherData({ txCursor: 'Y3Vyc29y' }), {
+      txCursor: 'Y3Vyc29y'
+    })
+  })
+
+  it('drops the cursors the JSON-RPC sync saved', function () {
+    assert.deepEqual(
+      asSuiWalletOtherData({ latestTxidFrom: 'abc', latestTxidTo: 'def' }),
+      { txCursor: undefined }
+    )
+  })
+})
+
+describe('asSuiInfoPayload', function () {
+  it('reads GraphQL nodes and ignores JSON-RPC nodes', function () {
+    assert.deepEqual(
+      asSuiInfoPayload({
+        graphqlNodes: ['https://graphql.example/graphql'],
+        rpcNodes: ['https://rpc.example'],
+        maxRequestsPerSecond: 5
+      }),
+      {
+        graphqlNodes: ['https://graphql.example/graphql'],
+        maxRequestsPerSecond: 5
+      }
+    )
+  })
+
+  it('accepts a payload from before GraphQL', function () {
+    assert.deepEqual(asSuiInfoPayload({ rpcNodes: ['https://rpc.example'] }), {
+      graphqlNodes: undefined,
+      maxRequestsPerSecond: undefined
+    })
   })
 })

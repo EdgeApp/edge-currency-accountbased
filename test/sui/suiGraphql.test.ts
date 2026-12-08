@@ -1,6 +1,7 @@
 import { assert } from 'chai'
 import { describe, it } from 'mocha'
 
+import type { SuiGraphqlPageTransaction } from '../../src/sui/suiGraphql'
 import {
   cleanGraphqlBalanceChanges,
   cleanGraphqlBalances,
@@ -11,7 +12,6 @@ import {
   cleanGraphqlObjects,
   cleanGraphqlSimulation,
   cleanGraphqlTransactionPage,
-  cleanGraphqlTransactions,
   SuiCursorRejectedError,
   toRpcBalanceChanges,
   toSuiHistoryTx
@@ -87,10 +87,6 @@ const jsonRpcTransaction: SuiHistoryTx = {
   ]
 }
 
-const makeResponse = (rows: unknown[]): unknown => ({
-  data: { multiGetTransactions: rows }
-})
-
 const pageReply = (nodes: unknown[]): unknown => ({
   data: {
     address: {
@@ -102,11 +98,14 @@ const pageReply = (nodes: unknown[]): unknown => ({
   }
 })
 
+const cleanOne = (row: unknown): SuiGraphqlPageTransaction => {
+  const [tx] = cleanGraphqlTransactionPage(pageReply([row]), undefined).nodes
+  return tx
+}
+
 describe('toSuiHistoryTx', function () {
   it('rebuilds the transaction JSON-RPC returns', function () {
-    const [tx] = cleanGraphqlTransactions(makeResponse([graphqlTransaction]), [
-      DIGEST
-    ])
+    const tx = cleanOne({ ...graphqlTransaction, sender: { address: OWNER } })
     assert.deepEqual(
       toSuiHistoryTx(tx, tx.effects.balanceChanges.nodes),
       jsonRpcTransaction
@@ -114,9 +113,7 @@ describe('toSuiHistoryTx', function () {
   })
 
   it('uses the balance changes it is handed', function () {
-    const [tx] = cleanGraphqlTransactions(makeResponse([graphqlTransaction]), [
-      DIGEST
-    ])
+    const tx = cleanOne({ ...graphqlTransaction, sender: { address: OWNER } })
     const { nodes } = tx.effects.balanceChanges
     const out = toSuiHistoryTx(tx, [...nodes, ...nodes])
     assert.equal(out.balanceChanges?.length, 2)
@@ -139,61 +136,6 @@ describe('toRpcBalanceChanges', function () {
       { amount: '5', coinType: { repr: usdc }, owner: null }
     ])
     assert.deepEqual(changes, [])
-  })
-})
-
-describe('cleanGraphqlTransactions', function () {
-  const other = { ...graphqlTransaction, digest: 'other' }
-
-  it('returns transactions in the order asked', function () {
-    const txs = cleanGraphqlTransactions(
-      makeResponse([graphqlTransaction, other]),
-      ['other', DIGEST]
-    )
-    assert.deepEqual(
-      txs.map(tx => tx.digest),
-      ['other', DIGEST]
-    )
-  })
-
-  it('throws when the service does not hold a digest', function () {
-    assert.throws(
-      () =>
-        cleanGraphqlTransactions(makeResponse([graphqlTransaction, null]), [
-          DIGEST,
-          'other'
-        ]),
-      /no transaction other/
-    )
-  })
-
-  it('throws when a transaction is missing what history sync reads', function () {
-    for (const effects of [
-      null,
-      { ...graphqlTransaction.effects, checkpoint: null },
-      { ...graphqlTransaction.effects, timestamp: null },
-      { ...graphqlTransaction.effects, gasEffects: null }
-    ]) {
-      assert.throws(
-        () =>
-          cleanGraphqlTransactions(
-            makeResponse([{ ...graphqlTransaction, effects }]),
-            [DIGEST]
-          ),
-        /is incomplete/
-      )
-    }
-  })
-
-  it('throws on a GraphQL error', function () {
-    assert.throws(
-      () =>
-        cleanGraphqlTransactions(
-          { data: null, errors: [{ message: 'Request timed out' }] },
-          [DIGEST]
-        ),
-      /Request timed out/
-    )
   })
 })
 
@@ -325,6 +267,19 @@ describe('cleanGraphqlTransactionPage', function () {
         ),
       new RegExp(`transaction ${DIGEST} is incomplete`)
     )
+  })
+
+  it('throws when a transaction is missing what history sync reads', function () {
+    for (const effects of [
+      { ...graphqlTransaction.effects, checkpoint: null },
+      { ...graphqlTransaction.effects, timestamp: null },
+      { ...graphqlTransaction.effects, gasEffects: null }
+    ]) {
+      assert.throws(
+        () => cleanOne({ ...graphqlTransaction, effects, sender: null }),
+        /is incomplete/
+      )
+    }
   })
 
   // As the service answered a bad cursor on 2026-12-07:

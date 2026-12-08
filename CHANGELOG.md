@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: (Sui) Fix syncing and sending by moving all network calls to Mysten GraphQL
+
 ## 4.104.0 (2026-11-05)
 
 - changed: (Base) Look back 600 blocks for new transactions and read 1024 blocks of fee history, sized for the 200ms blocks of the Denim upgrade on 2026-11-05

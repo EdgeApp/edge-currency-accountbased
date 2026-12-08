@@ -33,24 +33,10 @@ export interface SuiNetworkInfo {
   totalSupply: string
 
   /**
-   * Nodes for balances, fees, and broadcasts. These may be pruned, since none
-   * of those operations reach back into history.
-   */
-  rpcNodes: string[]
-
-  /**
-   * Nodes that index every transaction digest of an address back to its first.
-   * Transaction queries must begin here: the engine walks history from the
-   * oldest transaction, and a node without the full index rejects both that
-   * walk and any cursor older than its retention window. These nodes may still
-   * have pruned the transactions themselves, which `graphqlNodes` covers.
-   */
-  rpcNodesArchival: string[]
-
-  /**
-   * GraphQL RPC services holding every transaction in full. History sync
-   * loads transactions here by digest when a node in `rpcNodesArchival` lists
-   * them but has pruned their contents.
+   * Sui GraphQL services. They answer every network call the plugin makes:
+   * balances, history, coin lookups while building, fee quotes and
+   * broadcasts. Each must hold history back to genesis, because the engine
+   * walks an address's transactions from its first.
    */
   graphqlNodes: string[]
 
@@ -67,8 +53,6 @@ export interface SuiNetworkInfo {
 //
 
 export const asSuiInfoPayload = asObject({
-  rpcNodes: asOptional(asArray(asString)),
-  rpcNodesArchival: asOptional(asArray(asString)),
   graphqlNodes: asOptional(asArray(asString)),
   maxRequestsPerSecond: asOptional(asNumber)
 })
@@ -90,7 +74,7 @@ export const asSuiBalance =
   }
 
 /**
- * Throws if a node's `getAllBalances` answer has an impossible SUI total.
+ * Throws if a node's balance list has an impossible SUI total.
  * Other coin types pass unchecked, because they have no ceiling to check
  * against: a module can mint through several `Supply<T>`, each a `u64`, so an
  * address total can honestly exceed `u64`. Rejecting those would fail every
@@ -107,12 +91,15 @@ export const checkSuiBalances = (
 }
 
 /**
- * The parts of a transaction that history sync reads. A JSON-RPC
- * `SuiTransactionBlockResponse` already has this shape, and a transaction
- * loaded from GraphQL is converted into it.
+ * The parts of a transaction that history sync reads, in the JSON-RPC
+ * `SuiTransactionBlockResponse` shape that a GraphQL transaction is converted
+ * into.
  */
 export interface SuiHistoryTx {
   digest: string
+
+  /** The signing address. Missing for system transactions. */
+  sender?: string
   checkpoint?: string | null
   timestampMs?: string | null
   rawTransaction?: string
@@ -120,9 +107,14 @@ export interface SuiHistoryTx {
   balanceChanges?: BalanceChange[] | null
 }
 
+/**
+ * `txCursor` is the GraphQL cursor of the newest transaction history sync has
+ * committed. Wallets saved by the JSON-RPC engine carry `latestTxidFrom` and
+ * `latestTxidTo` instead, which mean nothing to GraphQL; the cleaner drops
+ * them, so those wallets walk their history once from the start.
+ */
 export const asSuiWalletOtherData = asObject({
-  latestTxidFrom: asOptional(asString),
-  latestTxidTo: asOptional(asString)
+  txCursor: asOptional(asString)
 })
 export type SuiWalletOtherData = ReturnType<typeof asSuiWalletOtherData>
 
