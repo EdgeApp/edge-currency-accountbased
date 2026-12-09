@@ -63,6 +63,16 @@ interface GetEthscanAllTxsResponse {
 
 const NUM_TRANSACTIONS_TO_QUERY = 50
 
+/**
+ * Etherscan's `result` text when the key's plan does not cover the chain
+ * (measured 2026-12-08 on Robinhood Chain, 4663, which its chain list marks
+ * "Paid Plan required"). The reply cannot change until the key does.
+ */
+const PAID_PLAN_REQUIRED = 'Free API access is not supported for this chain'
+
+/** How long a key refused with `PAID_PLAN_REQUIRED` stays out of the picks */
+const REFUSAL_TTL_MS = 30 * 60 * 1000
+
 export interface EvmScanAdapterConfig {
   type: 'evmscan'
   servers: string[]
@@ -83,6 +93,21 @@ export class EvmScanAdapter<
 
   /** Extra headers on every `/api` request; subclasses set them per provider */
   protected requestHeaders: Record<string, string> | undefined = undefined
+
+  /**
+   * Keys a server refused with `PAID_PLAN_REQUIRED`, by server, then by key,
+   * holding the reply and when the refusal lapses. A refused key is left out
+   * of picks for that server until then, and a server whose keys are all
+   * refused fails without a request, so a free key does not spend the shared
+   * Etherscan budget on every sync. Other servers in the list are unaffected.
+   * The refusal lapses after `REFUSAL_TTL_MS`, so a key upgraded on the
+   * Etherscan side is picked up without a new login. Keys never appear in
+   * errors or logs.
+   */
+  private readonly refusedKeys = new Map<
+    string,
+    Map<string, { reply: EvmScanErrorResponse; until: number }>
+  >()
 
   /**
    * Explorer API keys are shared by every EVM wallet, so throttle replies are
@@ -136,6 +161,15 @@ export class EvmScanAdapter<
       // RSK also uses the "eth_sendRaw" syntax
       const urlSuffix = `?module=proxy&action=eth_sendRawTransaction&hex=${edgeTransaction.signedTx}`
       const response = await this.fetchGetEtherscan(baseUrl, urlSuffix)
+      // An error reply carries its text in `result`, which
+      // `broadcastResponseHandler` would otherwise count as a txid:
+      if ('status' in response && response.status === '0') {
+        this.handledUnexpectedResponse(
+          baseUrl,
+          'eth_sendRawTransaction',
+          response
+        )
+      }
       return {
         result: this.broadcastResponseHandler(
           response,
@@ -347,14 +381,35 @@ export class EvmScanAdapter<
       server
     )
 
+    // An empty list is the app's way of leaving the key unset. Duplicates
+    // are dropped, so each retry below leaves out a distinct key:
+    const keys =
+      Array.isArray(scanApiKey) && scanApiKey.length > 0
+        ? [...new Set(scanApiKey)]
+        : [typeof scanApiKey === 'string' ? scanApiKey : '']
+    // Taken before the `cors-http` rewrite below, so a retry or a later call
+    // looks up the same server name:
+    const refusalKey = server
+    const refused = this.refusedKeys.get(refusalKey)
+    const now = Date.now()
+    const usableKeys = keys.filter(key => {
+      const refusal = refused?.get(key)
+      return refusal == null || refusal.until <= now
+    })
+    if (usableKeys.length === 0) {
+      const reply = refused?.get(keys[0])?.reply
+      throw new Error(
+        reply == null
+          ? `No usable API key for ${server}`
+          : formatUnexpectedResponse(server, 'fetchGetEtherscan', reply)
+      )
+    }
+    const apiKey = pickRandom(usableKeys, 1)[0]
+    const apiKeyParam = apiKey !== '' ? `&apikey=${apiKey}` : ''
+
     // Quick hack to signal to use slower engineFetch over fetch from EdgeIo
     const useFetchCors = server.indexOf('cors-http') === 0
     if (useFetchCors) server = server.replace(/^cors-http/, 'http')
-
-    const apiKey = Array.isArray(scanApiKey)
-      ? pickRandom(scanApiKey, 1)[0]
-      : scanApiKey ?? ''
-    const apiKeyParam = apiKey !== '' ? `&apikey=${apiKey}` : ''
 
     const url = makeEvmScanUrl(
       server,
@@ -380,6 +435,27 @@ export class EvmScanAdapter<
       isEvmScanRateLimitResponse(cleanData)
     ) {
       throw new RateLimitError(`fetchGetEtherscan rate limit for ${server}`)
+    }
+    if (
+      'status' in cleanData &&
+      cleanData.status === '0' &&
+      typeof cleanData.result === 'string' &&
+      cleanData.result.includes(PAID_PLAN_REQUIRED)
+    ) {
+      const serverRefusals =
+        this.refusedKeys.get(refusalKey) ??
+        new Map<string, { reply: EvmScanErrorResponse; until: number }>()
+      serverRefusals.set(apiKey, {
+        reply: cleanData,
+        until: Date.now() + REFUSAL_TTL_MS
+      })
+      this.refusedKeys.set(refusalKey, serverRefusals)
+      // A paid key in the same list answers this call instead of failing it.
+      // Each retry leaves one more key out, so this ends:
+      if (usableKeys.length > 1) {
+        return await this.fetchGetEtherscan(refusalKey, cmd)
+      }
+      this.handledUnexpectedResponse(server, 'fetchGetEtherscan', cleanData)
     }
     return cleanData
   }
@@ -525,12 +601,38 @@ export class EvmScanAdapter<
     action: string,
     response: EvmScanErrorResponse
   ): never {
-    const message = `Unexpected response from ${server} for action '${action}': ${
-      response.status
-    } ${response.message} (results: ${typeof response.result})`
+    const message = formatUnexpectedResponse(server, action, response)
     this.ethEngine.error(message)
     throw new Error(message)
   }
+}
+
+/**
+ * Etherscan explains an error reply in `result` ("Invalid API Key", "Free API
+ * access is not supported for this chain"), so a string `result` is part of
+ * the message, cut short in case a provider answers with a page of text. An
+ * `apikey=` value, plain or URL-encoded, is masked in `message` and `result`
+ * in case a provider echoes the request URL.
+ */
+function formatUnexpectedResponse(
+  server: string,
+  action: string,
+  response: EvmScanErrorResponse
+): string {
+  const detail =
+    typeof response.result === 'string'
+      ? `: ${redactApiKey(response.result).slice(0, 200)}`
+      : ''
+  return `Unexpected response from ${server} for action '${action}': ${
+    response.status
+  } ${redactApiKey(
+    response.message
+  )} (results: ${typeof response.result})${detail}`
+}
+
+function redactApiKey(text: string): string {
+  // The value ends at `&`, or at `%26` in a URL-encoded copy:
+  return text.replace(/(apikey(?:=|%3D))(?:(?!%26)[^&\s"'])*/gi, '$1<redacted>')
 }
 
 /**
