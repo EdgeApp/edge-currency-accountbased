@@ -21,6 +21,7 @@ import {
 
 import { asIntegerString } from '../../common/types'
 import { decimalToHex, pickRandom, safeErrorMessage } from '../../common/utils'
+import type { EthereumEngine } from '../EthereumEngine'
 import {
   BroadcastResults,
   EdgeTransactionsBlockHeightTuple,
@@ -70,6 +71,15 @@ const NUM_TRANSACTIONS_TO_QUERY = 50
  */
 const PAID_PLAN_REQUIRED = 'Free API access is not supported for this chain'
 
+/**
+ * Per server list, the moment (ms since epoch) before which internal
+ * transactions are not asked for after a throttle reply, shared by every
+ * wallet on the same servers so one 429 pauses all of them instead of each
+ * rediscovering it.
+ */
+const internalTxsCooldownUntil = new Map<string, number>()
+const INTERNAL_TXS_COOLDOWN_MS = 60 * 1000
+
 /** How long a key refused with `PAID_PLAN_REQUIRED` stays out of the picks */
 const REFUSAL_TTL_MS = 30 * 60 * 1000
 
@@ -79,6 +89,15 @@ export interface EvmScanAdapterConfig {
 
   /** Whether the API supports gastracker module */
   gastrackerSupport?: boolean
+
+  /**
+   * Also answer `fetchInternalTxs`, for a chain whose `fetchTxs` source
+   * cannot see internal transactions (the Alchemy adapter on networks
+   * without the `internal` category). Off by default, so other chains make
+   * no extra `txlistinternal` request and no sync turns partial when one
+   * fails. Ignored under `disableEvmScanInternal`.
+   */
+  internalTxsSource?: boolean
 }
 
 export class EvmScanAdapter<
@@ -86,7 +105,10 @@ export class EvmScanAdapter<
     | EvmScanAdapterConfig
     | BlockscoutAdapterConfig = EvmScanAdapterConfig
 > extends NetworkAdapter<Config> {
-  /** Blockscout serves these separately; see `BlockscoutAdapter` */
+  /**
+   * Set when the config asks for it (`internalTxsSource`);
+   * `BlockscoutAdapter` always serves these
+   */
   fetchInternalTxs:
     | ((params: GetTxsParams) => Promise<EthereumNetworkUpdate>)
     | null = null
@@ -116,6 +138,22 @@ export class EvmScanAdapter<
    * up after a few tries and let the next sync pass ask again.
    */
   protected rateLimitRetries = 3
+
+  constructor(ethEngine: EthereumEngine, config: Config) {
+    super(ethEngine, config)
+    const typedConfig: EvmScanAdapterConfig | BlockscoutAdapterConfig = config
+    // With no server, `getAllTxsEthscan` answers zero rows, which would
+    // claim a complete internal list that was never fetched:
+    if (
+      typedConfig.type === 'evmscan' &&
+      typedConfig.internalTxsSource === true &&
+      typedConfig.servers.length > 0 &&
+      ethEngine.networkInfo.disableEvmScanInternal !== true
+    ) {
+      this.fetchInternalTxs = async params =>
+        await this.fetchInternalTxsUpdate(params)
+    }
+  }
 
   batchMulticastRpc = null
   connect = null
@@ -476,7 +514,7 @@ export class EvmScanAdapter<
     const address = this.ethEngine.walletLocalData.publicKey
     let page = 1
 
-    let allTransactions: EdgeTransaction[] = []
+    const allRows: EdgeTransaction[] = []
     let server: string | undefined
     while (true) {
       const offset = NUM_TRANSACTIONS_TO_QUERY
@@ -538,7 +576,7 @@ export class EvmScanAdapter<
             cleanedTx,
             l1RollupFee
           )
-          allTransactions = mergeEdgeTransactions([...allTransactions, tx])
+          allRows.push(tx)
         } catch (e: any) {
           this.ethEngine.error(
             `getAllTxsEthscan ${asTransaction.name}\n${safeErrorMessage(
@@ -554,7 +592,9 @@ export class EvmScanAdapter<
       page++
     }
 
-    return { allTransactions, server }
+    // One merge over every page, which also joins the rows of a transaction
+    // that a page boundary split. A merge failure names the txid itself:
+    return { allTransactions: mergeEdgeTransactions(allRows), server }
   }
 
   protected async getL1RollupFee(
@@ -594,6 +634,71 @@ export class EvmScanAdapter<
     }
 
     return l1RollupFee
+  }
+
+  /**
+   * One `txlistinternal` pass, as a complete native-asset internal list.
+   * A throttle reply pauses the pass for this chain on these servers for a
+   * minute. Etherscan V2 serves every chain from one host, so the chain is
+   * part of the key.
+   */
+  protected async fetchInternalTxsUpdate(
+    params: GetTxsParams
+  ): Promise<EthereumNetworkUpdate> {
+    const { startBlock } = params
+    const { chainId } = this.ethEngine.networkInfo.chainParams
+    const servers = this.config.servers.join(',')
+    const cooldownKey = `${chainId}:${servers}`
+    const cooldownUntil = internalTxsCooldownUntil.get(cooldownKey) ?? 0
+    if (Date.now() < cooldownUntil) {
+      throw new Error(
+        `Internal transactions for chain ${chainId} from ${servers} paused ${Math.ceil(
+          (cooldownUntil - Date.now()) / 1000
+        )}s after a rate limit`
+      )
+    }
+
+    try {
+      const { allTransactions, server } = await this.getAllTxsEthscan(
+        startBlock,
+        null,
+        asEvmScanInternalTransaction,
+        { searchRegularTxs: false }
+      )
+      return this.makeTxsUpdate(null, startBlock, allTransactions, server, {
+        includesInternal: true
+      })
+    } catch (error: unknown) {
+      if (error instanceof RateLimitError) {
+        internalTxsCooldownUntil.set(
+          cooldownKey,
+          Date.now() + INTERNAL_TXS_COOLDOWN_MS
+        )
+      }
+      throw error
+    }
+  }
+
+  protected makeTxsUpdate(
+    tokenId: EdgeTokenId,
+    startBlock: number,
+    edgeTransactions: EdgeTransactionsBlockHeightTuple['edgeTransactions'],
+    server: string | undefined,
+    options: { includesInternal: boolean }
+  ): EthereumNetworkUpdate {
+    const tuple: EdgeTransactionsBlockHeightTuple = {
+      blockHeight: startBlock,
+      edgeTransactions,
+      includesInternal: options.includesInternal
+    }
+    const maxBlockHeight = edgeTransactions.reduce((max, tx) => {
+      return Math.max(max, tx.blockHeight)
+    }, 0)
+    return {
+      tokenTxs: new Map([[tokenId, tuple]]),
+      blockHeight: maxBlockHeight,
+      server: server ?? ''
+    }
   }
 
   protected handledUnexpectedResponse(
