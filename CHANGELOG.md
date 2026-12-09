@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- fixed: (Sui) Balance, history and send failing on every node
+- fixed: (Sui) Sent transactions in history counting the network fee twice
+
 ## 4.104.0 (2026-11-05)
 
 - changed: (Base) Look back 600 blocks for new transactions and read 1024 blocks of fee history, sized for the 200ms blocks of the Denim upgrade on 2026-11-05

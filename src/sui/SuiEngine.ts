@@ -1,9 +1,5 @@
-import {
-  CoinStruct,
-  GasCostSummary,
-  TransactionFilter
-} from '@mysten/sui/client'
 import { SignatureWithBytes } from '@mysten/sui/cryptography'
+import type { ClientWithCoreApi } from '@mysten/sui/experimental'
 import { Ed25519Keypair, Ed25519PublicKey } from '@mysten/sui/keypairs/ed25519'
 import { Transaction } from '@mysten/sui/transactions'
 import { SUI_TYPE_ARG } from '@mysten/sui/utils'
@@ -38,7 +34,15 @@ import {
   makeMutex,
   shuffleArray
 } from '../common/utils'
-import { SuiTools } from './SuiTools'
+import {
+  isInsufficientCoinBalance,
+  isLowGasBalanceError,
+  SuiCoin,
+  SuiCursorError,
+  SuiGraphqlGasSummary,
+  SuiGraphqlPageInfo
+} from './suiGraphql'
+import { SuiTools, SuiTransactionPage } from './SuiTools'
 import {
   asSuiPrivateKeys,
   asSuiSignedTx,
@@ -53,26 +57,13 @@ import {
 
 const ADDRESS_POLL_MILLISECONDS = getRandomDelayMs(20000)
 
-/**
- * A pruned node reports a cursor outside its retention window as JSON-RPC
- * -32602 rather than as an empty page, so this is how "too old for me" arrives.
- * Reading it too broadly is safe: the only consequence is falling back to an
- * archival node, which is the conservative choice anyway.
- */
-const isUnknownCursorError = (error: unknown): boolean => {
-  if ((error as { code?: unknown } | null)?.code === -32602) return true
-  return /could not find the referenced transaction/i.test(
-    String((error as Error | null)?.message ?? error)
-  )
+/** A built transaction and what the network expects running it to do. */
+interface SuiDryRun {
+  serialized: Uint8Array
+  networkFee: string
+  /** Why the transaction would abort, or null if it would succeed. */
+  executionError: string | null
 }
-
-/**
- * A node keeps an address's transaction digests longer than the transactions
- * themselves. Asked for balance changes on a page that reaches a pruned one,
- * it fails the whole page with this error instead of leaving the row bare.
- */
-const isPrunedTransactionError = (error: unknown): boolean =>
-  /effect is empty/i.test(String((error as Error | null)?.message ?? error))
 
 export class SuiEngine extends CurrencyEngine<
   SuiTools,
@@ -86,21 +77,14 @@ export class SuiEngine extends CurrencyEngine<
   otherMethods: SuiOtherMethods
 
   /**
-   * Whether a full sweep has finished this session. Not persisted: every
-   * session re-validates against an archival node before trusting a pruned one.
-   */
-  private historySynced = false
-
-  /** Set when a pruned node rejects our cursor. Archival-only from then on. */
-  private shallowCursorRejected = false
-
-  /**
    * Serializes transaction passes, the way Tron, Polkadot, Algorand, and
    * Monero guard `queryTransactions`. Overlapping passes would race the saved
-   * cursors and the `historySynced` / `shallowCursorRejected` flags, and
-   * `killEngine` drains this before a resync resets that state.
+   * cursor, and `killEngine` drains this before a resync clears it.
    */
   private readonly queryTxMutex = makeMutex()
+
+  /** The stored-transaction load in progress, if any. */
+  private transactionsLoading: Promise<void> | undefined
 
   constructor(
     env: PluginEnvironment<SuiNetworkInfo>,
@@ -119,7 +103,8 @@ export class SuiEngine extends CurrencyEngine<
           throw new Error('Unrecognized makeTx type')
         }
         const { unsignedTx, metadata } = makeTxParams
-        const { serialized, networkFee } = await this.buildAndDryRun(unsignedTx)
+        const { serialized, networkFee, executionError } =
+          await this.buildAndDryRun(unsignedTx)
 
         // For pre-built transactions, we can't determine the exact amount being sent
         // from the transaction data alone, so we set nativeAmount to '0'
@@ -130,6 +115,7 @@ export class SuiEngine extends CurrencyEngine<
         if (gt(networkFee, mainnetBalance)) {
           throw new InsufficientFundsError({ tokenId: null, networkFee })
         }
+        this.checkExecution(executionError, networkFee)
 
         // Create the EdgeTransaction
         const edgeTx: EdgeTransaction = {
@@ -169,46 +155,112 @@ export class SuiEngine extends CurrencyEngine<
   }
 
   /**
+   * Makes every caller wait for the one load in progress. The base class
+   * marks the transactions loaded before it reads the disk, so a second
+   * caller would otherwise go on with the stored rows still missing, and a
+   * history walk would see its rewritten rows overwritten when they arrive.
+   * A load that fails is read again on the next call.
+   */
+  protected async loadTransactions(): Promise<void> {
+    if (this.transactionsLoading == null) {
+      this.transactionsLoading = super
+        .loadTransactions()
+        .catch((error: unknown) => {
+          this.transactionsLoaded = false
+          throw error
+        })
+        .finally(() => {
+          this.transactionsLoading = undefined
+        })
+    }
+    await this.transactionsLoading
+  }
+
+  /**
    * Builds and dry-runs on a single node, raced across nodes. The build
    * resolves object versions that the dry run then validates, so the pair has
-   * to see one node's view of the chain -- but racing the pair as a unit still
+   * to see one node's view of the chain, but racing the pair as a unit still
    * spreads load. Each attempt deserializes its own `Transaction` so that
    * parallel builds cannot interleave on shared internal state.
+   *
+   * A wallet that cannot cover the gas fails before any fee is known, so
+   * that arrives as an `InsufficientFundsError` without one.
    */
-  async buildAndDryRun(
-    unsignedTx: string | Uint8Array
-  ): Promise<{ serialized: Uint8Array; networkFee: string }> {
-    return await this.tools.raceRpc(this.tools.rpcNodes, async client => {
-      const serialized = await Transaction.from(unsignedTx).build({ client })
-      const dryRun = await client.dryRunTransactionBlock({
-        transactionBlock: serialized
+  async buildAndDryRun(unsignedTx: string | Uint8Array): Promise<SuiDryRun> {
+    // The race rejects with whichever node failed last, which may be a
+    // timeout on one node after another has already said the wallet cannot
+    // pay. Any node saying so is the answer the user needs.
+    let unaffordable = false
+    try {
+      return await this.tools.raceGraphql(async url => {
+        try {
+          // With no `core` API on the client, `build` falls back to the SDK's
+          // JSON-RPC resolver, which calls only the methods this adapter has.
+          const client = this.tools.makeResolverClient(
+            url
+          ) as unknown as ClientWithCoreApi
+          const serialized = await Transaction.from(unsignedTx).build({
+            client
+          })
+          const simulation = await this.tools.simulateTransaction(
+            url,
+            serialized
+          )
+          return {
+            serialized,
+            networkFee: this.feeSum(simulation.gasSummary),
+            executionError: simulation.executionError
+          }
+        } catch (error: unknown) {
+          if (isUnaffordable(error)) unaffordable = true
+          throw error
+        }
       })
-      return { serialized, networkFee: this.feeSum(dryRun.effects.gasUsed) }
-    })
+    } catch (error: unknown) {
+      if (unaffordable || isUnaffordable(error)) {
+        throw new InsufficientFundsError({ tokenId: null })
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Rejects a transaction the dry run says would abort. Runs after the
+   * balance checks, which give the more specific error when they apply.
+   */
+  private checkExecution(
+    executionError: string | null,
+    networkFee: string
+  ): void {
+    if (executionError == null) return
+    if (isInsufficientCoinBalance(executionError)) {
+      throw new InsufficientFundsError({ tokenId: null, networkFee })
+    }
+    throw new Error(`Sui transaction would fail: ${executionError}`)
   }
 
   async queryBalance(): Promise<void> {
     try {
-      const balances = await this.tools.raceRpc(
-        this.tools.rpcNodes,
-        async client => {
-          const nodeBalances = await client.getAllBalances({
-            owner: this.suiAddress
-          })
-          // Validate inside the race, so a node with a corrupt SUI total
-          // loses to the next one instead of setting the balance:
-          checkSuiBalances(nodeBalances, this.networkInfo.totalSupply)
-          return nodeBalances
-        }
-      )
+      const balances = await this.tools.raceGraphql(async url => {
+        const nodeBalances = await this.tools.fetchBalances(
+          url,
+          this.suiAddress
+        )
+        // Validate inside the race, so a node with a corrupt SUI total
+        // loses to the next one instead of setting the balance:
+        checkSuiBalances(nodeBalances, this.networkInfo.totalSupply)
+        return nodeBalances
+      })
 
       const detectedTokenIds: string[] = []
+      const reported = new Set<string | null>()
 
       for (const bal of balances) {
         const { coinType, totalBalance } = bal
 
         if (coinType === SUI_TYPE_ARG) {
           this.updateBalance(null, totalBalance)
+          reported.add(null)
           continue
         }
 
@@ -217,9 +269,17 @@ export class SuiEngine extends CurrencyEngine<
         if (edgeToken == null) continue
 
         this.updateBalance(tokenId, totalBalance)
+        reported.add(tokenId)
         if (!this.enabledTokenIds.includes(tokenId)) {
           detectedTokenIds.push(tokenId)
         }
+      }
+
+      // The service lists only coin types the address holds, so a balance
+      // missing from the reply is zero. Without this, spending a token down
+      // to nothing would leave its last balance showing.
+      for (const tokenId of [null, ...this.enabledTokenIds]) {
+        if (!reported.has(tokenId)) this.updateBalance(tokenId, '0')
       }
 
       if (detectedTokenIds.length > 0) {
@@ -227,7 +287,7 @@ export class SuiEngine extends CurrencyEngine<
       }
 
       this.syncTracker.setBalanceRatios([null, ...this.enabledTokenIds], 1)
-    } catch (e) {
+    } catch (e: unknown) {
       this.log.warn('queryBalance error:', e)
     }
   }
@@ -244,198 +304,130 @@ export class SuiEngine extends CurrencyEngine<
     // into the fresh state.
     if (!this.engineOn) return
 
-    let fromOk = false
-    let toOk = false
-
     try {
-      await this.queryTransactionsInner('from')
-      fromOk = true
-    } catch (e) {
-      this.log.warn('queryTransactions from error:', e)
-    }
-
-    // Only report progress that actually happened. These calls used to sit
-    // outside the try/catch, so history claimed to be complete even when both
-    // sweeps threw -- which is why a total RPC outage presented as a wallet
-    // frozen at 50% instead of one visibly failing to sync.
-    if (fromOk) {
-      this.syncTracker.setHistoryRatios([null, ...this.enabledTokenIds], 0.5)
-    }
-
-    try {
-      await this.queryTransactionsInner('to')
-      toOk = true
-    } catch (e) {
-      this.log.warn('queryTransactions to error:', e)
-    }
-
-    this.sendTransactionEvents()
-
-    if (fromOk && toOk) {
-      this.syncTracker.setHistoryRatios([null, ...this.enabledTokenIds], 1)
-      this.historySynced = true
+      const complete = await this.queryTransactionsInner()
+      // Report progress only for a sweep that reached the end, so an outage
+      // shows as a wallet that is not synced rather than one that is.
+      if (complete) {
+        this.syncTracker.setHistoryRatios([null, ...this.enabledTokenIds], 1)
+      }
+    } catch (e: unknown) {
+      this.log.warn('queryTransactions error:', e)
+    } finally {
+      this.sendTransactionEvents()
     }
   }
 
   /**
-   * Nodes eligible to serve a transaction sweep. Until a sweep completes this
-   * session the walk begins at the wallet's oldest transaction and the saved
-   * cursor may predate a pruned node's retention window, so only archival
-   * nodes can answer. Once caught up the cursor is recent enough for any node.
+   * Sweeps history to the newest transaction. The node stays pinned for the
+   * whole sweep so pagination follows a single provider's view of history,
+   * while the choice of node is shuffled per sweep to spread load. Rotating
+   * to another node on failure is safe because each page commits its cursor
+   * as it goes. Resolves false if the engine stopped partway.
    */
-  private getTxQueryUrls(): string[] {
-    const { rpcNodes, rpcNodesArchival } = this.tools
-    if (!this.historySynced || this.shallowCursorRejected) {
-      return rpcNodesArchival
-    }
-    return [...new Set([...rpcNodes, ...rpcNodesArchival])]
-  }
-
-  /**
-   * Sweeps one direction to completion. The node stays pinned for the whole
-   * sweep so pagination follows a single provider's view of history, while the
-   * choice of node is shuffled per sweep to spread load. Rotating to another
-   * node on failure is safe because each page commits its cursor as it goes.
-   */
-  async queryTransactionsInner(direction: 'from' | 'to'): Promise<void> {
-    const urls = shuffleArray([...this.getTxQueryUrls()])
-    let lastError: Error | undefined
+  async queryTransactionsInner(): Promise<boolean> {
+    const urls = shuffleArray([...this.tools.graphqlNodes])
+    let lastError: unknown = new Error('No Sui GraphQL nodes configured')
 
     for (const url of urls) {
       try {
-        await this.sweepTransactions(url, direction)
-        return
-      } catch (error) {
-        lastError = error instanceof Error ? error : new Error(String(error))
-        if (
-          isUnknownCursorError(error) &&
-          !this.tools.rpcNodesArchival.includes(url)
-        ) {
-          // A dormant wallet's cursor can predate a pruned node's window even
-          // when we are legitimately caught up, and it would fail this way on
-          // every poll. Drop back to archival for the rest of the session.
-          this.shallowCursorRejected = true
-        }
+        return await this.sweepTransactions(url)
+      } catch (error: unknown) {
+        lastError = error
+        this.log.warn(`queryTransactions failed on ${url}:`, error)
       }
     }
-
-    throw lastError ?? new Error('Sui: no RPC node available for tx query')
+    throw lastError
   }
 
-  private async sweepTransactions(
-    url: string,
-    direction: 'from' | 'to'
-  ): Promise<void> {
-    const filter =
-      direction === 'from'
-        ? { FromAddress: this.suiAddress }
-        : { ToAddress: this.suiAddress }
+  private async sweepTransactions(url: string): Promise<boolean> {
+    let cursor = this.otherData.historyCursor ?? null
+    let restarted = false
+    let loaded = false
 
-    let cursor = this.getCursor(direction)
-    let queryMore = true
+    while (true) {
+      if (!this.engineOn) return false
 
-    while (queryMore) {
-      const { data, hasNextPage, nextCursor } = await this.queryTransactionPage(
-        url,
-        filter,
-        cursor
-      )
+      let page: SuiTransactionPage
+      try {
+        page = await this.tools.fetchTransactionPage(
+          url,
+          this.suiAddress,
+          cursor
+        )
+      } catch (error: unknown) {
+        if (!(error instanceof SuiCursorError) || cursor == null || restarted) {
+          throw error
+        }
+        // The node rejects the saved cursor itself, which happens when it came
+        // from a different provider. Walking from the start is the only way
+        // forward, and processing a transaction twice is harmless. If this
+        // first page fails too, the node is down rather than the cursor
+        // foreign, and the cursor stays for the next node to try.
+        page = await this.tools.fetchTransactionPage(url, this.suiAddress, null)
+        this.log.warn('Sui GraphQL rejected the saved history cursor')
+        this.saveTxCursor(undefined)
+        cursor = null
+        restarted = true
+      }
+      // A page can rewrite rows the wallet already has on disk, such as ones
+      // the JSON-RPC engine stored with the fee counted twice, on a first walk
+      // or on one resumed after the first walk stopped partway. Loading them
+      // first lets each rewritten row replace its stored copy; loaded later,
+      // the stored copies would overwrite the new rows. An empty page, the
+      // usual one once the wallet is synced, leaves the load deferred.
+      if (!loaded && page.txs.length > 0) {
+        await this.loadTransactions()
+        loaded = true
+      }
+      if (!this.engineOn) return false
 
-      data.forEach(tx => this.processTransaction(tx, direction))
+      for (const tx of page.txs) this.processTransaction(tx)
+      this.sendTransactionEvents()
 
-      // Nothing to advance to. The old code assigned a null cursor through,
-      // which would restart the walk from the beginning on the next page.
-      if (nextCursor == null) break
+      const { endCursor, hasNextPage } = page.pageInfo
+      // Only a page with transactions moves the saved cursor, so it always
+      // sits just past a transaction this wallet has processed.
+      if (endCursor != null && page.txs.length > 0) {
+        this.saveTxCursor(endCursor)
+      }
 
-      cursor = nextCursor
-      // Commit every page. The cursor was previously returned only after the
-      // loop finished, so any mid-sweep failure discarded all of it and the
-      // next poll began again from the start -- meaning a wallet whose history
-      // could not be swept in a single pass never advanced at all.
-      this.saveCursor(direction, cursor)
-      queryMore = hasNextPage
+      if (!hasNextPage) return true
+      // A long walk, such as a wallet's first, would otherwise show no
+      // progress at all until it ends. This never moves a ratio backwards.
+      for (const tokenId of [null, ...this.enabledTokenIds]) {
+        this.syncTracker.updateHistoryRatio(tokenId, 0.5)
+      }
+      if (endCursor == null || endCursor === cursor) {
+        throw new Error('Sui GraphQL stopped advancing through history')
+      }
+      cursor = endCursor
     }
   }
 
-  /**
-   * Loads one page of history. The node answers with full transactions while
-   * it still holds every one on the page. Once it has pruned any of them it
-   * can only list the page's digests, and the transactions come from GraphQL,
-   * which throws when it cannot supply them all so the cursor stays put.
-   */
-  private async queryTransactionPage(
-    url: string,
-    filter: TransactionFilter,
-    cursor: string | undefined
-  ): Promise<{
-    data: SuiHistoryTx[]
-    hasNextPage: boolean
-    nextCursor?: string | null
-  }> {
-    try {
-      return await this.tools.callRpc(
-        url,
-        async client =>
-          await client.queryTransactionBlocks({
-            cursor,
-            filter,
-            order: 'ascending',
-            options: {
-              showBalanceChanges: true,
-              showEffects: true,
-              showRawInput: true
-            }
-          })
-      )
-    } catch (error: unknown) {
-      if (!isPrunedTransactionError(error)) throw error
-    }
-
-    const page = await this.tools.callRpc(
-      url,
-      async client =>
-        await client.queryTransactionBlocks({
-          cursor,
-          filter,
-          order: 'ascending'
-        })
-    )
-    const data = await this.tools.fetchGraphqlTransactions(
-      page.data.map(tx => tx.digest)
-    )
-    return { ...page, data }
-  }
-
-  private getCursor(direction: 'from' | 'to'): string | undefined {
-    return direction === 'from'
-      ? this.otherData.latestTxidFrom
-      : this.otherData.latestTxidTo
-  }
-
-  private saveCursor(direction: 'from' | 'to', cursor: string): void {
-    if (this.getCursor(direction) === cursor) return
-    if (direction === 'from') {
-      this.otherData.latestTxidFrom = cursor
-    } else {
-      this.otherData.latestTxidTo = cursor
-    }
+  private saveTxCursor(cursor: string | undefined): void {
+    if (this.otherData.historyCursor === cursor) return
+    this.otherData.historyCursor = cursor
     this.walletLocalDataDirty = true
   }
 
-  processTransaction(tx: SuiHistoryTx, direction: 'from' | 'to'): void {
+  /**
+   * Turns one transaction into an entry per currency whose balance it moved.
+   * Balance changes already include gas, so the native amount is the full net
+   * change. The fee belongs to this wallet only when it paid the gas: a
+   * receive or a sponsored send cost it nothing.
+   */
+  processTransaction(tx: SuiHistoryTx): void {
     if (tx.checkpoint == null) return
-    if (tx.rawTransaction == null) return
-
-    if (tx.effects?.gasUsed == null) return
-    const networkFee = this.feeSum(tx.effects?.gasUsed)
-    const networkFees = [{ tokenId: null, nativeAmount: networkFee }]
-
     if (tx.timestampMs == null) return
+    if (tx.effects?.gasUsed == null) return
+
+    const fee =
+      tx.gasOwner === this.suiAddress ? this.feeSum(tx.effects.gasUsed) : '0'
     const date = Math.floor(parseInt(tx.timestampMs) / 1000)
 
     const coinTypeMap = new Map<string, string>()
-    const balanceChanges = tx.balanceChanges ?? []
-    for (const bal of balanceChanges) {
+    for (const bal of tx.balanceChanges ?? []) {
       const owner = bal.owner
       if (typeof owner === 'string') continue
       if ('AddressOwner' in owner && owner.AddressOwner === this.suiAddress) {
@@ -444,22 +436,17 @@ export class SuiEngine extends CurrencyEngine<
       }
     }
 
-    for (const [coinType, bal] of coinTypeMap) {
-      let tokenId = null
-      let nativeAmount = bal
+    for (const [coinType, nativeAmount] of coinTypeMap) {
+      let tokenId: string | null = null
       if (coinType !== SUI_TYPE_ARG) {
         tokenId = this.tools.edgeTokenIdFromCoinType(coinType)
-        const edgeToken = this.allTokensMap[tokenId]
-        if (edgeToken == null) continue
-      }
-
-      if (tokenId == null && direction === 'from') {
-        nativeAmount = sub(nativeAmount, networkFee)
+        if (this.allTokensMap[tokenId] == null) continue
       }
 
       const currencyCode = this.getCurrencyCode(tokenId)
       if (currencyCode == null) continue
 
+      const isSend = lt(nativeAmount, '0')
       const edgeTx: EdgeTransaction = {
         txid: tx.digest,
         date,
@@ -467,12 +454,13 @@ export class SuiEngine extends CurrencyEngine<
         confirmations: 'confirmed',
         blockHeight: parseInt(tx.checkpoint),
         nativeAmount,
-        networkFee,
-        networkFees,
-        ourReceiveAddresses: direction === 'to' ? [this.suiAddress] : [],
-        signedTx: tx.rawTransaction,
-        isSend: direction === 'from',
-        memos: [], // TODO:
+        networkFee: tokenId == null ? fee : '0',
+        networkFees: [{ tokenId: null, nativeAmount: fee }],
+        parentNetworkFee: tokenId == null ? undefined : fee,
+        ourReceiveAddresses: isSend ? [] : [this.suiAddress],
+        signedTx: tx.rawTransaction ?? '',
+        isSend,
+        memos: [],
         tokenId,
         walletId: this.walletId
       }
@@ -489,41 +477,46 @@ export class SuiEngine extends CurrencyEngine<
     url: string,
     coinType: string,
     amount: string
-  ): Promise<{ coins: CoinStruct[]; total: string }> {
-    const coins: CoinStruct[] = []
+  ): Promise<{ coins: SuiCoin[]; total: string }> {
+    const coins: SuiCoin[] = []
     let total = '0'
-    let cursor: string | null | undefined
+    let after: string | null = null
 
     while (true) {
-      // Page through `callRpc` so each request is throttled and time-boxed on
-      // its own, the way `sweepTransactions` does. The node stays pinned for
-      // the whole walk, so pagination follows a single provider's view.
-      const { data, hasNextPage, nextCursor } = await this.tools.callRpc(
-        url,
-        async client =>
-          await client.getCoins({
-            owner: this.suiAddress,
-            coinType,
-            cursor
-          })
-      )
+      // One request per page, so each is throttled and time-boxed on its own.
+      // The node stays pinned for the whole walk, so pagination follows a
+      // single provider's view.
+      const page: { coins: SuiCoin[]; pageInfo: SuiGraphqlPageInfo } =
+        await this.tools.fetchCoins(url, this.suiAddress, coinType, after)
 
-      for (const coin of data) {
+      for (const coin of page.coins) {
         coins.push(coin)
         total = add(total, coin.balance)
         if (!lt(total, amount)) return { coins, total }
       }
 
-      // This loop used to page without passing a cursor, so a wallet whose
-      // first page did not cover the amount re-read that same page forever.
-      if (!hasNextPage || nextCursor == null) return { coins, total }
-      cursor = nextCursor
+      const { hasNextPage, endCursor } = page.pageInfo
+      if (!hasNextPage || endCursor == null || endCursor === after) {
+        return { coins, total }
+      }
+      after = endCursor
     }
   }
 
-  feeSum(gasUsed: GasCostSummary): string {
+  /**
+   * The net gas cost. A transaction that frees more storage than it uses
+   * earns a rebate instead, which already shows in its balance change, so
+   * the fee floors at zero.
+   */
+  feeSum(
+    gasUsed: Pick<
+      SuiGraphqlGasSummary,
+      'computationCost' | 'storageCost' | 'storageRebate'
+    >
+  ): string {
     const { computationCost, storageCost, storageRebate } = gasUsed
-    return sub(add(computationCost, storageCost), storageRebate)
+    const fee = sub(add(computationCost, storageCost), storageRebate)
+    return lt(fee, '0') ? '0' : fee
   }
 
   // // ****************************************************************************
@@ -538,28 +531,18 @@ export class SuiEngine extends CurrencyEngine<
 
   async killEngine(): Promise<void> {
     await super.killEngine()
-    // Drain any in-flight transaction pass BEFORE `resyncBlockchain` clears the
-    // cursors and resets `historySynced` below. That pass started while the
-    // engine was on and keeps running (a promise cannot be cancelled); it can
-    // still `saveCursor` and set `historySynced = true` until it finishes, so
-    // resetting first would let those late writes clobber the reset and hand a
-    // pruned node an ascending walk that silently drops history. `super`
-    // already set `engineOn = false`, so a pass queued behind the mutex exits
-    // immediately, and this empty pass simply waits out the running one.
+    // Drain any in-flight transaction pass BEFORE `resyncBlockchain` clears
+    // the cursor. That pass started while the engine was on and keeps running
+    // (a promise cannot be cancelled), so it could still save a cursor over
+    // the cleared one. `super` already set `engineOn = false`, so the running
+    // pass stops at its next page, a pass queued behind the mutex exits
+    // immediately, and this empty pass simply waits them out.
     await this.queryTxMutex(async () => {})
   }
 
   async resyncBlockchain(): Promise<void> {
     await this.killEngine()
     await this.clearBlockchainCache()
-    // `clearBlockchainCache` drops the cursors, so the next sweep walks from
-    // the wallet's oldest transaction again and has to go back through an
-    // archival node. Without resetting these, a resync in a session that had
-    // already synced would allow a pruned node -- and a cursor-less ascending
-    // walk against one returns truncated history rather than an error, so the
-    // resync would report complete with transactions silently missing.
-    this.historySynced = false
-    this.shallowCursorRejected = false
     await this.startEngine()
   }
 
@@ -629,15 +612,12 @@ export class SuiEngine extends CurrencyEngine<
       }
 
       // Gather coins from one node at a time, shuffled, paging that node with
-      // per-page throttle + timeout (like `sweepTransactions`). Running the
-      // whole pagination inside a single `raceRpc` call throttled only once
-      // and had to finish within one RPC timeout, so a wallet with many coin
-      // objects could burst a provider's rate limit or time out. Rotating on
+      // per-page throttle and timeout (like `sweepTransactions`). Rotating on
       // failure OR shortfall also drops a lagging node that under-reports
       // coins in favor of a healthy one; `InsufficientFundsError` surfaces
       // only once every node comes up short.
-      const coinUrls = shuffleArray([...this.tools.rpcNodes])
-      let coins: CoinStruct[] | undefined
+      const coinUrls = shuffleArray([...this.tools.graphqlNodes])
+      let coins: SuiCoin[] | undefined
       let total: string | undefined
       let lastCoinError: Error | undefined
       for (const url of coinUrls) {
@@ -654,7 +634,7 @@ export class SuiEngine extends CurrencyEngine<
           coins = result.coins
           total = result.total
           break
-        } catch (error) {
+        } catch (error: unknown) {
           lastCoinError =
             error instanceof Error ? error : new Error(String(error))
         }
@@ -663,33 +643,40 @@ export class SuiEngine extends CurrencyEngine<
         throw lastCoinError ?? new InsufficientFundsError({ tokenId })
       }
 
+      // Pass each coin by id alone, so the build resolves its current version
+      // on the same node as the dry run. Pinning the version read during
+      // selection would fail the dry run whenever a coin moved in between,
+      // such as right after a previous send lands.
+      const coinRef = (coin: SuiCoin): ReturnType<typeof tx.object> =>
+        tx.object(coin.coinObjectId)
+
       const transferCoins = [...coins]
-      if (gt(total, amount)) {
+      const overshoot = transferCoins.pop()
+      if (overshoot != null && gt(total, amount)) {
         // The final coin overshoots, so split off exactly what is needed and
         // send that alongside the whole coins gathered before it.
-        const overshoot = transferCoins.pop() as CoinStruct
         const amountNeeded = sub(overshoot.balance, sub(total, amount))
-        const [newCoin] = tx.splitCoins(overshoot.coinObjectId, [amountNeeded])
+        const [newCoin] = tx.splitCoins(coinRef(overshoot), [amountNeeded])
 
         tx.transferObjects(
-          [newCoin, ...transferCoins.map(c => tx.object(c.coinObjectId))],
+          [newCoin, ...transferCoins.map(coinRef)],
           publicAddress
         )
         setGasBudget(transferCoins.length + 1)
       } else {
         // Exact match, so no split is needed.
-        tx.transferObjects(
-          transferCoins.map(c => tx.object(c.coinObjectId)),
-          publicAddress
-        )
+        if (overshoot != null) transferCoins.push(overshoot)
+        tx.transferObjects(transferCoins.map(coinRef), publicAddress)
         setGasBudget(transferCoins.length)
       }
     }
 
     tx.setSender(this.suiAddress)
-    const { serialized, networkFee: estimatedFee } = await this.buildAndDryRun(
-      await tx.toJSON()
-    )
+    const {
+      serialized,
+      networkFee: estimatedFee,
+      executionError
+    } = await this.buildAndDryRun(await tx.toJSON())
     let networkFee = estimatedFee
 
     const mainnetBalance = this.getBalance({ tokenId: null })
@@ -711,6 +698,7 @@ export class SuiEngine extends CurrencyEngine<
       parentNetworkFee = networkFee
       networkFee = '0'
     }
+    this.checkExecution(executionError, parentNetworkFee ?? networkFee)
 
     const edgeTx: EdgeTransaction = {
       blockHeight: 0,
@@ -771,23 +759,30 @@ export class SuiEngine extends CurrencyEngine<
       // the duplicates are harmless, and a node reporting the transaction as
       // already executed is ignored as long as one submission succeeds.
       const broadcastResult = await formatAggregateError(
-        this.tools.blastRpc(
-          this.tools.rpcNodes,
-          async client =>
-            await client.executeTransactionBlock({
-              transactionBlock: signedTxObj.bytes,
-              signature: signedTxObj.signature
-            })
+        this.tools.blastGraphql(
+          async url =>
+            await this.tools.executeTransaction(url, signedTxObj.bytes, [
+              signedTxObj.signature
+            ])
         ),
         'Sui broadcast failed:'
       )
 
+      // An aborted transaction moved nothing but its gas, so reporting it as
+      // a successful send would be wrong. It is still on chain, and the next
+      // history sweep records the gas it cost.
+      if (broadcastResult.status === 'FAILURE') {
+        throw new Error(
+          `Sui transaction ${broadcastResult.digest} failed on chain`
+        )
+      }
       edgeTransaction.txid = broadcastResult.digest
       edgeTransaction.date = Date.now() / 1000
       this.warn(`SUCCESS broadcastTx\n${cleanTxLogs(edgeTransaction)}`)
       return edgeTransaction
-    } catch (e: any) {
-      this.warn('FAILURE broadcastTx failed: ', e)
+    } catch (e: unknown) {
+      const error = e instanceof Error ? e : new Error(String(e))
+      this.warn('FAILURE broadcastTx failed: ', error)
       throw e
     }
   }
@@ -810,4 +805,17 @@ export async function makeCurrencyEngine(
   await engine.loadEngine()
 
   return engine
+}
+
+/**
+ * The ways a build or dry run reports a wallet that cannot pay its gas. None
+ * carry a code, so they are matched on their text.
+ */
+const isUnaffordable = (error: unknown): boolean => {
+  if (isLowGasBalanceError(error)) return true
+  const message = error instanceof Error ? error.message : String(error)
+  return (
+    /no valid gas coins found/i.test(message) ||
+    isInsufficientCoinBalance(message)
+  )
 }

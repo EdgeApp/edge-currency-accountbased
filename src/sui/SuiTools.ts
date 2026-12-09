@@ -1,5 +1,4 @@
 import { fromHex } from '@mysten/bcs'
-import { SuiClient, SuiHTTPTransport } from '@mysten/sui/client'
 import {
   decodeSuiPrivateKey,
   encodeSuiPrivateKey
@@ -34,13 +33,27 @@ import {
   snooze
 } from '../common/utils'
 import {
+  ADDRESS_TRANSACTIONS_QUERY,
   BALANCE_CHANGES_QUERY,
+  BALANCES_QUERY,
   cleanGraphqlBalanceChanges,
-  cleanGraphqlTransactions,
-  GRAPHQL_TRANSACTIONS_PER_REQUEST,
-  toSuiHistoryTx,
-  TRANSACTIONS_QUERY
+  cleanGraphqlBalances,
+  cleanGraphqlCoins,
+  cleanGraphqlExecution,
+  cleanGraphqlSimulation,
+  cleanGraphqlTransactionPage,
+  COINS_QUERY,
+  EXECUTE_MUTATION,
+  SIMULATE_QUERY,
+  SuiCoin,
+  SuiGraphqlPageInfo,
+  SuiSimulation,
+  toSuiHistoryTx
 } from './suiGraphql'
+import {
+  makeGraphqlResolverClient,
+  SuiResolverClient
+} from './suiGraphqlResolver'
 import {
   asSuiPrivateKeys,
   SuiHistoryTx,
@@ -59,6 +72,12 @@ const RPC_TIMEOUT_MS = 10000
 /** Gap before the race brings the next node in alongside the current one. */
 const STAGGER_INTERVAL_MS = 1000
 
+/** One page of history, with every transaction complete. */
+export interface SuiTransactionPage {
+  txs: SuiHistoryTx[]
+  pageInfo: SuiGraphqlPageInfo
+}
+
 export class SuiTools implements EdgeCurrencyTools {
   io: EdgeIo
   builtinTokens: EdgeTokenMap
@@ -66,7 +85,6 @@ export class SuiTools implements EdgeCurrencyTools {
   initOptions: JsonObject
 
   private readonly env: PluginEnvironment<SuiNetworkInfo>
-  private readonly clients = new Map<string, SuiClient>()
 
   /** Earliest time each node may be called again, keyed by URL. */
   private readonly nextSlot = new Map<string, number>()
@@ -89,30 +107,8 @@ export class SuiTools implements EdgeCurrencyTools {
     return this.env.networkInfo
   }
 
-  get rpcNodes(): string[] {
-    return this.networkInfo.rpcNodes
-  }
-
-  get rpcNodesArchival(): string[] {
-    return this.networkInfo.rpcNodesArchival
-  }
-
   get graphqlNodes(): string[] {
     return this.networkInfo.graphqlNodes
-  }
-
-  getClient(url: string): SuiClient {
-    let client = this.clients.get(url)
-    if (client == null) {
-      client = new SuiClient({
-        transport: new SuiHTTPTransport({
-          url,
-          fetch: this.io.fetch as typeof fetch
-        })
-      })
-      this.clients.set(url, client)
-    }
-    return client
   }
 
   /**
@@ -129,47 +125,28 @@ export class SuiTools implements EdgeCurrencyTools {
     if (slot > now) await snooze(slot - now)
   }
 
-  /** Run `fn` against one node, throttled and time-boxed. */
-  async callRpc<T>(
-    url: string,
-    fn: (client: SuiClient) => Promise<T>
-  ): Promise<T> {
-    await this.throttle(url)
-    return await timeout(
-      fn(this.getClient(url)),
-      RPC_TIMEOUT_MS,
-      new Error(`Sui RPC timed out: ${url}`)
-    )
-  }
-
   /**
-   * Race `fn` across nodes, staggered. Shuffled because the race only reaches
-   * past the first node when that one is slow or failing, so a fixed order
-   * would send every healthy request to one provider and leave the rest as
-   * untested spares.
+   * Race `fn` across the GraphQL nodes, staggered. Shuffled because the race
+   * only reaches past the first node when that one is slow or failing, so a
+   * fixed order would send every healthy request to one provider and leave
+   * the rest as untested spares.
    */
-  async raceRpc<T>(
-    urls: string[],
-    fn: (client: SuiClient) => Promise<T>
-  ): Promise<T> {
+  async raceGraphql<T>(fn: (url: string) => Promise<T>): Promise<T> {
+    const urls = this.graphqlNodes
     this.assertNodes(urls)
-    const funcs = shuffleArray([...urls]).map(
-      url => async () => await this.callRpc(url, fn)
-    )
+    const funcs = shuffleArray([...urls]).map(url => async () => await fn(url))
     return await asyncStaggeredRace(funcs, STAGGER_INTERVAL_MS)
   }
 
   /**
-   * Run `fn` against every node at once, resolving on the first success. For
-   * idempotent writes, where submitting more than once is harmless and
-   * redundancy matters more than choosing a single node.
+   * Run `fn` against every GraphQL node at once, resolving on the first
+   * success. For idempotent writes, where submitting more than once is
+   * harmless and redundancy matters more than choosing a single node.
    */
-  async blastRpc<T>(
-    urls: string[],
-    fn: (client: SuiClient) => Promise<T>
-  ): Promise<T> {
+  async blastGraphql<T>(fn: (url: string) => Promise<T>): Promise<T> {
+    const urls = this.graphqlNodes
     this.assertNodes(urls)
-    return await promiseAny(urls.map(async url => await this.callRpc(url, fn)))
+    return await promiseAny(urls.map(async url => await fn(url)))
   }
 
   /** Send one GraphQL query to one node, throttled and time-boxed. */
@@ -197,65 +174,116 @@ export class SuiTools implements EdgeCurrencyTools {
     )
   }
 
-  private async fetchGraphqlTransactionsFrom(
+  /** Every coin balance an address holds, in the JSON-RPC coin type spelling. */
+  async fetchBalances(
     url: string,
-    digests: string[]
-  ): Promise<SuiHistoryTx[]> {
-    const out: SuiHistoryTx[] = []
-    for (let i = 0; i < digests.length; i += GRAPHQL_TRANSACTIONS_PER_REQUEST) {
-      const keys = digests.slice(i, i + GRAPHQL_TRANSACTIONS_PER_REQUEST)
-      const txs = cleanGraphqlTransactions(
-        await this.callGraphql(url, TRANSACTIONS_QUERY, { keys }),
-        keys
+    owner: string
+  ): Promise<Array<{ coinType: string; totalBalance: string }>> {
+    const out: Array<{ coinType: string; totalBalance: string }> = []
+    let after: string | null = null
+    while (true) {
+      const page = cleanGraphqlBalances(
+        await this.callGraphql(url, BALANCES_QUERY, { owner, after })
       )
-
-      for (const tx of txs) {
-        const { nodes, pageInfo } = tx.effects.balanceChanges
-        const balanceChanges = [...nodes]
-        let { hasNextPage, endCursor: after } = pageInfo
-        while (hasNextPage) {
-          if (after == null) {
-            throw new Error(
-              `Sui GraphQL gave no cursor for the balance changes of ${tx.digest}`
-            )
-          }
-          const page = cleanGraphqlBalanceChanges(
-            await this.callGraphql(url, BALANCE_CHANGES_QUERY, {
-              digest: tx.digest,
-              after
-            }),
-            tx.digest
-          )
-          balanceChanges.push(...page.nodes)
-          hasNextPage = page.pageInfo.hasNextPage
-          after = page.pageInfo.endCursor
-        }
-        out.push(toSuiHistoryTx(tx, balanceChanges))
-      }
+      out.push(...page.balances)
+      const next = nextCursor(page.pageInfo, after, 'balances')
+      if (next == null) return out
+      after = next
     }
-    return out
   }
 
   /**
-   * Loads transactions in full by digest, in the order given. Either every
-   * digest comes back or this throws: history sync moves its cursor past
-   * whatever it is handed, so a partial answer would lose transactions.
+   * One page of the transactions that touched `owner`, oldest first. Each
+   * transaction comes back with all of its balance changes, fetching past
+   * the first 50 where needed. Either the whole page is complete or this
+   * throws, since history sync moves its cursor past whatever it returns.
    */
-  async fetchGraphqlTransactions(digests: string[]): Promise<SuiHistoryTx[]> {
-    const urls = shuffleArray([...this.graphqlNodes])
-    let lastError: Error | undefined
-    for (const url of urls) {
-      try {
-        return await this.fetchGraphqlTransactionsFrom(url, digests)
-      } catch (error: unknown) {
-        lastError = error instanceof Error ? error : new Error(String(error))
+  async fetchTransactionPage(
+    url: string,
+    owner: string,
+    after: string | null
+  ): Promise<SuiTransactionPage> {
+    const { pageInfo, nodes } = cleanGraphqlTransactionPage(
+      await this.callGraphql(url, ADDRESS_TRANSACTIONS_QUERY, { owner, after })
+    )
+
+    const txs: SuiHistoryTx[] = []
+    for (const tx of nodes) {
+      const balanceChanges = [...tx.effects.balanceChanges.nodes]
+      let changesInfo = tx.effects.balanceChanges.pageInfo
+      let after: string | null = null
+      while (true) {
+        const next = nextCursor(
+          changesInfo,
+          after,
+          `the balance changes of ${tx.digest}`
+        )
+        if (next == null) break
+        after = next
+        const page = cleanGraphqlBalanceChanges(
+          await this.callGraphql(url, BALANCE_CHANGES_QUERY, {
+            digest: tx.digest,
+            after
+          }),
+          tx.digest
+        )
+        balanceChanges.push(...page.nodes)
+        changesInfo = page.pageInfo
       }
+      txs.push(toSuiHistoryTx(tx, balanceChanges))
     }
-    throw (
-      lastError ??
-      new Error(
-        `No Sui GraphQL nodes configured for ${this.currencyInfo.pluginId}`
-      )
+    return { txs, pageInfo }
+  }
+
+  /** One page of the coin objects of one type that `owner` holds. */
+  async fetchCoins(
+    url: string,
+    owner: string,
+    coinType: string,
+    after: string | null
+  ): Promise<{ coins: SuiCoin[]; pageInfo: SuiGraphqlPageInfo }> {
+    return cleanGraphqlCoins(
+      await this.callGraphql(url, COINS_QUERY, {
+        owner,
+        type: `0x2::coin::Coin<${coinType}>`,
+        after
+      })
+    )
+  }
+
+  /** Dry-runs serialized `TransactionData` on one node. */
+  async simulateTransaction(
+    url: string,
+    transactionBytes: Uint8Array
+  ): Promise<SuiSimulation> {
+    return cleanGraphqlSimulation(
+      await this.callGraphql(url, SIMULATE_QUERY, {
+        transaction: { bcs: { value: base64.stringify(transactionBytes) } }
+      })
+    )
+  }
+
+  /**
+   * Submits a signed transaction to one node. Arguments are base64, as
+   * `Transaction.sign` returns them.
+   */
+  async executeTransaction(
+    url: string,
+    transactionBytes: string,
+    signatures: string[]
+  ): Promise<{ digest: string; status: 'SUCCESS' | 'FAILURE' }> {
+    return cleanGraphqlExecution(
+      await this.callGraphql(url, EXECUTE_MUTATION, {
+        transaction: transactionBytes,
+        signatures
+      })
+    )
+  }
+
+  /** A client for `Transaction.build` that resolves through one node. */
+  makeResolverClient(url: string): SuiResolverClient {
+    return makeGraphqlResolverClient(
+      async (query, variables) => await this.callGraphql(url, query, variables)
     )
   }
 
@@ -267,7 +295,7 @@ export class SuiTools implements EdgeCurrencyTools {
   private assertNodes(urls: string[]): void {
     if (urls.length === 0) {
       throw new Error(
-        `No Sui RPC nodes configured for ${this.currencyInfo.pluginId}`
+        `No Sui GraphQL nodes configured for ${this.currencyInfo.pluginId}`
       )
     }
   }
@@ -478,3 +506,23 @@ export async function updateInfoPayload(
 }
 
 export { makeCurrencyEngine } from './SuiEngine'
+
+//
+// Helpers
+//
+
+/**
+ * The cursor for the next page, or null when there is none. A service that
+ * hands back the cursor it was sent would otherwise page forever.
+ */
+const nextCursor = (
+  pageInfo: SuiGraphqlPageInfo,
+  after: string | null,
+  what: string
+): string | null => {
+  if (!pageInfo.hasNextPage) return null
+  if (pageInfo.endCursor == null || pageInfo.endCursor === after) {
+    throw new Error(`Sui GraphQL stopped advancing through ${what}`)
+  }
+  return pageInfo.endCursor
+}

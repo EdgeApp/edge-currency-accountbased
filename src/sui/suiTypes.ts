@@ -33,24 +33,10 @@ export interface SuiNetworkInfo {
   totalSupply: string
 
   /**
-   * Nodes for balances, fees, and broadcasts. These may be pruned, since none
-   * of those operations reach back into history.
-   */
-  rpcNodes: string[]
-
-  /**
-   * Nodes that index every transaction digest of an address back to its first.
-   * Transaction queries must begin here: the engine walks history from the
-   * oldest transaction, and a node without the full index rejects both that
-   * walk and any cursor older than its retention window. These nodes may still
-   * have pruned the transactions themselves, which `graphqlNodes` covers.
-   */
-  rpcNodesArchival: string[]
-
-  /**
-   * GraphQL RPC services holding every transaction in full. History sync
-   * loads transactions here by digest when a node in `rpcNodesArchival` lists
-   * them but has pruned their contents.
+   * Sui GraphQL services. Every network call goes here: balances, history,
+   * coin selection, transaction build, dry run and broadcast. History cursors
+   * belong to one provider, so mixing providers in this list costs a history
+   * re-walk whenever a sweep moves between them.
    */
   graphqlNodes: string[]
 
@@ -67,8 +53,6 @@ export interface SuiNetworkInfo {
 //
 
 export const asSuiInfoPayload = asObject({
-  rpcNodes: asOptional(asArray(asString)),
-  rpcNodesArchival: asOptional(asArray(asString)),
   graphqlNodes: asOptional(asArray(asString)),
   maxRequestsPerSecond: asOptional(asNumber)
 })
@@ -125,8 +109,8 @@ export interface SuiHistoryTx {
 }
 
 export const asSuiWalletOtherData = asObject({
-  latestTxidFrom: asOptional(asString),
-  latestTxidTo: asOptional(asString)
+  /** GraphQL cursor just past the newest history page already processed. */
+  historyCursor: asOptional(asString)
 })
 export type SuiWalletOtherData = ReturnType<typeof asSuiWalletOtherData>
 
