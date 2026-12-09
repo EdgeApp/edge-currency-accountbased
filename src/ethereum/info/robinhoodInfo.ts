@@ -111,14 +111,14 @@ const networkFees: EthereumFees = {
   }
 }
 
-const networkInfo: EthereumNetworkInfo = {
+export const networkInfo: EthereumNetworkInfo = {
   // Blocks arrive about every 96ms, so this is the usual ~2 minute overlap
   addressQueryLookbackBlocks: 1250,
   networkAdapterConfigs: [
     {
       // Keyed history source. Alchemy does not serve the `internal` category
-      // on this network; the `blockscout` adapter below supplies those rows,
-      // merged into every native-asset sync.
+      // on this network; the `evmscan` and `blockscout` adapters below supply
+      // those rows, merged into every native-asset sync.
       type: 'alchemy',
       servers: ['https://robinhood-mainnet.g.alchemy.com/v2/{{alchemyApiKey}}']
     },
@@ -132,10 +132,19 @@ const networkInfo: EthereumNetworkInfo = {
       ethBalCheckerContract: '0x8950F12786CAE64F94a02733A260ca6FecDaeD7f'
     },
     {
-      // Etherscan V2 does not support chain 4663 and Alchemy does not serve
-      // the `internal` category here, so Blockscout is this chain's only
-      // source for the internal transactions the engine merges into every
-      // native-asset sync, and its history fallback when Alchemy fails.
+      // Etherscan V2 lists chain 4663 as a paid-plan chain: a free key gets
+      // "Free API access is not supported for this chain" (measured
+      // 2026-12-08), and the adapter then stops asking with that key. The
+      // engine asks `fetchInternalTxs` adapters in list order, so this one
+      // answers internal transactions ahead of Blockscout, and it is a
+      // history fallback when Alchemy fails.
+      type: 'evmscan',
+      internalTxsSource: true,
+      servers: ['https://api.etherscan.io']
+    },
+    {
+      // Blockscout answers internal transactions when Etherscan fails, and
+      // is a history fallback too.
       //
       // Blockscout's hosted API is the one that answers: it needs the
       // `blockscoutApiKey` init option and drops out of the list without it.
@@ -185,8 +194,8 @@ export const currencyInfo: EdgeCurrencyInfo = {
   walletType: 'wallet:robinhood',
 
   // Explorers:
-  addressExplorer: 'https://robinhoodchain.blockscout.com/address/%s',
-  transactionExplorer: 'https://robinhoodchain.blockscout.com/tx/%s',
+  addressExplorer: 'https://robin.etherscan.io/address/%s',
+  transactionExplorer: 'https://robin.etherscan.io/tx/%s',
 
   denominations: [
     {

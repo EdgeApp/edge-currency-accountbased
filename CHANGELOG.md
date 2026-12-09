@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- added: (Robinhood Chain) Etherscan as a transaction history and internal transaction source
+- changed: (Robinhood Chain) Explorer links open Etherscan
+- fixed: (EVM) Etherscan error replies to a broadcast are reported as failed sends
+
 ## 4.103.0 (2026-10-28)
 
 - changed: Update chain-registry
