@@ -107,12 +107,16 @@ export const checkSuiBalances = (
 }
 
 /**
- * The parts of a transaction that history sync reads. A JSON-RPC
- * `SuiTransactionBlockResponse` already has this shape, and a transaction
- * loaded from GraphQL is converted into it.
+ * The parts of a transaction that history sync reads, in the JSON-RPC
+ * `SuiTransactionBlockResponse` spelling. Transactions loaded from GraphQL
+ * are converted into it.
  */
 export interface SuiHistoryTx {
   digest: string
+  /** Null for genesis and system transactions. */
+  sender?: string | null
+  /** Whoever paid the gas: the sponsor, or else the sender. */
+  gasOwner?: string | null
   checkpoint?: string | null
   timestampMs?: string | null
   rawTransaction?: string
