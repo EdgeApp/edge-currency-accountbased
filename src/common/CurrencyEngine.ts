@@ -29,7 +29,7 @@ import {
 } from 'edge-core-js/types'
 
 import { PluginEnvironment } from './innerPlugin'
-import { migrateCurrencyCodeToTokenId } from './migrateTxData'
+import { migrateTransactionStore } from './migrateTxData'
 import { makePeriodicTask, PeriodicTask } from './periodicTask'
 import type { SyncEngine, SyncTracker } from './SyncTracker'
 import { makeMetaTokens, validateToken } from './tokenHelpers'
@@ -117,6 +117,12 @@ export class CurrencyEngine<
   builtinTokens: EdgeTokenMap = {}
   customTokens: EdgeTokenMap = {}
   enabledTokenIds: string[] = []
+
+  /**
+   * Currency codes used before a rename, mapped to the tokenId ("" for the
+   * native asset) that now owns them. Used to migrate old transaction data.
+   */
+  renamedCurrencyCodes: { [currencyCode: string]: string } = {}
 
   // Helpers
   checkBalances: (
@@ -372,17 +378,15 @@ export class CurrencyEngine<
       this.log.warn(
         'Migrating transaction data from currency codes to tokenIds'
       )
-      const { currencyCode } = this.currencyInfo
-      const tokenMap = this.allTokensMap
-      txIdList =
-        migrateCurrencyCodeToTokenId(txIdList, currencyCode, tokenMap) ??
-        this.txIdList
-      txIdMap =
-        migrateCurrencyCodeToTokenId(txIdMap, currencyCode, tokenMap) ??
-        this.txIdMap
-      transactionList =
-        migrateCurrencyCodeToTokenId(transactionList, currencyCode, tokenMap) ??
-        this.transactionList
+      const migrated = migrateTransactionStore(
+        { txIdList, txIdMap, transactionList },
+        this.currencyInfo.currencyCode,
+        this.allTokensMap,
+        this.renamedCurrencyCodes
+      )
+      txIdList = migrated.txIdList ?? this.txIdList
+      txIdMap = migrated.txIdMap ?? this.txIdMap
+      transactionList = migrated.transactionList ?? this.transactionList
       this.transactionListDirty = true
       this.log.warn('Migration complete')
     }

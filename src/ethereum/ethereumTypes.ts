@@ -133,6 +133,10 @@ export interface EthereumNetworkInfo {
   // created back then have no `derivationPath` in their keys, so they derive
   // from this instead and keep the address their stored private key signs for.
   legacyHdPathCoinType?: number
+  // Currency codes this network used before a rename, mapped to the tokenId
+  // ("" for the native asset) that now owns them. Transaction data saved
+  // under an old code migrates to that tokenId instead of being dropped.
+  renamedCurrencyCodes?: { [currencyCode: string]: string }
   networkFees: EthereumFees
   pluginMnemonicKeyName: string
   pluginRegularKeyName: string

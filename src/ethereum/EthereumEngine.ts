@@ -154,6 +154,7 @@ export class EthereumEngine extends CurrencyEngine<
     this.lightMode = opts.lightMode ?? false
     this.initOptions = initOptions
     this.networkInfo = env.networkInfo
+    this.renamedCurrencyCodes = this.networkInfo.renamedCurrencyCodes ?? {}
     this.ethNetwork = new EthereumNetwork(this)
     if (this.networkInfo.optimismRollup === true) {
       this.optimismRollupParams = {
