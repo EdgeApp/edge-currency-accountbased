@@ -10,6 +10,7 @@ import { ZanoEngine } from '../../src/zano/ZanoEngine'
 import { currencyInfo } from '../../src/zano/zanoInfo'
 import { ZanoTools } from '../../src/zano/ZanoTools'
 import { SafeZanoWalletInfo, ZanoNetworkInfo } from '../../src/zano/zanoTypes'
+import { fakeEngineCallbacks } from './fakeEngineCallbacks'
 import { fakeLog } from './fakeLog'
 
 export const FAKE_NATIVE_ASSET_ID =
@@ -42,25 +43,13 @@ export async function makeFakeZanoEngine(
   } = opts
 
   const callbacks: EdgeCurrencyEngineCallbacks = {
-    onAddressChanged() {},
-    onAddressesChecked() {},
-    onBalanceChanged() {},
-    onBlockHeightChanged() {},
-    onNewTokens() {},
-    onSeenTxCheckpoint() {},
-    onStakingStatusChanged() {},
-    onSubscribeAddresses() {},
-    onSyncStatusChanged() {},
+    ...fakeEngineCallbacks,
     onTokenBalanceChanged(tokenId, balance) {
       onTokenBalanceChanged(tokenId, balance)
     },
     onTransactions(transactionEvents) {
       onTransactions(transactionEvents)
-    },
-    onTransactionsChanged() {},
-    onTxidsChanged() {},
-    onUnactivatedTokenIdsChanged() {},
-    onWcNewContractCall() {}
+    }
   }
 
   const engineOptions: EdgeCurrencyEngineOptions = {
