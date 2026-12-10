@@ -29,6 +29,7 @@ import {
 } from 'edge-core-js/types'
 
 import { PluginEnvironment } from './innerPlugin'
+import { migrateCurrencyCodeToTokenId } from './migrateTxData'
 import { makePeriodicTask, PeriodicTask } from './periodicTask'
 import type { SyncEngine, SyncTracker } from './SyncTracker'
 import { makeMetaTokens, validateToken } from './tokenHelpers'
@@ -310,51 +311,6 @@ export class CurrencyEngine<
 
   protected setOtherData(raw: any): void {}
 
-  /**
-   * Migrates transaction data from currency code keys to tokenId keys, if necessary.
-   * Old format: keyed by currency codes (e.g., "ETH", "USDC")
-   * New format: keyed by tokenIds (e.g., "", "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
-   */
-  private migrateCurrencyCodeToTokenId<T>(
-    data: Record<string, T> | undefined
-  ): Record<string, T> | undefined {
-    if (data == null) {
-      return data
-    }
-
-    // Check if migration is needed - if data already has empty string key, it's already migrated
-    if (data[''] != null) {
-      return data
-    }
-
-    const migrated: Record<string, T> = {}
-
-    for (const [currencyCode, value] of Object.entries(data)) {
-      let newKey: string
-
-      // Native currency maps to empty string
-      if (currencyCode === this.currencyInfo.currencyCode) {
-        newKey = ''
-      } else {
-        // Find tokenId in allTokensMap that matches this currency code
-        const tokenId = Object.keys(this.allTokensMap).find(
-          tid => this.allTokensMap[tid]?.currencyCode === currencyCode
-        )
-
-        if (tokenId != null) {
-          newKey = tokenId
-        } else {
-          // No matching token found
-          continue
-        }
-      }
-
-      migrated[newKey] = value
-    }
-
-    return migrated
-  }
-
   protected async loadTransactions(): Promise<void> {
     if (this.transactionsLoaded) {
       this.log('Transactions already loaded')
@@ -416,10 +372,16 @@ export class CurrencyEngine<
       this.log.warn(
         'Migrating transaction data from currency codes to tokenIds'
       )
-      txIdList = this.migrateCurrencyCodeToTokenId(txIdList) ?? this.txIdList
-      txIdMap = this.migrateCurrencyCodeToTokenId(txIdMap) ?? this.txIdMap
+      const { currencyCode } = this.currencyInfo
+      const tokenMap = this.allTokensMap
+      txIdList =
+        migrateCurrencyCodeToTokenId(txIdList, currencyCode, tokenMap) ??
+        this.txIdList
+      txIdMap =
+        migrateCurrencyCodeToTokenId(txIdMap, currencyCode, tokenMap) ??
+        this.txIdMap
       transactionList =
-        this.migrateCurrencyCodeToTokenId(transactionList) ??
+        migrateCurrencyCodeToTokenId(transactionList, currencyCode, tokenMap) ??
         this.transactionList
       this.transactionListDirty = true
       this.log.warn('Migration complete')
