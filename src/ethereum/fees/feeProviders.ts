@@ -6,6 +6,7 @@ import {
   EdgeLog,
   JsonObject
 } from 'edge-core-js/types'
+import parse from 'url-parse'
 
 import { fetchInfo } from '../../common/network'
 import { hexToDecimal, pickRandom } from '../../common/utils'
@@ -27,7 +28,11 @@ import {
 } from '../ethereumTypes'
 import { calculateFeeForPriority } from '../feeAlgorithms/ethFeeHistory'
 import { EvmScanAdapterConfig } from '../networkAdapters/EvmScanAdapter'
-import { BLOCKSCOUT_PRO_HOST } from '../networkAdapters/evmScanUrl'
+import {
+  isBlockscoutProHost,
+  isEtherscanHost,
+  makeEvmScanUrl
+} from '../networkAdapters/evmScanUrl'
 import { RpcAdapterConfig } from '../networkAdapters/RpcAdapter'
 
 export const printFees = (log: EdgeLog, fees: EthereumBaseMultiplier): void => {
@@ -212,26 +217,35 @@ export const fetchFeesFromEvmScan = async (
   )
   if (evmScanConfig == null) return
 
-  const evmScanApiServers = evmScanConfig.servers
-  if (evmScanApiServers == null) return
+  // Only a server that issued one of the app's scan keys is asked: every
+  // other gastracker host would either receive a key it did not issue or
+  // answer a keyless request with an error.
+  const keyedServers = (evmScanConfig.servers ?? []).filter(
+    server => isEtherscanHost(server) || isBlockscoutProHost(server)
+  )
+  if (keyedServers.length === 0) return
 
-  // Select a server first so we can pass it to getEvmScanApiKey
-  const server = pickRandom(evmScanApiServers, 1)[0]
-  const scanApiKey = getEvmScanApiKey(initOptions, currencyInfo, log, server)
+  const server = pickRandom(keyedServers, 1)[0]
+  const scanApiKey = getEvmScanApiKey(initOptions, server)
   if (scanApiKey == null) return
 
   const apiKey = `&apikey=${
-    Array.isArray(scanApiKey) ? pickRandom(scanApiKey, 1)[0] : scanApiKey ?? ''
+    Array.isArray(scanApiKey) ? pickRandom(scanApiKey, 1)[0] : scanApiKey
   }`
-  // Use Etherscan v2 API when targeting etherscan.io, otherwise use the network-specific scan API format
-  const chainId = networkInfo.chainParams.chainId
-  const url = server.includes('etherscan.io')
-    ? `${server}/v2/api?chainid=${chainId}&module=gastracker&action=gasoracle${apiKey}`
-    : `${server}/api?module=gastracker&action=gasoracle${apiKey}`
+  const url = makeEvmScanUrl(
+    server,
+    '?module=gastracker&action=gasoracle',
+    networkInfo.chainParams.chainId
+  )
 
-  const fetchResponse = await fetch(url)
-  if (!fetchResponse.ok)
-    throw new Error(`EvmScan fetch error: ${JSON.stringify(fetchResponse)}`)
+  const fetchResponse = await fetch(`${url}${apiKey}`)
+  if (!fetchResponse.ok) {
+    throw new Error(
+      `EvmScan fetch error: ${fetchResponse.status} from ${
+        parse(server).hostname
+      }`
+    )
+  }
 
   const esGasResponse: EvmScanGasResponse = await fetchResponse.json()
   const isRateLimited = esGasResponse.message.includes('NOTOK')
@@ -340,25 +354,22 @@ export const fetchFeesFromInfoServer = async (
   return asEthereumFees(json)
 }
 
-// Get API key for Etherscan v2 API or network-specific scan APIs
+/**
+ * The scan API key for `serverUrl`, or `undefined` when no key belongs to it.
+ *
+ * A key goes only to the host that issued it: `etherscanApiKey` to Etherscan
+ * and `blockscoutApiKey` to Blockscout's hosted API. Every other scan server
+ * (Routescan, a chain's own explorer, a self-hosted Blockscout) gets no key,
+ * since sending one hands a credential to a third party. The app's
+ * `env.json` schema fills an unset key with an empty string or an empty list
+ * rather than leaving it out, so all three shapes mean no key.
+ */
 export const getEvmScanApiKey = (
   initOptions: JsonObject,
-  info: EdgeCurrencyInfo,
-  log: EdgeLog,
   serverUrl: string
 ): string | string[] | undefined => {
-  const {
-    blockscoutApiKey,
-    evmScanApiKey,
-    etherscanApiKey,
-    bscscanApiKey,
-    polygonscanApiKey
-  } = initOptions
-
-  const { currencyCode } = info
-
-  // If we have a server URL and it's etherscan.io, use the Ethereum API key
-  if (serverUrl.includes('etherscan.io')) {
+  if (isEtherscanHost(serverUrl)) {
+    const etherscanApiKey = asScanApiKey(initOptions.etherscanApiKey)
     if (etherscanApiKey == null)
       throw new Error(`Missing etherscanApiKey for etherscan.io`)
     return etherscanApiKey
@@ -370,29 +381,19 @@ export const getEvmScanApiKey = (
   // calls. A missing key leaves the request unauthenticated, which the host
   // answers 402; `BlockscoutAdapter` drops the server rather than let that
   // happen.
-  if (serverUrl.includes(BLOCKSCOUT_PRO_HOST)) return blockscoutApiKey
+  if (isBlockscoutProHost(serverUrl)) {
+    return asScanApiKey(initOptions.blockscoutApiKey)
+  }
+}
 
-  if (evmScanApiKey != null) return evmScanApiKey
-
-  // For networks that don't support Etherscan v2, fall back to network-specific keys
-  if (currencyCode === 'ETH' && etherscanApiKey != null) {
-    log.warn(
-      "INIT OPTION 'etherscanApiKey' IS DEPRECATED. USE 'evmScanApiKey' INSTEAD"
-    )
-    return etherscanApiKey
-  }
-  if (currencyCode === 'BNB' && bscscanApiKey != null) {
-    log.warn(
-      "INIT OPTION 'bscscanApiKey' IS DEPRECATED. USE 'evmScanApiKey' INSTEAD"
-    )
-    return bscscanApiKey
-  }
-  if (currencyCode === 'POL' && polygonscanApiKey != null) {
-    log.warn(
-      "INIT OPTION 'polygonscanApiKey' IS DEPRECATED. USE 'evmScanApiKey' INSTEAD"
-    )
-    return polygonscanApiKey
-  }
+/** A configured scan key, or `undefined` for an unset, empty or bad one. */
+const asScanApiKey = (value: unknown): string | string[] | undefined => {
+  if (typeof value === 'string') return value === '' ? undefined : value
+  if (!Array.isArray(value)) return
+  const keys = value.filter(
+    (key): key is string => typeof key === 'string' && key !== ''
+  )
+  return keys.length > 0 ? keys : undefined
 }
 
 // Backwards compatibility with deprecated ethgasstation api keys

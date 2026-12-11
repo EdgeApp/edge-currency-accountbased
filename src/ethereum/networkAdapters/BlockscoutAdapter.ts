@@ -6,7 +6,7 @@ import {
   asEvmScanTransaction,
   EvmScanAdapter
 } from './EvmScanAdapter'
-import { BLOCKSCOUT_PRO_HOST } from './evmScanUrl'
+import { isBlockscoutProHost } from './evmScanUrl'
 import { GetTxsParams, RateLimitError } from './networkAdapterTypes'
 
 /**
@@ -90,7 +90,7 @@ export class BlockscoutAdapter extends EvmScanAdapter<BlockscoutAdapterConfig> {
       this.config = {
         ...config,
         servers: config.servers.filter(server => {
-          if (!server.includes(BLOCKSCOUT_PRO_HOST)) return true
+          if (!isBlockscoutProHost(server)) return true
           ethEngine.warn(
             `Blockscout server dropped: no blockscoutApiKey for ${server}`
           )

@@ -388,12 +388,7 @@ export class EvmScanAdapter<
     server: string,
     cmd: string
   ): Promise<EvmScanResponse<unknown>> {
-    const scanApiKey = getEvmScanApiKey(
-      this.ethEngine.initOptions,
-      this.ethEngine.currencyInfo,
-      this.ethEngine.log,
-      server
-    )
+    const scanApiKey = getEvmScanApiKey(this.ethEngine.initOptions, server)
 
     // Quick hack to signal to use slower engineFetch over fetch from EdgeIo
     const useFetchCors = server.indexOf('cors-http') === 0
