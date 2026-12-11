@@ -1,4 +1,5 @@
 import {
+  asArray,
   asBoolean,
   asCodec,
   asEither,
@@ -26,6 +27,12 @@ export interface ZcashNetworkInfo {
   }
   defaultNetworkFee: string
 }
+
+export const asZcashUserSettings = asObject({
+  enableCustomServers: asMaybe(asBoolean, false),
+  customServers: asMaybe(asArray(asString), [])
+})
+export type ZcashUserSettings = ReturnType<typeof asZcashUserSettings>
 
 const asUnifiedEdgeAddress = asObject({
   addressType: asValue('unifiedAddress'),
