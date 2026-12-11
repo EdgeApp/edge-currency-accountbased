@@ -1,7 +1,12 @@
 import { expect } from 'chai'
-import { EdgeCurrencyEngineOptions, JsonObject, makeFakeIo } from 'edge-core-js'
+import {
+  EdgeCurrencyEngineOptions,
+  EdgeSpendInfo,
+  JsonObject,
+  makeFakeIo
+} from 'edge-core-js'
 import { describe, it } from 'mocha'
-import type { InitializerConfig } from 'zcash-native'
+import type { InitializerConfig, UpdateEvent } from 'zcash-native'
 
 import { PluginEnvironment } from '../../src/common/innerPlugin'
 import { ZcashEngine } from '../../src/zcash/ZcashEngine'
@@ -54,6 +59,8 @@ interface FakeSynchronizer {
   subscribeCalls: number
   shieldCalls: number
   rescanCalls: number
+  /** Reports scan progress to the engine, as the SDK's poll does. */
+  progress: (scanProgress: number) => Promise<void>
 }
 
 interface FakeSynchronizerOpts {
@@ -64,13 +71,27 @@ interface FakeSynchronizerOpts {
 function makeFakeSynchronizer(
   opts: FakeSynchronizerOpts = {}
 ): FakeSynchronizer {
+  type OnUpdate = (event: UpdateEvent) => Promise<void>
+  const updateListeners: OnUpdate[] = []
   const out: FakeSynchronizer = {
+    progress: async scanProgress => {
+      for (const listener of updateListeners) {
+        await listener({
+          alias: 'fake',
+          scanProgress,
+          networkBlockHeight: 3000000
+        })
+      }
+    },
     stopCalls: 0,
     subscribeCalls: 0,
     shieldCalls: 0,
     rescanCalls: 0,
     synchronizer: {
-      on: () => () => {},
+      on: (name: string, listener: OnUpdate) => {
+        if (name === 'update') updateListeners.push(listener)
+        return () => {}
+      },
       subscribe: async () => {
         ++out.subscribeCalls
         if (opts.subscribe != null) await opts.subscribe()
@@ -212,6 +233,26 @@ const customOn = (...customServers: string[]): ZcashUserSettings => ({
 const customOff: ZcashUserSettings = {
   enableCustomServers: false,
   customServers: []
+}
+
+const SPEND_INFO: EdgeSpendInfo = {
+  tokenId: null,
+  spendTargets: [{ publicAddress: 'u1fake', nativeAmount: '10000' }]
+}
+
+/**
+ * How the engine answers a spend: `PendingFundsError` while the scan gate is
+ * closed. These wallets are empty, so an open gate answers
+ * `InsufficientFundsError`.
+ */
+async function spendAnswer(engine: ZcashEngine): Promise<string> {
+  return await engine.makeSpend(SPEND_INFO).then(
+    () => 'built',
+    (error: unknown) => {
+      if (!(error instanceof Error)) return String(error)
+      return error.name === 'Error' ? error.message : error.name
+    }
+  )
 }
 
 describe('ZcashEngine custom lightwalletd server', function () {
@@ -444,6 +485,34 @@ describe('ZcashEngine custom lightwalletd server', function () {
         'u1fake',
         't1fake'
       ])
+      await waitUntil(() => engine.stopSyncing != null)
+      await engine.killEngine()
+      expect(await sync).equals(1000)
+    })
+
+    it('refuses a spend during a retry with the error that retry ends in', async function () {
+      const retry = makeDeferred<ZcashSynchronizer>()
+      let calls = 0
+      const { engine } = await makeEngine({}, async () => {
+        if (++calls === 1) throw new Error('connection refused')
+        return await retry.promise
+      })
+
+      const timer = holdBackoffTimers()
+      try {
+        const sync = engine.syncNetwork({ privateKeys: PRIVATE_KEYS })
+        await waitUntil(() => engine.stopSyncing != null)
+        timer.fire()
+        expect(await sync).equals(0)
+      } finally {
+        timer.restore()
+      }
+
+      const sync = engine.syncNetwork({ privateKeys: PRIVATE_KEYS })
+      await waitUntil(() => calls === 2)
+      const spend = engine.makeSpend(SPEND_INFO)
+      retry.reject(new Error('still refused'))
+      await expectRejection(spend, 'Error: still refused')
       await waitUntil(() => engine.stopSyncing != null)
       await engine.killEngine()
       expect(await sync).equals(1000)
@@ -1085,6 +1154,119 @@ describe('ZcashEngine custom lightwalletd server', function () {
       await syncUntilParked(engine)
       expect(configs.map(config => config.newWallet)).deep.equals([true])
       expect(engine.otherData.isSdkInitializedOnDisk).equals(true)
+    })
+  })
+
+  describe('spend gate', function () {
+    const PENDING = 'PendingFundsError'
+    const OPEN = 'InsufficientFundsError'
+
+    it('closes for a resync and opens when the rescan completes', async function () {
+      const fake = makeFakeSynchronizer()
+      const { engine } = await makeEngine(
+        customOff,
+        async () => fake.synchronizer
+      )
+      stubStartEngine(engine)
+      const sync = engine.syncNetwork({ privateKeys: PRIVATE_KEYS })
+      await waitUntil(() => engine.stopSyncing != null)
+      expect(await spendAnswer(engine)).equals(PENDING)
+      await fake.progress(100)
+      expect(await spendAnswer(engine)).equals(OPEN)
+
+      await engine.resyncBlockchain()
+      expect(fake.rescanCalls).equals(1)
+      expect(await spendAnswer(engine)).equals(PENDING)
+      await fake.progress(5)
+      await fake.progress(60)
+      expect(await spendAnswer(engine)).equals(PENDING)
+      await fake.progress(100)
+      expect(await spendAnswer(engine)).equals(OPEN)
+
+      await engine.killEngine()
+      expect(await sync).equals(1000)
+    })
+
+    it('reports 0 for a resync before anything it waits on', async function () {
+      const fake = makeFakeSynchronizer()
+      const { engine } = await makeEngine(
+        customOff,
+        async () => fake.synchronizer
+      )
+      stubStartEngine(engine)
+      const sync = engine.syncNetwork({ privateKeys: PRIVATE_KEYS })
+      await waitUntil(() => engine.stopSyncing != null)
+      const ratios: number[] = []
+      engine.currencyEngineCallbacks = {
+        ...engine.currencyEngineCallbacks,
+        onSyncStatusChanged: status => {
+          ratios.push(status.totalRatio)
+        }
+      }
+
+      // The core queues each report and keeps only the newest, but its own
+      // reset for a resync skips the queue. This 100 can still be waiting:
+      await fake.progress(100)
+      let ratiosAtClear: number[] = []
+      const clearBlockchainCache = engine.clearBlockchainCache.bind(engine)
+      engine.clearBlockchainCache = async () => {
+        ratiosAtClear = [...ratios]
+        await clearBlockchainCache()
+      }
+      await engine.resyncBlockchain()
+      expect(ratiosAtClear).deep.equals([1, 0])
+      expect(ratios).deep.equals([1, 0])
+
+      await engine.killEngine()
+      expect(await sync).equals(1000)
+    })
+
+    it('closes when the engine stops, until the next scan completes', async function () {
+      const first = makeFakeSynchronizer()
+      const second = makeFakeSynchronizer()
+      const { engine, configs } = await makeEngine(customOff, async () =>
+        configs.length === 1 ? first.synchronizer : second.synchronizer
+      )
+      stubStartEngine(engine)
+      const firstSync = engine.syncNetwork({ privateKeys: PRIVATE_KEYS })
+      await waitUntil(() => engine.stopSyncing != null)
+      await first.progress(100)
+      expect(await spendAnswer(engine)).equals(OPEN)
+
+      // A report the stopped synchronizer still delivers does not open it:
+      await engine.killEngine()
+      await firstSync
+      await first.progress(100)
+      expect(await spendAnswer(engine)).equals(PENDING)
+
+      await engine.startEngine()
+      const secondSync = engine.syncNetwork({ privateKeys: PRIVATE_KEYS })
+      await waitUntil(() => engine.stopSyncing != null)
+      expect(await spendAnswer(engine)).equals(PENDING)
+      await second.progress(100)
+      expect(await spendAnswer(engine)).equals(OPEN)
+
+      await engine.killEngine()
+      await secondSync
+    })
+
+    it('reports an invalid server entry instead of a wait', async function () {
+      const { engine } = await makeEngine(
+        customOn('bad/path'),
+        async () => makeFakeSynchronizer().synchronizer
+      )
+      const sync = engine.syncNetwork({ privateKeys: PRIVATE_KEYS })
+      await waitUntil(() => engine.stopSyncing != null)
+
+      const message = 'The first custom lightwalletd server is not a valid URL'
+      expect(await spendAnswer(engine)).equals(message)
+      await expectRejection(
+        engine.getMaxSpendable(SPEND_INFO),
+        `Error: ${message}`
+      )
+
+      await engine.killEngine()
+      await sync
     })
   })
 })

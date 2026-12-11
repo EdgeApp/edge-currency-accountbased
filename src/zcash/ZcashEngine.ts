@@ -8,11 +8,13 @@ import {
   EdgeMemo,
   EdgeMetadata,
   EdgeSpendInfo,
+  EdgeSyncStatus,
   EdgeTransaction,
   EdgeWalletInfo,
   InsufficientFundsError,
   JsonObject,
-  NoAmountSpecifiedError
+  NoAmountSpecifiedError,
+  PendingFundsError
 } from 'edge-core-js/types'
 import { base16, base64 } from 'rfc4648'
 import type {
@@ -89,6 +91,9 @@ export class ZcashEngine extends CurrencyEngine<
    * start's error rather than a pending promise.
    */
   private synchronizerFailed = false
+
+  /** The last spend refusal logged, until a spend is allowed again. */
+  private loggedSpendRefusal?: string
 
   /**
    * Bumped by every killEngine, and by a resync that lands during a start.
@@ -246,6 +251,10 @@ export class ZcashEngine extends CurrencyEngine<
       // when the resync was requested. Ignore all of them; the flag is cleared
       // once the rewind has actually happened (see resyncBlockchain).
       if (this.rescanSettling) return
+
+      // A synchronizer still stopping describes the scan before the restart,
+      // and its 100 would open the spend gate for the next one:
+      if (!this.engineOn) return
 
       this.syncTracker.updateProgress(scanProgress)
       await this.checkAutoshielding()
@@ -655,6 +664,9 @@ export class ZcashEngine extends CurrencyEngine<
 
   async killEngine(): Promise<void> {
     this.bumpSynchronizerGeneration()
+    // The next synchronizer has to catch up on the blocks it missed, so
+    // spends wait for its scan as they do after a login:
+    this.restartSyncStatus()
     this.synchronizerStartFailures = 0
     await super.killEngine()
     await this.restartSyncNetwork()
@@ -666,6 +678,20 @@ export class ZcashEngine extends CurrencyEngine<
     this.synchronizer = undefined
     // The stopped synchronizer's last status no longer describes the wallet:
     this.synchronizerStatus = 'DISCONNECTED'
+  }
+
+  /**
+   * Closes the spend gate until the next scan completes, and tells the app.
+   *
+   * The app reads a ratio of 1 as ready to spend. The core keeps the last
+   * ratio across a restart. For a resync it does reset the ratio, but a 1
+   * still waiting in its update queue lands after that reset. Reporting 0
+   * covers both, since the queue keeps only the newest report.
+   */
+  private restartSyncStatus(): void {
+    this.syncComplete = false
+    this.syncTracker.resetSync()
+    this.sendSyncStatus({ totalRatio: 0 })
   }
 
   async restartSyncNetwork(): Promise<void> {
@@ -740,6 +766,7 @@ export class ZcashEngine extends CurrencyEngine<
       // early rescan progress - and a status transition cannot bound it either,
       // since iOS suppresses the synchronizer's post-rescan SYNCED entirely.
       this.rescanSettling = true
+      this.restartSyncStatus()
       let synchronizer: ZcashSynchronizer | undefined
       try {
         // A start still in flight opened the wallet file this resync
@@ -774,7 +801,52 @@ export class ZcashEngine extends CurrencyEngine<
     })
   }
 
+  /**
+   * Refuses spends until the scan reaches the chain tip. A resync rescans the
+   * whole history, and a proposal built before it finishes fails inside the
+   * SDK with an error the app can only show as a generic failure.
+   */
+  private async checkSpendable(): Promise<void> {
+    if (this.syncComplete) return
+
+    // An invalid server entry or a failing server holds the scan back, so
+    // waiting does not help. This rejects with that error, once the attempt
+    // now running (if any) has failed too:
+    if (this.synchronizerStartFailures > 0) await this.synchronizerPromise
+
+    this.logSpendRefusal('scan incomplete')
+    // No message: the app shows its own localized not-spendable copy for an
+    // empty PendingFundsError.
+    throw new PendingFundsError('')
+  }
+
+  /**
+   * Logs a refusal once, not on every retry or amount edit that hits it.
+   */
+  private logSpendRefusal(reason: string): void {
+    if (reason === this.loggedSpendRefusal) return
+    this.loggedSpendRefusal = reason
+    this.log(`Spend refused: ${reason}`)
+  }
+
+  /** Logs the end of a refusal: the scan finished or the SDK took a spend. */
+  private logSpendAllowed(): void {
+    if (this.loggedSpendRefusal == null) return
+    this.loggedSpendRefusal = undefined
+    this.log('Spend allowed again')
+  }
+
+  sendSyncStatus(syncStatus: EdgeSyncStatus): void {
+    const wasComplete = this.syncComplete
+    super.sendSyncStatus(syncStatus)
+    // A finished scan ends the refusals logged before it, so the next resync
+    // logs its own:
+    if (!wasComplete && this.syncComplete) this.logSpendAllowed()
+  }
+
   async getMaxSpendable(edgeSpendInfo: EdgeSpendInfo): Promise<string> {
+    await this.checkSpendable()
+
     // Orchard -> Ironwood sweep: the SDK's Orchard-only send-max defines the
     // amount, not the wallet's whole spendable balance (which would also drag
     // Sapling funds across the turnstile). Deterministic, so the amount quoted
@@ -808,6 +880,9 @@ export class ZcashEngine extends CurrencyEngine<
   }
 
   async makeSpend(edgeSpendInfoIn: EdgeSpendInfo): Promise<EdgeTransaction> {
+    // Ahead of makeSpendCheck: a resync zeroes the balance, and its
+    // insufficient-funds check would otherwise hide the real reason.
+    await this.checkSpendable()
     const { edgeSpendInfo, currencyCode } = this.makeSpendCheck(edgeSpendInfoIn)
     const { memos = [], tokenId } = edgeSpendInfo
     const spendTarget = edgeSpendInfo.spendTargets[0]
@@ -831,6 +906,7 @@ export class ZcashEngine extends CurrencyEngine<
     // deterministic, so this matches the getMaxSpendable quote the GUI locked.
     if (isIronwoodMigrationSpend(edgeSpendInfo)) {
       const immediate = await synchronizer.proposeOrchardToIronwoodMigration()
+      this.logSpendAllowed()
       return {
         blockHeight: 0,
         currencyCode,
@@ -872,6 +948,8 @@ export class ZcashEngine extends CurrencyEngine<
             zatoshi: nativeAmount,
             memo: memos[0]?.value ?? ''
           })
+
+    this.logSpendAllowed()
 
     const networkFee = proposal.totalFee
     this.log(
