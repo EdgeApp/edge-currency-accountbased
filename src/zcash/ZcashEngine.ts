@@ -12,7 +12,8 @@ import {
   EdgeWalletInfo,
   InsufficientFundsError,
   JsonObject,
-  NoAmountSpecifiedError
+  NoAmountSpecifiedError,
+  PendingFundsError
 } from 'edge-core-js/types'
 import { base16, base64 } from 'rfc4648'
 import type {
@@ -774,7 +775,23 @@ export class ZcashEngine extends CurrencyEngine<
     })
   }
 
+  /**
+   * Refuses spends until the scan reaches the chain tip. A resync rescans the
+   * whole history, and a proposal built before it finishes fails inside the
+   * SDK with an error the app can only show as a generic failure.
+   */
+  private checkSpendable(): void {
+    if (!this.syncComplete) {
+      this.warn('Spend refused: scan incomplete')
+      // No message: the app shows its own localized not-spendable copy for an
+      // empty PendingFundsError.
+      throw new PendingFundsError('')
+    }
+  }
+
   async getMaxSpendable(edgeSpendInfo: EdgeSpendInfo): Promise<string> {
+    this.checkSpendable()
+
     // Orchard -> Ironwood sweep: the SDK's Orchard-only send-max defines the
     // amount, not the wallet's whole spendable balance (which would also drag
     // Sapling funds across the turnstile). Deterministic, so the amount quoted
@@ -808,6 +825,9 @@ export class ZcashEngine extends CurrencyEngine<
   }
 
   async makeSpend(edgeSpendInfoIn: EdgeSpendInfo): Promise<EdgeTransaction> {
+    // Ahead of makeSpendCheck: a resync zeroes the balance, and its
+    // insufficient-funds check would otherwise hide the real reason.
+    this.checkSpendable()
     const { edgeSpendInfo, currencyCode } = this.makeSpendCheck(edgeSpendInfoIn)
     const { memos = [], tokenId } = edgeSpendInfo
     const spendTarget = edgeSpendInfo.spendTargets[0]
