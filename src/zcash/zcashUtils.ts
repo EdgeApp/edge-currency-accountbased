@@ -1,4 +1,5 @@
 import { add } from 'biggystring'
+import { PendingFundsError } from 'edge-core-js/types'
 
 import {
   ZcashBalances,
@@ -110,4 +111,58 @@ export function describeLightwalletdPick(pick: LightwalletdPick): string {
  */
 export function synchronizerRetryDelay(failures: number): number {
   return Math.min(2000 * 2 ** (failures - 1), 60000)
+}
+
+/**
+ * Error fragments zingolib returns when the wallet cannot build a spend yet
+ * because its scan has not finished. Scan progress can read 100% while some
+ * ranges are only scanned without witness mapping, so these can still appear
+ * after the sync status reports done.
+ */
+const NOT_YET_SPENDABLE_FRAGMENTS = [
+  'No sync data',
+  'Sync incomplete',
+  'shard store checkpoint not found',
+  'Must scan blocks first'
+]
+
+/**
+ * How zcash-native 0.2.0 reports a migration it cannot plan: zingolib's
+ * "Wallet error." with the reason left out. Android passes the text as is,
+ * and iOS wraps it as `ZcashError.Internal(message: "Wallet error.")`. A
+ * failure of the migration itself keeps its reason after the period, so the
+ * match is on the end of the message.
+ */
+const BARE_WALLET_ERROR = /Wallet error\.("\))?$/
+
+/**
+ * Maps a zingolib "not spendable yet" failure to `PendingFundsError`, so the
+ * app shows the wait-for-sync message instead of a generic failure. Returns
+ * undefined for any other error.
+ */
+export function asZcashPendingSpendError(
+  error: unknown
+): PendingFundsError | undefined {
+  const message = error instanceof Error ? error.message : String(error)
+  const isNotYetSpendable = NOT_YET_SPENDABLE_FRAGMENTS.some(fragment =>
+    message.includes(fragment)
+  )
+  if (!isNotYetSpendable) return undefined
+  // No message: the app shows its own localized not-spendable copy for an
+  // empty PendingFundsError.
+  return new PendingFundsError('')
+}
+
+/**
+ * `asZcashPendingSpendError` for the Orchard to Ironwood migration calls.
+ * Planning a migration fails only for missing scan data, so there the bare
+ * wallet error means "not spendable yet" too. On an ordinary send it could be
+ * anything, so it stays unmapped.
+ */
+export function asZcashPendingMigrationError(
+  error: unknown
+): PendingFundsError | undefined {
+  const message = error instanceof Error ? error.message : String(error)
+  if (BARE_WALLET_ERROR.test(message)) return new PendingFundsError('')
+  return asZcashPendingSpendError(error)
 }

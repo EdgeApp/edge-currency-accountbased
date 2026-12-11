@@ -4,6 +4,7 @@ import {
   EdgeCurrencyEngineOptions,
   EdgeLog,
   EdgeSpendInfo,
+  EdgeTransaction,
   makeFakeIo
 } from 'edge-core-js'
 import { describe, it } from 'mocha'
@@ -25,6 +26,20 @@ const ADDRESS = 'u1fakeunifiedaddressforthisunittestonly'
 const spendInfo: EdgeSpendInfo = {
   tokenId: null,
   spendTargets: [{ publicAddress: ADDRESS, nativeAmount: '10000' }]
+}
+
+const migrationSpendInfo: EdgeSpendInfo = {
+  ...spendInfo,
+  otherParams: { ironwoodMigration: true }
+}
+
+const migrationTx = {
+  otherParams: { proposalBase64: 'cHJvcG9zYWw=', ironwoodMigration: true }
+} as unknown as EdgeTransaction
+
+const privateKeys = {
+  zcashMnemonic: 'fake mnemonic',
+  zcashBirthdayHeight: 2000000
 }
 
 /**
@@ -188,5 +203,230 @@ describe('ZcashEngine spend gate', function () {
     const tx = await engine.makeSpend(spendInfo)
     expect(tx.networkFee).equals('10000')
     expect(tx.nativeAmount).equals('-20000')
+  })
+})
+
+/**
+ * What zcash-native 0.2.0 rejects with when it cannot plan a migration yet:
+ * the wallet error without its reason, wrapped on iOS.
+ */
+const PLAN_REFUSALS = {
+  android: 'Wallet error.',
+  ios: 'zcash_native.ZcashError.Internal(message: "Wallet error.")'
+}
+
+describe('ZcashEngine not-yet-spendable SDK errors', function () {
+  it('maps a refused proposal to PendingFundsError', async function () {
+    const { log, infos } = makeRecordingLog()
+    const engine = await makeEngine(
+      {
+        proposeTransfer: async () => {
+          throw new Error('Sync incomplete: wallet is still scanning')
+        }
+      },
+      true,
+      log
+    )
+
+    const error = await rejection(engine.makeSpend(spendInfo))
+    expect(error.name).equals('PendingFundsError')
+    expect(error.message).equals('')
+    expect(infos).includes(
+      'Spend refused: not yet spendable: Sync incomplete: wallet is still scanning'
+    )
+  })
+
+  it('maps a refused max-spendable proposal to PendingFundsError', async function () {
+    const { log, infos } = makeRecordingLog()
+    const engine = await makeEngine(
+      {
+        proposeTransfer: async () => {
+          throw new Error('shard store checkpoint not found at height 1')
+        }
+      },
+      true,
+      log
+    )
+
+    const error = await rejection(engine.getMaxSpendable(spendInfo))
+    expect(error.name).equals('PendingFundsError')
+    expect(error.message).equals('')
+    expect(infos).includes(
+      'Spend refused: not yet spendable: shard store checkpoint not found at height 1'
+    )
+  })
+
+  it('still parses the fee from an insufficient-balance proposal', async function () {
+    const engine = await makeEngine(
+      {
+        proposeTransfer: async () => {
+          throw new Error(
+            'Insufficient balance (have 1000000, need 1010000 including fee)'
+          )
+        }
+      },
+      true
+    )
+
+    expect(await engine.getMaxSpendable(spendInfo)).equals('990000')
+  })
+
+  it('leaves other proposal errors unchanged', async function () {
+    const { log, infos } = makeRecordingLog()
+    const engine = await makeEngine(
+      {
+        proposeTransfer: async () => {
+          throw new Error('Invalid address')
+        }
+      },
+      true,
+      log
+    )
+
+    const error = await rejection(engine.makeSpend(spendInfo))
+    expect(error.name).equals('Error')
+    expect(error.message).equals('Invalid address')
+    expect(infos.some(line => line.startsWith('Spend refused'))).equals(false)
+  })
+
+  it('logs a refusal the SDK reports as a non-Error value', async function () {
+    const { log, infos } = makeRecordingLog()
+    const engine = await makeEngine(
+      {
+        proposeTransfer: async () =>
+          // The SDK rejects with a bare string here, so the test does too:
+          // eslint-disable-next-line prefer-promise-reject-errors
+          await Promise.reject('No sync data')
+      },
+      true,
+      log
+    )
+
+    const error = await rejection(engine.makeSpend(spendInfo))
+    expect(error.name).equals('PendingFundsError')
+    expect(infos).includes('Spend refused: not yet spendable: No sync data')
+  })
+
+  it('maps a refused signature to PendingFundsError', async function () {
+    const engine = await makeEngine(
+      {
+        createTransfer: async () => ({ errorMessage: 'No sync data' })
+      },
+      true
+    )
+    const tx = {
+      otherParams: { proposalBase64: proposal.proposalBase64 }
+    } as unknown as EdgeTransaction
+
+    const error = await rejection(engine.signTx(tx, privateKeys))
+    expect(error.name).equals('PendingFundsError')
+    expect(error.message).equals('')
+  })
+
+  it('maps a refused payment URI proposal to PendingFundsError', async function () {
+    const engine = await makeEngine(
+      {
+        proposeFulfillingPaymentURI: async () => {
+          throw new Error('Must scan blocks first')
+        }
+      },
+      true
+    )
+
+    const error = await rejection(
+      engine.makeSpend({
+        ...spendInfo,
+        otherParams: { zip321Uri: `zcash:${ADDRESS}?amount=0.0001` }
+      })
+    )
+    expect(error.name).equals('PendingFundsError')
+    expect(error.message).equals('')
+  })
+
+  it('leaves a bare wallet error on an ordinary spend unchanged', async function () {
+    const engine = await makeEngine(
+      {
+        proposeTransfer: async () => {
+          throw new Error(PLAN_REFUSALS.android)
+        }
+      },
+      true
+    )
+
+    const error = await rejection(engine.makeSpend(spendInfo))
+    expect(error.name).equals('Error')
+    expect(error.message).equals(PLAN_REFUSALS.android)
+  })
+
+  for (const [platform, refusal] of Object.entries(PLAN_REFUSALS)) {
+    it(`maps a refused migration proposal to PendingFundsError (${platform})`, async function () {
+      const engine = await makeEngine(
+        {
+          proposeOrchardToIronwoodMigration: async () => {
+            throw new Error(refusal)
+          }
+        },
+        true
+      )
+
+      for (const promise of [
+        engine.getMaxSpendable(migrationSpendInfo),
+        engine.makeSpend(migrationSpendInfo)
+      ]) {
+        const error = await rejection(promise)
+        expect(error.name).equals('PendingFundsError')
+        expect(error.message).equals('')
+      }
+    })
+
+    it(`maps a refused migration broadcast to PendingFundsError (${platform})`, async function () {
+      const { log, infos, warnings } = makeRecordingLog()
+      const engine = await makeEngine(
+        { createTransfer: async () => ({ errorMessage: refusal }) },
+        true,
+        log
+      )
+
+      const error = await rejection(
+        engine.broadcastTx(migrationTx, { privateKeys })
+      )
+      expect(error.name).equals('PendingFundsError')
+      // Waiting is all it needs, so it is no warning:
+      expect(infos).includes(`Spend refused: not yet spendable: ${refusal}`)
+      expect(warnings.filter(line => line.includes('broadcastTx'))).deep.equals(
+        []
+      )
+    })
+  }
+
+  it('maps a migration refusal that names its reason to PendingFundsError', async function () {
+    const engine = await makeEngine(
+      {
+        createTransfer: async () => ({
+          errorMessage:
+            'Wallet error.: shard store checkpoint not found at height 1'
+        })
+      },
+      true
+    )
+
+    const error = await rejection(
+      engine.broadcastTx(migrationTx, { privateKeys })
+    )
+    expect(error.name).equals('PendingFundsError')
+  })
+
+  it('leaves other migration errors unchanged', async function () {
+    const message = 'Wallet error.: Failed to scan transaction'
+    const engine = await makeEngine(
+      { createTransfer: async () => ({ errorMessage: message }) },
+      true
+    )
+
+    const error = await rejection(
+      engine.broadcastTx(migrationTx, { privateKeys })
+    )
+    expect(error.name).equals('Error')
+    expect(error.message).equals(message)
   })
 })
