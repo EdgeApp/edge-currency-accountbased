@@ -38,7 +38,12 @@ export interface EthereumInitOptions {
   drpcApiKey?: string
   /** For Etherscan v2 API */
   etherscanApiKey?: string | string[]
-  /** For bespoke scan APIs unsupported by Etherscan v2 API (e.g. fantomscan) */
+  /**
+   * No scan server receives this key. Each key goes only to the host that
+   * issued it (`etherscanApiKey` to Etherscan, `blockscoutApiKey` to
+   * Blockscout's hosted API), and every other scan server is asked without
+   * one. Still accepted so existing app configs keep validating.
+   */
   evmScanApiKey?: string | string[]
   gasStationApiKey?: string
   infuraProjectId?: string

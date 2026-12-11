@@ -21,6 +21,7 @@ import {
 } from 'edge-core-js/types'
 import { ethers } from 'ethers'
 import { base16 } from 'rfc4648'
+import parse from 'url-parse'
 
 import { asyncWaterfall } from './promiseUtils'
 
@@ -249,12 +250,42 @@ export function makeEngineFetch(
 ): EdgeFetchFunction {
   return async (input, init) => {
     const initOverload = getInitOverload()
-    return await io.fetch(input, {
-      ...initOverload,
-      ...init,
-      corsBypass: 'auto'
-    })
+    try {
+      return await io.fetch(input, {
+        ...initOverload,
+        ...init,
+        corsBypass: 'auto'
+      })
+    } catch (error: unknown) {
+      // Platform fetch errors quote the URL, which can carry an API key:
+      throw typeof input === 'string' ? redactUrls(error, [input]) : error
+    }
   }
+}
+
+/**
+ * Names each of `urls` by its hostname in an error's message, so a URL
+ * carrying an API key never reaches a log or a thrown error.
+ * Returns a new Error with only the original `name` and the clean message
+ * when the message or stack quoted a URL, since libraries such as ethers
+ * also copy the URL onto other properties. Otherwise returns `error` as is.
+ */
+export function redactUrls(error: unknown, urls: string[]): unknown {
+  if (!(error instanceof Error)) return error
+  const text = `${error.message}\n${error.stack ?? ''}`
+  const quoted = urls
+    .filter(url => url !== '' && text.includes(url))
+    // Longest first, so a URL that extends another is replaced whole:
+    .sort((a, b) => b.length - a.length)
+  if (quoted.length === 0) return error
+
+  let message = error.message
+  for (const url of quoted) {
+    message = message.split(url).join(parse(url).hostname)
+  }
+  const out = new Error(message)
+  out.name = error.name
+  return out
 }
 
 export function safeErrorMessage(e?: Error): string {
