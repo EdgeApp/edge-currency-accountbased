@@ -184,7 +184,11 @@ export const fetchFeesFromRpc = async (
   const rpcGasResponse = asMaybe(asRpcResultString)(json)
 
   if (rpcGasResponse == null) {
-    throw new Error(`fetchFeesFromRpc ${server} returned invalid json: ${json}`)
+    throw new Error(
+      `fetchFeesFromRpc ${
+        parse(server).hostname
+      } returned invalid json: ${JSON.stringify(json)}`
+    )
   }
 
   const { result } = rpcGasResponse
