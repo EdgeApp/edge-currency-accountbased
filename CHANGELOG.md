@@ -3,6 +3,8 @@
 ## Unreleased
 
 - changed: (Cardano) Remove Blockfrost from transaction broadcasts, since the service is shutting down
+- fixed: (EVM) Send each block explorer API key only to the explorer that issued it
+- fixed: (EVM) Keep RPC API keys out of logs and error messages
 
 ## 4.108.0 (2026-11-25)
 

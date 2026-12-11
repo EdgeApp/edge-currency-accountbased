@@ -1,6 +1,7 @@
 import { add, div, mul } from 'biggystring'
 import { asArray, asMaybe, asObject, asString } from 'cleaners'
 import { EdgeFetchFunction, EdgeLog } from 'edge-core-js/types'
+import parse from 'url-parse'
 
 import { asyncWaterfall } from '../../common/promiseUtils'
 import { hexToDecimal, pickRandom } from '../../common/utils'
@@ -74,7 +75,9 @@ export async function callEthFeeHistory(
 
   if (rpcResponse == null) {
     throw new Error(
-      `eth_feeHistory ${server} returned invalid json: ${JSON.stringify(json)}`
+      `eth_feeHistory ${
+        parse(server).hostname
+      } returned invalid json: ${JSON.stringify(json)}`
     )
   }
 

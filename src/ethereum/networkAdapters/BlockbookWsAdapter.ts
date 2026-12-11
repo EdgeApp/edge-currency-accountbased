@@ -1,5 +1,6 @@
 import { asBoolean, asJSON, asMaybe, asObject, asString } from 'cleaners'
 import WebSocket from 'isomorphic-ws'
+import parse from 'url-parse'
 
 import { makePeriodicTask, PeriodicTask } from '../../common/periodicTask'
 import { pickRandomOne } from '../../common/utils'
@@ -133,8 +134,9 @@ export class BlockbookWsAdapter extends NetworkAdapter<BlockbookWsAdapterConfig>
       })
 
       // Connection error:
-      ws.addEventListener('error', error => {
-        console.warn(`WebSocket error`, error)
+      ws.addEventListener('error', () => {
+        // The error event can quote the keyed WebSocket URL:
+        console.warn(`WebSocket error on ${parse(wsUrl).hostname}`)
       })
 
       // Connection message:
