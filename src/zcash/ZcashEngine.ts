@@ -1,4 +1,5 @@
 import { add, eq, gt, gte, max, mul, sub } from 'biggystring'
+import { asMaybe } from 'cleaners'
 import {
   EdgeAddress,
   EdgeCurrencyEngine,
@@ -24,7 +25,7 @@ import type {
 
 import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
-import { cleanTxLogs, getOtherParams } from '../common/utils'
+import { cleanTxLogs, getOtherParams, matchJson } from '../common/utils'
 import type { ZcashIo, ZcashSynchronizer } from './zcashIo'
 import { isIronwoodMigrationSpend, mapMigrationStatus } from './zcashMigration'
 import { makeZcashSyncTracker, ZcashSyncTracker } from './ZcashSyncTracker'
@@ -32,14 +33,22 @@ import { ZcashTools } from './ZcashTools'
 import {
   asSafeZcashWalletInfo,
   asZcashPrivateKeys,
+  asZcashUserSettings,
   asZcashWalletOtherData,
   SafeZcashWalletInfo,
   ZcashBalances,
   ZcashMigrationStatus,
   ZcashNetworkInfo,
+  ZcashUserSettings,
   ZcashWalletOtherData
 } from './zcashTypes'
-import { computeAvailableZatoshi } from './zcashUtils'
+import {
+  computeAvailableZatoshi,
+  describeLightwalletdPick,
+  describeLightwalletdServer,
+  pickLightwalletdServer,
+  synchronizerRetryDelay
+} from './zcashUtils'
 
 export class ZcashEngine extends CurrencyEngine<
   ZcashTools,
@@ -48,6 +57,7 @@ export class ZcashEngine extends CurrencyEngine<
 > {
   pluginId: string
   networkInfo: ZcashNetworkInfo
+  currentSettings: ZcashUserSettings
   otherData!: ZcashWalletOtherData
   synchronizerStatus!: StatusEvent['name']
   availableZatoshi!: string
@@ -58,8 +68,54 @@ export class ZcashEngine extends CurrencyEngine<
   // Synchronizer management
   stopSyncing?: (value: number | PromiseLike<number>) => void
   synchronizer?: ZcashSynchronizer
-  synchronizerPromise: Promise<ZcashSynchronizer>
-  synchronizerResolver!: (synchronizer: ZcashSynchronizer) => void
+  /**
+   * What callers await for the synchronizer. Pending until syncNetwork
+   * builds one; a rejected promise while the chosen server is invalid or
+   * failed to start, so callers fail with that error instead of waiting.
+   */
+  synchronizerPromise!: Promise<ZcashSynchronizer>
+  /**
+   * Settles the pending promise callers took before the synchronizer was
+   * built: with the synchronizer, or with the error of an invalid entry or a
+   * failed start. killEngine forwards it to the next pending promise, so
+   * callers still waiting get the synchronizer built after the restart.
+   */
+  synchronizerResolver!: (
+    synchronizer: ZcashSynchronizer | PromiseLike<ZcashSynchronizer>
+  ) => void
+
+  /**
+   * Whether `synchronizerPromise` holds an invalid entry's or a failed
+   * start's error rather than a pending promise.
+   */
+  private synchronizerFailed = false
+
+  /**
+   * Bumped by every killEngine, and by a resync that lands during a start.
+   * A syncNetwork call that awaited across either sees a different value and
+   * backs out, so it never keeps a synchronizer built for the old server or
+   * wallet file, or parks where nothing releases it.
+   */
+  private synchronizerGeneration = 0
+  /**
+   * Settles once the synchronizer start in flight is installed, has failed,
+   * or is discarded and stopped. zcash-native keys clients by wallet alias,
+   * and a discard's stop removes whatever client holds the alias, so a start
+   * must not overlap one that a restart will discard.
+   */
+  private synchronizerStarting?: Promise<void>
+  /**
+   * Consecutive backoff steps (failed starts and invalid-entry checks) since
+   * the last killEngine.
+   */
+  private synchronizerStartFailures = 0
+  /**
+   * Runs settings changes and resyncs one at a time. A resync stops the
+   * engine without stopping the synchronizer, so a settings change landing
+   * in that window would read the engine as off and skip the restart onto
+   * the new server.
+   */
+  private restartQueue: Promise<void> = Promise.resolve()
   /**
    * True for the span of `resyncBlockchain`, from before it tears the engine
    * down until the rewind has happened. While set, progress reports describe
@@ -94,12 +150,11 @@ export class ZcashEngine extends CurrencyEngine<
   ) {
     super(env, tools, walletInfo, opts, makeZcashSyncTracker)
     const { networkInfo } = env
+    this.currentSettings = asZcashUserSettings(opts.userSettings ?? {})
     this.pluginId = this.currencyInfo.pluginId
     this.networkInfo = networkInfo
     this.makeSynchronizer = makeSynchronizer
-    this.synchronizerPromise = new Promise<ZcashSynchronizer>(resolve => {
-      this.synchronizerResolver = resolve
-    })
+    this.pendSynchronizerCallers()
     this.balances = {
       transparentAvailableZatoshi: '0',
       transparentTotalZatoshi: '0',
@@ -385,25 +440,117 @@ export class ZcashEngine extends CurrencyEngine<
     )
 
     if (this.synchronizer == null) {
-      const { rpcNode } = this.networkInfo
+      // A sync task left behind by a pause can still be starting one; core
+      // gives the resumed wallet a new task that calls in at once:
+      if (this.synchronizerStarting != null) {
+        this.log.warn('Waiting for the synchronizer start already running')
+        await this.synchronizerStarting
+        return 0
+      }
 
-      // Replace this.synchronizerPromise with a fresh promise. The old promise might have already been resolved
-      this.synchronizerPromise = this.makeSynchronizer({
+      const { server } = pickLightwalletdServer(
+        this.networkInfo.rpcNode,
+        this.currentSettings
+      )
+      // A custom server the user chose never falls back to the default, so
+      // an invalid entry waits for a settings change (killEngine ends the
+      // wait), logging once per backoff step. The entry stays out of the
+      // message because it can hold credentials:
+      if (server == null) {
+        const message =
+          'The first custom lightwalletd server is not a valid URL'
+        this.failSynchronizerCallers(new Error(message))
+        const delay = synchronizerRetryDelay(++this.synchronizerStartFailures)
+        this.log.error(
+          `${message}; not syncing until it is fixed; retrying in ${
+            delay / 1000
+          } s`
+        )
+        return await this.waitBeforeRetry(delay)
+      }
+      const serverUrl = describeLightwalletdServer(server)
+      this.log.warn(`Synchronizer server: ${serverUrl}`)
+
+      // Callers arriving while this start runs wait for it, not for the
+      // last attempt's error:
+      if (this.synchronizerFailed) this.pendSynchronizerCallers()
+
+      // Taken before the start awaits, so a restart during them shows up:
+      const generation = this.synchronizerGeneration
+      // Kept local: callers get the synchronizer only once the generation
+      // check below passes, never one that check then discards:
+      const starting = this.makeSynchronizer({
         mnemonicSeed: zcashPrivateKeys.mnemonic,
         birthdayHeight: zcashPrivateKeys.birthdayHeight,
         alias: base16.stringify(base64.parse(this.walletId)),
         newWallet: !this.otherData.isSdkInitializedOnDisk,
-        ...rpcNode
+        ...server
       })
-      this.synchronizer = await this.synchronizerPromise
-      // People might be waiting on the old promise, so resolve that
-      this.synchronizerResolver(this.synchronizer)
+      let endStart = (): void => {}
+      this.synchronizerStarting = new Promise<void>(resolve => {
+        endStart = resolve
+      })
+      const finishStart = (): void => {
+        this.synchronizerStarting = undefined
+        endStart()
+      }
+      let synchronizer: ZcashSynchronizer
+      try {
+        synchronizer = await starting
+      } catch (error: unknown) {
+        finishStart()
+        const message = `Synchronizer start failed on ${serverUrl}: ${String(
+          error
+        )}`
+        // A restart already chose the server for the next attempt:
+        if (generation !== this.synchronizerGeneration) {
+          this.log.warn(message)
+          return 1000
+        }
+
+        this.failSynchronizerCallers(error)
+        // An unreachable server fails every start, so wait longer each time
+        // rather than retrying at the sync task's pace:
+        const delay = synchronizerRetryDelay(++this.synchronizerStartFailures)
+        this.log.warn(`${message}; retrying in ${delay / 1000} s`)
+        return await this.waitBeforeRetry(delay)
+      }
+
+      // A restart while the synchronizer was starting means it may use a
+      // server the settings no longer choose. Drop it and let the sync task
+      // call back in to build one for the current settings:
+      if (generation !== this.synchronizerGeneration) {
+        this.log.warn(
+          `Discarding synchronizer for ${serverUrl}; the engine restarted while it started`
+        )
+        await synchronizer.stop().catch((error: unknown) => {
+          this.log.error(`Synchronizer stop failed: ${String(error)}`)
+        })
+        finishStart()
+        return 1000
+      }
+
+      this.synchronizer = synchronizer
+      finishStart()
+      // This start installed a pending promise if the last one failed, so
+      // every caller is waiting on the one this resolves:
+      this.synchronizerResolver(synchronizer)
       this.initData()
       this.initSubscriptions()
-      await this.synchronizer.subscribe()
+      await synchronizer.subscribe()
+
+      // killEngine stops (or is stopping) this synchronizer, but could not
+      // release this call because it had not parked yet:
+      if (generation !== this.synchronizerGeneration) {
+        this.log.warn(
+          'Synchronizer restarted during subscribe; returning to the sync task'
+        )
+        return 1000
+      }
     }
 
     if (this.synchronizer != null && this.autoshielding.createAutoshieldTx) {
+      const generation = this.synchronizerGeneration
       return await new Promise(resolve => {
         this.log.warn('Autoshield transaction broadcasting...')
         this.synchronizer
@@ -421,7 +568,10 @@ export class ZcashEngine extends CurrencyEngine<
             this.log.error('Autoshield failed: ', e)
           })
           .finally(() => {
-            this.stopSyncing = resolve
+            // A restart while shielding found nothing to release, so return
+            // to the sync task rather than park with no synchronizer:
+            if (generation !== this.synchronizerGeneration) resolve(1000)
+            else this.stopSyncing = resolve
           })
       })
     }
@@ -431,14 +581,91 @@ export class ZcashEngine extends CurrencyEngine<
     })
   }
 
-  async killEngine(): Promise<void> {
+  /**
+   * Fails every caller awaiting the synchronizer with `error`: those already
+   * waiting on the pending promise, and later ones until a synchronizer
+   * starts or the engine restarts.
+   */
+  private failSynchronizerCallers(error: unknown): void {
+    const failed = Promise.reject(error)
+    // Callers that await it see the error; nobody else needs to:
+    failed.catch(() => {})
+    // A later resolve, from a start that succeeds, is a no-op:
+    this.synchronizerResolver(failed)
+    this.synchronizerPromise = failed
+    this.synchronizerFailed = true
+  }
+
+  /**
+   * Installs a fresh pending `synchronizerPromise` for callers to wait on,
+   * returning the resolver of the one it replaces.
+   */
+  private pendSynchronizerCallers(): (
+    synchronizer: ZcashSynchronizer | PromiseLike<ZcashSynchronizer>
+  ) => void {
+    const previousResolver = this.synchronizerResolver
     this.synchronizerPromise = new Promise<ZcashSynchronizer>(resolve => {
       this.synchronizerResolver = resolve
     })
+    // It rejects when an invalid entry or a failed start settles it, often
+    // with nobody waiting. Callers that await it still see the error:
+    this.synchronizerPromise.catch(() => {})
+    this.synchronizerFailed = false
+    return previousResolver
+  }
+
+  /**
+   * Runs `task` after every earlier settings change or resync has finished,
+   * surfacing its error to this caller only.
+   */
+  private async runRestartQueued(task: () => Promise<void>): Promise<void> {
+    const run = this.restartQueue.then(task)
+    this.restartQueue = run.catch(() => {})
+    await run
+  }
+
+  /**
+   * Parks the sync task for `delay` ms, or until a restart releases it, so a
+   * restart onto another server tries that server at once. The timer
+   * resolves with 0 so the sync task retries right away, where a restart
+   * releases with the usual 1000.
+   */
+  private async waitBeforeRetry(delay: number): Promise<number> {
+    return await new Promise(resolve => {
+      const release = (value: number | PromiseLike<number>): void => {
+        clearTimeout(timer)
+        if (this.stopSyncing === release) this.stopSyncing = undefined
+        resolve(value)
+      }
+      const timer = setTimeout(() => release(0), delay)
+      this.stopSyncing = release
+    })
+  }
+
+  /**
+   * Has a syncNetwork call still awaiting a start discard what it builds.
+   * Callers still waiting from before get the next synchronizer rather than
+   * a promise nothing will settle.
+   */
+  private bumpSynchronizerGeneration(): void {
+    this.synchronizerGeneration++
+    const forwardWaiters = this.pendSynchronizerCallers()
+    forwardWaiters(this.synchronizerPromise)
+  }
+
+  async killEngine(): Promise<void> {
+    this.bumpSynchronizerGeneration()
+    this.synchronizerStartFailures = 0
     await super.killEngine()
     await this.restartSyncNetwork()
-    await this.synchronizer?.stop()
+    // A failed stop still drops the synchronizer, so a server change can go
+    // on to start the next one instead of leaving the engine stopped:
+    await this.synchronizer?.stop().catch((error: unknown) => {
+      this.log.error(`Synchronizer stop failed: ${String(error)}`)
+    })
     this.synchronizer = undefined
+    // The stopped synchronizer's last status no longer describes the wallet:
+    this.synchronizerStatus = 'DISCONNECTED'
   }
 
   async restartSyncNetwork(): Promise<void> {
@@ -448,39 +675,103 @@ export class ZcashEngine extends CurrencyEngine<
     }
   }
 
+  async changeUserSettings(userSettings: JsonObject): Promise<void> {
+    const newSettings = asMaybe(asZcashUserSettings)(userSettings)
+    if (newSettings == null) return
+
+    // Compare inside the queue, against the settings the previous change
+    // left behind, so quick on/off/on toggles each take effect:
+    await this.runRestartQueued(async () => {
+      const { rpcNode } = this.networkInfo
+      const oldPick = pickLightwalletdServer(rpcNode, this.currentSettings)
+      const newPick = pickLightwalletdServer(rpcNode, newSettings)
+      this.currentSettings = newSettings
+      if (matchJson(oldPick, newPick) || !this.engineOn) return
+
+      this.log.warn(
+        `Lightwalletd server changed (${describeLightwalletdPick(
+          oldPick
+        )} -> ${describeLightwalletdPick(newPick)}); restarting`
+      )
+      // Read the generation this run's own killEngine sets, so a kill from
+      // core (pause, logout) landing during the await is not undone:
+      const killing = this.killEngine()
+      const generation = this.synchronizerGeneration
+      await killing
+      if (generation !== this.synchronizerGeneration) {
+        this.log.warn('Engine stopped during the server change; not restarting')
+        return
+      }
+      await this.startEngine()
+    })
+  }
+
   async clearBlockchainCache(): Promise<void> {
     await super.clearBlockchainCache()
   }
 
   async resyncBlockchain(): Promise<void> {
-    // Ignore progress reports until the rewind has actually happened. The
-    // synchronizer is deliberately left running across a resync and every call
-    // below awaits, so anything it reports in the meantime describes the wallet
-    // this resync is discarding (see initSubscriptions). The window is bounded
-    // by this method rather than by the reports themselves: a stale report is
-    // indistinguishable from a fresh one - a wallet that was still syncing when
-    // the resync was requested emits sub-100 progress that looks exactly like
-    // early rescan progress - and a status transition cannot bound it either,
-    // since iOS suppresses the synchronizer's post-rescan SYNCED entirely.
-    this.rescanSettling = true
-    try {
-      // Don't bother stopping and restarting the synchronizer for a resync
-      await super.killEngine()
-      await this.clearBlockchainCache()
-      await this.startEngine()
-      try {
-        await this.synchronizer?.rescan()
-      } catch (e: any) {
-        this.warn('resyncBlockchain failed: ', e)
+    // Taken before the wait, so a killEngine while this waits shows up:
+    const generation = this.synchronizerGeneration
+    // Queued so a settings change waits for the resync to bring the engine
+    // back up, then restarts it onto the new server:
+    await this.runRestartQueued(async () => {
+      if (!this.engineOn) {
+        // A pause or logout from core while this waited behind a restart has
+        // stopped the engine, and starting it again would undo that:
+        if (generation !== this.synchronizerGeneration) {
+          this.log.warn(
+            'Engine stopped before the resync ran; clearing the cache without starting it'
+          )
+        }
+        // Clearing the cache marks the SDK uninitialized, so the next start
+        // rebuilds the wallet from the seed, which is the rewind:
+        await this.clearBlockchainCache()
+        return
       }
-    } finally {
-      // Unconditionally, including the paths that never reach the rewind: a
-      // throw from the calls above, or no synchronizer to rescan. Leaving this
-      // armed would swallow every report for the rest of the session.
-      this.rescanSettling = false
-    }
-    this.initData()
-    this.synchronizerStatus = 'SYNCING'
+
+      // Ignore progress reports until the rewind has actually happened. The
+      // synchronizer is deliberately left running across a resync and every call
+      // below awaits, so anything it reports in the meantime describes the wallet
+      // this resync is discarding (see initSubscriptions). The window is bounded
+      // by this method rather than by the reports themselves: a stale report is
+      // indistinguishable from a fresh one - a wallet that was still syncing when
+      // the resync was requested emits sub-100 progress that looks exactly like
+      // early rescan progress - and a status transition cannot bound it either,
+      // since iOS suppresses the synchronizer's post-rescan SYNCED entirely.
+      this.rescanSettling = true
+      let synchronizer: ZcashSynchronizer | undefined
+      try {
+        // A start still in flight opened the wallet file this resync
+        // discards. Have it stopped rather than installed, so the next start
+        // reads the cleared cache and rebuilds from the seed:
+        if (this.synchronizerStarting != null) this.bumpSynchronizerGeneration()
+        // Don't bother stopping and restarting the synchronizer for a resync
+        await super.killEngine()
+        await this.clearBlockchainCache()
+        await this.startEngine()
+        synchronizer = this.synchronizer
+        try {
+          await synchronizer?.rescan()
+        } catch (e: any) {
+          this.warn('resyncBlockchain failed: ', e)
+        }
+      } finally {
+        // Unconditionally, including the paths that never reach the rewind: a
+        // throw from the calls above, or no synchronizer to rescan. Leaving this
+        // armed would swallow every report for the rest of the session.
+        this.rescanSettling = false
+      }
+      // With no synchronizer to rescan (an invalid custom entry, a server
+      // that failed to start, or a start this resync discarded), the cleared
+      // cache leaves the SDK marked uninitialized, so the next synchronizer
+      // syncNetwork builds starts the wallet over from the seed. Marking it
+      // initialized here would have that synchronizer open the old wallet
+      // file without a rewind:
+      if (synchronizer == null) return
+      this.initData()
+      this.synchronizerStatus = 'SYNCING'
+    })
   }
 
   async getMaxSpendable(edgeSpendInfo: EdgeSpendInfo): Promise<string> {

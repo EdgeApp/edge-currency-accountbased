@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- added: (Zcash) Custom lightwalletd server setting for wallet sync; when enabled, wallets sync through the first custom server
 - changed: (Zcash) Stop offering a Sapling receive address, since NU8 (ZIP 219) closes the Sapling pool to deposits from other pools
 
 ## 4.110.0 (2026-12-15)
