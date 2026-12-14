@@ -2,15 +2,8 @@ import { assert } from 'chai'
 import { describe, it } from 'mocha'
 import fetch from 'node-fetch'
 
-import {
-  fetchFeesFromEvmScan,
-  fetchFeesFromInfoServer
-} from '../../src/ethereum/fees/feeProviders'
-import {
-  currencyInfo as ftmCurrencyInfo,
-  networkInfo as ftmNetworkInfo
-} from '../../src/ethereum/info/fantomInfo'
-import { fakeLog } from '../fake/fakeLog'
+import { fetchFeesFromInfoServer } from '../../src/ethereum/fees/feeProviders'
+import { currencyInfo as ftmCurrencyInfo } from '../../src/ethereum/info/fantomInfo'
 
 // TODO: Loop for all plugins
 describe(`FTM Network Fees`, function () {
@@ -23,24 +16,6 @@ describe(`FTM Network Fees`, function () {
     // Info server should provide gas limit as well
     assert.equal(fees.default.gasLimit?.regularTransaction, '21000')
     assert.equal(fees.default.gasLimit?.tokenTransaction, '300000')
-  })
-
-  it.skip('EvmScan Fees', async function () {
-    this.timeout(5000)
-    const fees = await fetchFeesFromEvmScan(
-      fetch,
-      ftmCurrencyInfo,
-      {
-        evmScanApiKey: [
-          'EG16P5AF5FNJ3XR8ICP3UAYHT68G53TAKU',
-          '63YA67UBCWPG6SEREC9GNRRR31SDPGSQY9',
-          'D925MHYVPJH3ZBSJKES5EFC876FFMW3ZHX'
-        ]
-      },
-      fakeLog,
-      ftmNetworkInfo
-    )
-    validateGasPrices(fees)
   })
 })
 

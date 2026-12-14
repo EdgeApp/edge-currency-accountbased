@@ -1,3 +1,5 @@
+import parse from 'url-parse'
+
 /**
  * The hostname of Blockscout's hosted API, which indexes many chains behind
  * one origin and bills per API key. Every other Blockscout is an instance
@@ -25,11 +27,38 @@ export function makeEvmScanUrl(
 ): string {
   const query = cmd.startsWith('?') ? cmd.replace('?', '&') : cmd
 
-  if (server.includes('etherscan.io')) {
+  if (isEtherscanHost(server)) {
     return `${server}/v2/api?chainid=${chainId}${query}`
   }
-  if (server.includes(BLOCKSCOUT_PRO_HOST)) {
+  if (isBlockscoutProHost(server)) {
     return `${server}/v2/api?chain_id=${chainId}${query}`
   }
   return `${server}/api${cmd}`
+}
+
+/**
+ * True when `server` is Etherscan itself (`etherscan.io` or one of its
+ * subdomains), the only host that issued `etherscanApiKey`. The match is on
+ * the parsed hostname, so a lookalike such as `etherscan.io.example.com`
+ * does not count.
+ */
+export function isEtherscanHost(server: string): boolean {
+  const hostname = getServerHostname(server)
+  return hostname === 'etherscan.io' || hostname.endsWith('.etherscan.io')
+}
+
+/**
+ * True when `server` is Blockscout's hosted API, the only host that issued
+ * `blockscoutApiKey`. A self-hosted Blockscout instance does not count.
+ */
+export function isBlockscoutProHost(server: string): boolean {
+  return getServerHostname(server) === BLOCKSCOUT_PRO_HOST
+}
+
+/**
+ * The hostname of a configured server. A `cors-` prefix (the marker that
+ * routes a request through `engineFetch`) is not part of the URL.
+ */
+function getServerHostname(server: string): string {
+  return parse(server.replace(/^cors-/, '')).hostname.toLowerCase()
 }

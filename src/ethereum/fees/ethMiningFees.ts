@@ -6,7 +6,7 @@ import { ethers } from 'ethers'
 import { base16 } from 'rfc4648'
 
 import { asyncWaterfall } from '../../common/promiseUtils'
-import { decimalToHex, normalizeAddress } from '../../common/utils'
+import { decimalToHex, normalizeAddress, redactUrls } from '../../common/utils'
 import NODE_INTERFACE_ABI from '../abi/NODE_INTERFACE_ABI.json'
 import {
   asMaybeEvmOverrideGasLimitLocation,
@@ -381,11 +381,14 @@ export const calcArbitrumRollupFees = async (params: {
     }
   }
 
-  const out = await asyncWaterfall(
-    rpcServers.map(rpcUrl => async () => await getFee(rpcUrl))
-  )
-
-  return out
+  try {
+    return await asyncWaterfall(
+      rpcServers.map(rpcUrl => async () => await getFee(rpcUrl))
+    )
+  } catch (error: unknown) {
+    // ethers quotes the keyed server URL in its errors:
+    throw redactUrls(error, rpcServers)
+  }
 }
 
 /**

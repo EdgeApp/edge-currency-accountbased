@@ -22,6 +22,7 @@ describe('Arbitrum L1 gas', function () {
   let l1Gas = '10'
   let reads = 0
   let rpcIsDown = false
+  let callIsDown = false
 
   const realNow = Date.now
   const advanceClock = (ms: number): void => {
@@ -41,6 +42,11 @@ describe('Arbitrum L1 gas', function () {
           return
         }
         const { id, method } = JSON.parse(body)
+        if (callIsDown && method === 'eth_call') {
+          response.writeHead(500)
+          response.end()
+          return
+        }
         let result = '0x1'
         if (method === 'eth_call') {
           reads++
@@ -69,6 +75,31 @@ describe('Arbitrum L1 gas', function () {
     l1Gas = '10'
     reads = 0
     rpcIsDown = false
+    callIsDown = false
+  })
+
+  describe('calcArbitrumRollupFees', function () {
+    it('keeps the key in a server URL out of its error', async function () {
+      // ethers quotes the URL of a server that answers with an HTTP error:
+      const keyedServer = `${rpcServers[0]}/SECRET-KEY-VALUE`
+      callIsDown = true
+
+      const error = await calcArbitrumRollupFees({
+        destinationAddress: TO,
+        nodeInterfaceAddress: NODE_INTERFACE,
+        rpcServers: [keyedServer],
+        txData: '0x'
+      }).then(
+        () => assert.fail('the fee read should fail'),
+        (error: unknown) => error
+      )
+
+      assert.instanceOf(error, Error)
+      const { message, stack = '' } = error
+      assert.include(message, '127.0.0.1')
+      assert.notInclude(message, 'SECRET-KEY-VALUE')
+      assert.notInclude(stack, 'SECRET-KEY-VALUE')
+    })
   })
 
   describe('makeArbitrumRollupFeeCache', function () {
