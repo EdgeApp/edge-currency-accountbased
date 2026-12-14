@@ -5,7 +5,7 @@
 | Status | Implemented |
 | Author | Jon Tzeng |
 | Reviewer | - |
-| Last updated | 2026-09-09 |
+| Last updated | 2026-12-14 |
 | Repos | [edge-currency-accountbased](https://github.com/EdgeApp/edge-currency-accountbased), [edge-react-gui](https://github.com/EdgeApp/edge-react-gui), [edge-exchange-plugins](https://github.com/EdgeApp/edge-exchange-plugins), [edge-rates-server](https://github.com/EdgeApp/edge-rates-server) |
 | Implementation | see the repo table in [4. Design overview](#4-design-overview) |
 | Supersedes | - |
@@ -36,13 +36,13 @@ File and branch references point at the `jon/robinhood-chain` branch in all four
 
 Edge has no wallet for Robinhood Chain, an [EVM](#evm) Layer 2 that Robinhood runs on the [Arbitrum Nitro](#arbitrum-nitro) stack with ETH as its gas token. A user holding ETH or bridged stablecoins there cannot hold, receive, or spend them from Edge.
 
-The chain differs from Edge's existing EVM plugins in two ways that decide the design. Its chain ID, 4663, is not one of the 64 chains Etherscan's V2 API serves, so the usual transaction-history source is unavailable. And its blocks arrive roughly every 96ms, which is 10 to 100 times faster than the chains whose block-count constants Edge copies between plugins.
+The chain differs from Edge's existing EVM plugins in two ways that decide the design. Etherscan's V2 API serves its chain ID, 4663, only on paid plans, and the plugin treats it as a fallback behind [Blockscout](#blockscout) rather than the usual first transaction-history source. And its blocks arrive roughly every 96ms, which is 10 to 100 times faster than the chains whose block-count constants Edge copies between plugins.
 
 ## 2. Prior art
 
 Two existing plugins are close relatives, and each is wrong in one respect.
 
-`arbitrumInfo.ts` is the same rollup family. Its fee path is the one this chain needs: an Arbitrum chain charges an L1 data component that a plain `eth_estimateGas` does not see, and the plugin recovers it by calling `gasEstimateL1Component` on the [NodeInterface](#nodeinterface) precompile. Its transaction history, though, comes from Etherscan and Arbiscan, neither of which covers chain 4663.
+`arbitrumInfo.ts` is the same rollup family. Its fee path is the one this chain needs: an Arbitrum chain charges an L1 data component that a plain `eth_estimateGas` does not see, and the plugin recovers it by calling `gasEstimateL1Component` on the [NodeInterface](#nodeinterface) precompile. Its transaction history, though, comes from Etherscan and Arbiscan. Arbiscan does not cover chain 4663, and Etherscan V2 covers it only for a key on a paid plan.
 
 `opbnbInfo.ts` is the most recent chain added and is the better template for the file's shape, but it sets `optimismRollup: true`, which routes fees through the [OP Stack](#op-stack) `GasPriceOracle` contract. That contract does not exist on an Arbitrum chain.
 
@@ -73,7 +73,7 @@ Non-goals:
 
 The plugin is a configuration file. Every behavior it needs already exists in the shared `EthereumEngine`, selected by the fields the config sets. The engine runs inside edge-core-js's plugin WebView, and the app reaches it through the plugin registration in [6. Detailed design: edge-react-gui](#6-detailed-design-edge-react-gui).
 
-Two network adapters back the plugin, and the order they are declared in is load-bearing. `EthereumNetwork.check()` runs an `asyncWaterfall` over the adapters that implement the method it wants, in declaration order. The RPC adapter is declared first because [Blockscout](#blockscout)'s API answers `Unknown module` to the `proxy` module that `EvmScanAdapter.fetchNonce` uses, so an evmscan-first order would fail every nonce lookup before falling through.
+Four network adapters back the plugin (Alchemy, RPC, [Blockscout](#blockscout), then Etherscan), and the order they are declared in decides which one answers each call. `EthereumNetwork.check()` runs an `asyncWaterfall` over the adapters that implement the method it wants, in declaration order. The RPC adapter is declared before the Blockscout and Etherscan entries because [Blockscout](#blockscout)'s API answers `Unknown module` to the `proxy` module that `EvmScanAdapter.fetchNonce` uses, so an evmscan-first order would fail every nonce lookup before falling through.
 
 ```mermaid
 sequenceDiagram
@@ -88,6 +88,7 @@ sequenceDiagram
   box External
     participant Chain as rpc.mainnet.chain.robinhood.com
     participant Scout as robinhoodchain.blockscout.com
+    participant Ether as api.etherscan.io
   end
 
   App->>Engine: create wallet (wallet:robinhood)
@@ -98,6 +99,11 @@ sequenceDiagram
   ScanNode->>Scout: /api?module=account&action=txlist
   Scout-->>ScanNode: rows, or HTTP 429
   Note over ScanNode: 429 raises RateLimitError,<br/>which retries with exponential backoff
+  opt Blockscout fails or is still working after 5 s
+    Engine->>ScanNode: fetchTxs(startBlock), Etherscan entry
+    ScanNode->>Ether: /v2/api?chainid=4663&module=account&action=txlist
+    Ether-->>ScanNode: rows with a paid key, otherwise 0 NOTOK
+  end
   Engine->>RpcNode: gasEstimateL1Component on NodeInterface
   RpcNode->>Chain: eth_call to 0x…C8
   Chain-->>RpcNode: gasEstimateForL1, baseFee
@@ -116,8 +122,8 @@ const networkInfo: EthereumNetworkInfo = {
   networkAdapterConfigs: [
     {
       // Keyed history source. Alchemy does not serve the `internal` category
-      // on this network, so ETH paid out to the wallet from inside a contract
-      // call is only seen while the Blockscout fallback below is answering.
+      // on this network; the `blockscout` and `evmscan` adapters below supply
+      // those rows, merged into every native-asset sync.
       type: 'alchemy',
       servers: ['https://robinhood-mainnet.g.alchemy.com/v2/{{alchemyApiKey}}']
     },
@@ -131,12 +137,20 @@ const networkInfo: EthereumNetworkInfo = {
       ethBalCheckerContract: '0x8950F12786CAE64F94a02733A260ca6FecDaeD7f'
     },
     {
-      // Etherscan V2 does not support chain 4663. The chain's public Blockscout
-      // instance (300 requests per minute per IP) supplies the internal
-      // transactions Alchemy lacks here, merged into every native-asset sync,
-      // and is the history fallback when Alchemy fails.
+      // Blockscout is the first internal-transaction source and the first
+      // history fallback; Etherscan, below, takes over when it fails.
       type: 'blockscout',
-      servers: ['https://robinhoodchain.blockscout.com']
+      servers: [
+        'https://api.blockscout.com',
+        'https://robinhoodchain.blockscout.com'
+      ]
+    },
+    {
+      // Etherscan V2 covers chain 4663 only on a paid plan; without any key
+      // the adapter leaves the history waterfalls.
+      type: 'evmscan',
+      servers: ['https://api.etherscan.io'],
+      internalTxsSource: true
     }
   ],
   uriNetworks: ['robinhood'],
@@ -166,7 +180,7 @@ const networkInfo: EthereumNetworkInfo = {
 
 ### History source
 
-`EthereumNetwork.check` runs the adapters that implement a method through `asyncWaterfall`: the first adapter starts alone, the next one starts when the current one fails or has not resolved within 5 seconds, and from then on the outstanding adapters race, with the first successful result winning the call and the loser's result discarded while its request runs to completion. `fetchInternalTxs` goes through the same `check`, so `mergeInternalTxs` has the same behavior. With `alchemy` listed first, transaction history and token balances come from Alchemy's `alchemy_getAssetTransfers` and `alchemy_getTokenBalances`, keyed by the plugin's `alchemyApiKey` init option, and the public [Blockscout](#blockscout) instance only wins those calls while Alchemy is failing or slower than the 5-second start delay. Internal transactions are the exception: `fetchInternalTxs` is its own adapter method, the `blockscout` adapter is the only one here that implements it, and `EthereumNetwork.acquireTxs` asks for it on every native-asset sync whose `fetchTxs` rows did not already carry internal transfers (the tuple's `includesInternal` flag), merging the rows with `mergeEdgeTransactions` before the engine sees them. The merge has to happen inside one pass because `addTransaction` replaces a known transaction whose amount changed, so the external and internal halves of one transaction must arrive as a single row. When `fetchInternalTxs` fails, the engine marks the pass `partial`: it applies only the rows it has never seen or still holds as unconfirmed, so an external-only row cannot overwrite a known transaction that already carries an internal half; it leaves `lastTransactionQueryHeight` where it was, so the same range is re-covered on the next pass; and it withholds the asset from the synced ids, so the wallet's history ratio does not move. That last part is why an outage of this chain's only internal-transaction source freezes every wallet's sync ratio rather than degrading quietly, and it is the intended reading: the history really is incomplete until the source answers. `test/ethereum/network/partialTxSync.test.ts` pins that contract. The Alchemy key reaches the plugin through `ROBINHOOD_INIT.alchemyApiKey` in the app's `env.json`; the `AlchemyAdapter` constructor drops a server whose placeholder has no init option, so a build without the key simply falls back to Blockscout.
+`EthereumNetwork.check` runs the adapters that implement a method through `asyncWaterfall`: the first adapter starts alone, the next one starts when the current one fails or has not resolved within 5 seconds, and from then on the outstanding adapters race, with the first successful result winning the call and the loser's result discarded while its request runs to completion. `fetchInternalTxs` goes through the same `check`, so `mergeInternalTxs` has the same behavior. With `alchemy` listed first, transaction history and token balances come from Alchemy's `alchemy_getAssetTransfers` and `alchemy_getTokenBalances`, keyed by the plugin's `alchemyApiKey` init option, and the public [Blockscout](#blockscout) instance only wins those calls while Alchemy is failing or slower than the 5-second start delay. Internal transactions are the exception: `fetchInternalTxs` is its own adapter method, implemented here by the `blockscout` adapter and by the `evmscan` adapter that opts in with `internalTxsSource`, tried in that order, and `EthereumNetwork.acquireTxs` asks for it on every native-asset sync whose `fetchTxs` rows did not already carry internal transfers (the tuple's `includesInternal` flag), merging the rows with `mergeEdgeTransactions` before the engine sees them. The merge has to happen inside one pass because `addTransaction` replaces a known transaction whose amount changed, so the external and internal halves of one transaction must arrive as a single row. When `fetchInternalTxs` fails, the engine marks the pass `partial`: it applies only the rows it has never seen or still holds as unconfirmed, so an external-only row cannot overwrite a known transaction that already carries an internal half; it leaves `lastTransactionQueryHeight` where it was, so the same range is re-covered on the next pass; and it withholds the asset from the synced ids, so the wallet's history ratio does not move. That last part is why an outage of both internal-transaction sources freezes every wallet's sync ratio rather than degrading quietly, and it is the intended reading: the history really is incomplete until a source answers. Until phase 10 Blockscout was the only one, and its outage alone froze the ratio. `test/ethereum/network/partialTxSync.test.ts` pins that contract. The Alchemy key reaches the plugin through `ROBINHOOD_INIT.alchemyApiKey` in the app's `env.json`; the `AlchemyAdapter` constructor drops a server whose placeholder has no init option, so a build without the key simply falls back to Blockscout.
 
 `AlchemyAdapter` lives in `src/ethereum/networkAdapters/AlchemyAdapter.ts` and is written for any network Alchemy serves. Asset transfers are value movements rather than transactions and carry no gas data, so the adapter completes the wallet's own spends with `eth_getTransactionByHash` and `eth_getTransactionReceipt` from the same endpoint, then folds the rows per transaction hash with the amount and fee conventions of `processEvmScanTransaction`. Native-asset queries ask for `external` and `internal` together; Alchemy rejects the `internal` category on this network (`-32602 The 'internal' category is not supported for this network`), so the adapter remembers the rejection per endpoint, re-queries with `external` alone, and leaves internal transfers to `fetchInternalTxs`. On a network where Alchemy does serve the category the same code returns them and marks the tuple `includesInternal`, and no Blockscout adapter is needed. A failed transaction moves no value, so a reverted send only shows up through Blockscout's `txlist` while Blockscout is winning the `fetchTxs` call.
 
@@ -176,13 +190,19 @@ The hosted API is the one that answers. It indexes many chains behind one origin
 
 The chain's own instance remains as a keyless fallback, but its budget is now 10 requests per window, reported as `x-ratelimit-limit: 10` and resetting roughly every 16 minutes (measured 2026-09-09), rather than the 300 per minute it allowed through phase 8. One wallet's sync exhausts that in a single pass, so it answers `{"message":"Too many requests. Increase limits now at https://dev.blockscout.com","result":null,"status":"0"}` to nearly everything after; `isEvmScanRateLimitResponse` classifies that as a `RateLimitError` so `serialServers` backs off. Cloudflare in front of that instance also answers a managed challenge page (HTTP 403, `cf-mitigated: challenge`) to every request that does not look like it came from a browser, from any IP: measured on 2026-09-03 from the build host and from a phone on mobile data, the app's CFNetwork and OkHttp agents got the challenge and a Chrome agent string got the JSON, while `eth.blockscout.com` answered every agent. By 2026-09-09 the agent string alone was challenged too, and the request had to carry the `sec-ch-ua` client hint naming the same browser. The adapter sends both on its requests, the same workaround `BlockbookAdapter` applies to Trezor's Blockbook servers. Passing the challenge is all that buys: the 10-per-window budget is what actually keeps this instance from serving a sync.
 
-`ethBalCheckerContract` points at an [eth-balance-checker](#eth-balance-checker) deployed to `0x8950F12786CAE64F94a02733A260ca6FecDaeD7f` in block 52107662 on 2026-09-01, byte-for-byte the runtime that Edge's other EVM plugins use at `0x7263…`. `RpcAdapter.fetchTokenBalances` is therefore defined and sits behind Alchemy's `alchemy_getTokenBalances` in the waterfall, so token balances stay batched even when Alchemy is unavailable.
+Etherscan V2 is the fourth adapter, a plain `evmscan` entry on Etherscan's API host that `makeEvmScanUrl` addresses as `/v2/api?chainid=4663`. Listed after Blockscout, it answers the history calls only when Blockscout fails or is still working after the waterfall's 5-second stagger. For internal transactions an `evmscan` adapter normally folds `txlistinternal` into `fetchTxs` and leaves `fetchInternalTxs` null, which would make Etherscan a source only while it is also winning `fetchTxs`. The entry therefore sets `internalTxsSource: true`, an opt-in `EvmScanAdapterConfig` field that gives the adapter the same `fetchInternalTxs` the `blockscout` adapter has. The fetch, the per-server rate-limit cooldown and the tuple builder live in `EvmScanAdapter`, and `BlockscoutAdapter` inherits them: both sources share one path. `asNetworkAdaptorConfig` carries the flag, which keeps it in an info-server override. Every other `evmscan` config leaves the flag unset and behaves as before.
+
+Etherscan serves chain 4663 only on a paid plan. A keyless request, and a free-tier key, get HTTP 200 with `{"status":"0","message":"NOTOK","result":"Free API access is not supported for this chain..."}`. That is not a rate-limit reply: `serialServers` fails once without backoff and the waterfall moves on. A build with no `etherscanApiKey` at all (unset, `''`, `[]`, or only blank entries, as `hasApiKey` in `src/common/utils.ts` reads it) would still send that request on every pass. The constructor of an opted-in adapter therefore warns and drops its `etherscan.io` servers, the only ones `getEvmScanApiKey` answers with that key, and when none remain it nulls every method it serves (`broadcast`, `fetchBlockheight`, `fetchNonce`, `fetchTokenBalance`, `fetchTxs` and `fetchInternalTxs`), the same shape as the keyless Blockscout drop above. A server on another host stays. The key is the one Edge already ships for its other Etherscan V2 chains, read through `getEvmScanApiKey`, and it has to be on a paid plan for this entry to answer. A keyed entry also joins the parallel broadcast. Etherscan answers `eth_sendRawTransaction` like a JSON-RPC node, but a key or plan problem arrives in its own envelope with the reason as a string `result`, which `broadcastResponseHandler` would take for a txid; `EvmScanAdapter.broadcast` therefore rejects any `status: "0"` reply, with the explorer's reason in the error, so that a lapsed key cannot report a broadcast the RPC refused as sent. Setting `etherscanApiKey` also made `getEvmScanApiKey`'s deprecated ETH fallback hand that key to `robinhoodchain.blockscout.com`, the only host left without a key of its own; that fallback now skips Blockscout hosts. `evmScanApiKey` still goes to that instance, as it does on Ethereum Classic and Rootstock, whose only scan server is a Blockscout instance, so the Etherscan key belongs in `etherscanApiKey` for this chain. `test/ethereum/networkAdapters/evmScanAdapter.test.ts` covers both.
+
+Phase 10 also changed `asyncWaterfall` (`src/common/promiseUtils.ts`), which every multi-adapter and multi-server call goes through. With two internal-transaction sources, a slow Blockscout reply that passed the 5-second stagger raced a fast Etherscan failure, and the old waterfall rejected the whole call on that failure, throwing away the Blockscout answer still in flight. The waterfall now rejects only once every function has started and failed. The last function to start is awaited until it settles, whatever the earlier ones do; once it has failed, earlier functions still running get one more `timeoutMs` to answer before the call rejects. `test/utils/utils.test.ts` and `test/ethereum/network/internalTxsFallback.test.ts` pin both orders.
+
+`ethBalCheckerContract` points at an [eth-balance-checker](#eth-balance-checker) deployed to `0x8950F12786CAE64F94a02733A260ca6FecDaeD7f` in block 52107662 on 2026-09-01, byte-for-byte the runtime that Edge's other [EVM](#evm) plugins use at `0x7263…`. `RpcAdapter.fetchTokenBalances` is therefore defined and sits behind Alchemy's `alchemy_getTokenBalances` in the waterfall, so token balances stay batched even when Alchemy is unavailable.
 
 ### Fees
 
 Fees follow the EIP-1559 formula the engine implements, `baseMultiplier * baseFee + minPriorityFee`. The chain's base fee sits near 0.053 gwei and `eth_maxPriorityFeePerGas` returns zero, so Arbitrum One's 0.1 gwei floor would be double the base fee by itself.
 
-[`src/ethereum/info/robinhoodInfo.ts`](https://github.com/EdgeApp/edge-currency-accountbased/blob/b821eb39fd62922dbf2c5412a5cbaaa70a702300/src/ethereum/info/robinhoodInfo.ts)
+[`src/ethereum/info/robinhoodInfo.ts`](https://github.com/EdgeApp/edge-currency-accountbased/blob/master/src/ethereum/info/robinhoodInfo.ts)
 ```ts
     minPriorityFee: '10000000' // 0.01 Gwei
 ```
@@ -281,7 +301,7 @@ Registration spans four maps plus one bridge:
 | `coingeckoPlatformIdMapping` | `robinhood` | This chain's tokens map automatically |
 | `coinmarketcapMainnetCurrencyMapping` | `1027` | ETH, the same id arbitrum, base, optimism and zksync use |
 | `coinmarketcapPlatformIdMapping` | `null` | CoinMarketCap has no platform id for the chain yet |
-| `defaultTokenTypes` | `evm` | Contract addresses become tokenIds |
+| `defaultTokenTypes` | [`evm`](#evm) | Contract addresses become tokenIds |
 | `defaultPlatformPriority` | `630` | Ranks last, so a bridged asset resolves to its canonical chain |
 | `defaultCrossChainMapping` | 3 entries | USDC, USDT and WBTC price off their Ethereum counterparts |
 
@@ -318,6 +338,8 @@ That asymmetry is itself worth fixing: a chain added to `coingeckoPlatformIdMapp
 15. **Unit, history source.** `test/ethereum/network/alchemyTxProcessing.test.ts` folds captured `alchemy_getAssetTransfers` rows into EdgeTransactions for a receive, a spend, a self-send seen from both query directions, a zero-value contract call, a token receive, a token spend, and a token pull the wallet did not sign, and checks the amounts, fees and `parentNetworkFee` against the evmscan conventions. `test/ethereum/network/evmScanRateLimit.test.ts` feeds the captured Blockscout throttle reply and the Etherscan variants to `isEvmScanRateLimitResponse`.
 16. **In-app, history from Alchemy.** With the plugin linked into the app on the iOS simulator and three Robinhood Chain wallets of one account syncing at once, the engine log reports `processEthereumNetworkUpdate tokenTxs robinhood-mainnet.g.alchemy.com won` and the same for `tokenBal` on every sync, with no Blockscout request and no throttle reply in the log. The wallet's transaction list rendered the earlier sends and receives, and a real send of 0.0005389 ETH to `0xeC892dfb84B3c0567Cc2A7118A0885aC6D109Cf3` reached the "Transaction Success" scene; transaction `0xe2be5265fa03f9704960c31d7aa8bbe5fb839a82d7d9c280690be49fc0d21419` is in block 52101999.
 17. **Balance checker, on chain.** After deployment, `eth_getCode` at the new address returns the 2234-byte runtime that the Sonic and Celo checkers hold, and `balances([0x9488ee…], [USDC, 0x0])` answers `[0, <wallet balance in wei>]` through the same `ETH_BAL_CHECKER_ABI` call `RpcAdapter.fetchTokenBalances` makes.
+18. **Unit, Etherscan fallback.** `test/ethereum/networkAdapters/evmScanAdapter.test.ts` covers the `internalTxsSource` opt-in, the `txlistinternal` request with `chainid=4663`, a free-tier `NOTOK` reply failing after one request, the rate-limit cooldown, the keyless drop of `etherscan.io` servers for an unset, empty, blank or empty-list key while other hosts stay, the cleaner keeping the flag, and the Robinhood adapter order and explorer links. `test/ethereum/network/internalTxsFallback.test.ts` drives `mergeInternalTxs` with Blockscout failing and Etherscan answering, both failing, neither configured, and a 7-second Blockscout reply after a fast Etherscan failure, on a fake clock.
+19. **Live, Etherscan V2.** `npm run nettest -- --grep "Etherscan V2 on Robinhood Chain"`: the keyless case passes against the live API; the three paid-key cases skip without `ETHERSCAN_API_KEY`.
 
 ## 10. Phase history
 
@@ -328,7 +350,7 @@ Shipped as designed, with three changes made during verification:
 | Sketched | Shipped | Why |
 |---|---|---|
 | No `CURRENCY_SETTINGS_KEYS` entry | Added between `ravencoin` and `rsk` | Bugbot caught it on #6150. Without it `WalletSettingsModal` hides the Asset Settings row and `AssetSettingsScene` omits the chain |
-| One RPC server | Two | `chainid.network` lists additional public endpoints for 4663. The fallback is `robinhood-rpc.publicnode.com`, which answers every method the plugin uses, including the Arbitrum `NodeInterface` precompile |
+| One RPC server | Two | `chainid.network` lists additional public endpoints for 4663. The fallback is `robinhood-rpc.publicnode.com`, which answers every method the plugin uses, including the Arbitrum [`NodeInterface`](#nodeinterface) precompile |
 | `addressQueryLookbackBlocks: 480`, copied from `arbitrumInfo` | `1250` | 480 blocks is ~46 seconds here, not the ~2 minutes the constant means elsewhere. Measured 626 blocks in 60.2s |
 | `minPriorityFee: '100000000'` (Arbitrum's 0.1 gwei) | `'10000000'` | The chain's base fee is ~0.053 gwei, so Arbitrum's floor would dominate the fee |
 
@@ -354,7 +376,7 @@ Deferred, still:
 
 - Currency icons, unchanged from phase 1.
 - An exchange rate for ETH on `robinhood`. Edge's rates server has no entry for the pluginId, so every fiat figure on the chain renders `$0`. On the exchange scene that also trips the "High Price Impact" banner, since the destination value compares as zero against a priced source. Cosmetic, but it looks like a routing fault to a user and should be fixed where rates are configured, not here.
-- A Blockscout API key, unchanged from phase 1 and now the one remaining functional gap: transaction history still rate-limits, so the send above is confirmed against the chain rather than in the app's own list.
+- A [Blockscout](#blockscout) API key, unchanged from phase 1 and now the one remaining functional gap: transaction history still rate-limits, so the send above is confirmed against the chain rather than in the app's own list.
 
 ### Phase 3: exchange rates
 
@@ -449,7 +471,7 @@ Scope added in this phase: none.
 
 The cheese re-test of phase 7 ran two simulators on one IP and lost wallet history: Blockscout's public API allows 300 requests per minute per client IP, and past that it answered every history call with `{"message":"Too many requests…","result":null,"status":"0"}`. The engine did not recognize that reply as throttling, so it never backed off, the transaction list stayed empty, one send sat at unconfirmed, and the send slider stayed blocked with "Pending Transaction" until a wallet resync. Balances were unaffected because they come from RPC.
 
-No other Edge-held key covers chain 4663 (Etherscan V2's chain list lacks it; Blockchair, NowNodes, Amberdata and Routescan do not serve it; dRPC, QuickNode and Pocket serve RPC only), and a Blockscout Pro key is shared by every app install, so the chain was enabled on the Alchemy app the user base already runs on for every other EVM chain. This phase added the `alchemy` network adapter and put it first, taught `EvmScanAdapter` to classify Blockscout's throttle reply as a rate limit, deployed the eth-balance-checker to the chain, and corrected the retrospective's claim that a Blockscout key would have removed the limit without a code change. Review of the first PR round caught that "Blockscout stays the source of internal transactions" was false under waterfall dispatch (Blockscout is never asked while Alchemy answers), so the phase grew a `fetchInternalTxs` adapter method, a `blockscout` adapter that implements it, and the engine-side merge that folds those rows into each native-asset sync; the Alchemy adapter now asks for `internal` too and remembers when a network rejects the category.
+No other Edge-held key covers chain 4663 (Etherscan V2's chain list lacks it; Blockchair, NowNodes, Amberdata and Routescan do not serve it; dRPC, QuickNode and Pocket serve RPC only), and a Blockscout Pro key is shared by every app install, so the chain was enabled on the Alchemy app the user base already runs on for every other [EVM](#evm) chain. This phase added the `alchemy` network adapter and put it first, taught `EvmScanAdapter` to classify Blockscout's throttle reply as a rate limit, deployed the [eth-balance-checker](#eth-balance-checker) to the chain, and corrected the retrospective's claim that a Blockscout key would have removed the limit without a code change. Review of the first PR round caught that "Blockscout stays the source of internal transactions" was false under waterfall dispatch (Blockscout is never asked while Alchemy answers), so the phase grew a `fetchInternalTxs` adapter method, a `blockscout` adapter that implements it, and the engine-side merge that folds those rows into each native-asset sync; the Alchemy adapter now asks for `internal` too and remembers when a network rejects the category.
 
 Scope added in this phase: `AlchemyAdapter`, reusable on any Alchemy-served chain; `BlockscoutAdapter` and the `fetchInternalTxs` adapter method; the `apiKeyTemplate` helper shared with `RpcAdapter`; the balance checker at `0x8950F12786CAE64F94a02733A260ca6FecDaeD7f`.
 
@@ -463,6 +485,14 @@ The repair is a source that answers. Restoring access to the chain's own instanc
 
 Scope added in this phase: the `sec-ch-ua` request header; `makeEvmScanUrl` and its test; the `blockscoutApiKey` init option and its branch in `getEvmScanApiKey`; the keyless server drop in the `BlockscoutAdapter` constructor and its test; `test/ethereum/network/partialTxSync.test.ts`. `edge-react-gui` carries the key in `ROBINHOOD_INIT.blockscoutApiKey`.
 
+### Phase 10: Etherscan V2
+
+Etherscan added chain 4663 on its paid plans, and Blockscout stopped being the chain's only internal-transaction source and history fallback. This phase appended an `evmscan` adapter for Etherscan's API host after `blockscout`, gave `EvmScanAdapter` an opt-in `internalTxsSource` flag that lets that entry answer `fetchInternalTxs`, moved the internal-transaction fetch and its cooldown from `BlockscoutAdapter` into the base class, dropped the opted-in adapter's `etherscan.io` servers on a build with no `etherscanApiKey`, fixed `asyncWaterfall` to keep a slower call alive after a fast failure, and pointed the address and transaction explorer links at `robin.etherscan.io`.
+
+Verified live: keyless, `GET /v2/api?chainid=4663&module=proxy&action=eth_blockNumber` on Etherscan's API host answers HTTP 200 with `0 NOTOK`, and the request is not retried (`test/ethereum/networkAdapters/evmScan.nettest.ts`). The paid-key cases in that file skip without `ETHERSCAN_API_KEY`; run with the key the app ships, all four cases passed.
+
+Scope added in this phase: `internalTxsSource` on `EvmScanAdapterConfig` and in `asNetworkAdaptorConfig`; `fetchInternalTxsEthscan` and `makeTxsUpdate` on `EvmScanAdapter`; the `asyncWaterfall` fix; `test/ethereum/networkAdapters/evmScanAdapter.test.ts`, `test/ethereum/network/internalTxsFallback.test.ts` and the nettest above. Deploying it needs a paid `etherscanApiKey` in the app's `ROBINHOOD_INIT`. Any info-server `networkAdapterConfigs` override for `robinhood` also has to gain the `evmscan` entry, because `mergeDeeply` replaces the array whole.
+
 ## 11. Decisions
 
 ### Decision 1: pluginId is `robinhood`
@@ -475,11 +505,11 @@ Rejected: `hood`, from the task title. HOOD is Robinhood's stock ticker and this
 
 Reopens if: Edge adds a Robinhood brokerage ramp or swap plugin. `corePlugins.ts` merges `currencyPlugins` and `swapPlugins` into one ID space, so that plugin would have to pick a different name.
 
-### Decision 2: history comes from Alchemy, internal transactions from Blockscout
+### Decision 2: history comes from Alchemy, internal transactions from Blockscout, then Etherscan
 
-Chosen because Alchemy is the one keyed provider that serves the chain on a plan the user base already runs on, and its per-key quota is not shared with every other client behind an IP. Verified on `robinhood-mainnet.g.alchemy.com`: `eth_chainId` `0x1237`, `alchemy_getAssetTransfers` for `external` and `erc20` with `pageKey` pagination and `withMetadata` timestamps, `alchemy_getTokenBalances` and `alchemy_getTokenMetadata`. Phase 1 chose Blockscout as the only Etherscan-compatible API that answers for this chain; it now serves internal transactions through the `blockscout` adapter's `fetchInternalTxs` on every native sync (one `txlistinternal` call per wallet per sync instead of the nine calls of a full Blockscout sync) and stays second in the waterfall for everything else.
+Chosen because Alchemy is the one keyed provider that serves the chain on a plan the user base already runs on, and its per-key quota is not shared with every other client behind an IP. Verified on `robinhood-mainnet.g.alchemy.com`: `eth_chainId` `0x1237`, `alchemy_getAssetTransfers` for `external` and `erc20` with `pageKey` pagination and `withMetadata` timestamps, `alchemy_getTokenBalances` and `alchemy_getTokenMetadata`. Phase 1 chose [Blockscout](#blockscout) as the only Etherscan-compatible API that answers for this chain; it now serves internal transactions through the `blockscout` adapter's `fetchInternalTxs` on every native sync (one `txlistinternal` call per wallet per sync instead of the nine calls of a full Blockscout sync) and stays second in the waterfall for everything else. Etherscan V2 sits behind it for both, from phase 10.
 
-Rejected: Etherscan V2. `GET /v2/api?chainid=4663` returns `Missing or unsupported chainid parameter`, and 4663 is absent from the 64 chains its `/v2/chainlist` lists.
+Etherscan V2 was rejected in phase 1, when `GET /v2/api?chainid=4663` returned `Missing or unsupported chainid parameter` and 4663 was absent from the 64 chains its `/v2/chainlist` listed. It now serves the chain on paid plans, which fired the second trigger below. Phase 10 added it as the second internal-transaction source and the last history fallback rather than the first, because Blockscout carries a key of its own while Edge's `etherscanApiKey` is shared by every Etherscan-backed chain. Its gastracker stays off: fees come from the [NodeInterface](#nodeinterface) path, and gastracker on 4663 is unverified.
 
 Rejected: Routescan. `api.routescan.io/v2/network/mainnet/evm/4663` returns `chain not supported`.
 
@@ -489,7 +519,7 @@ Rejected: a Blockscout API key. Per-instance keys are retired; a Blockscout Pro 
 
 Rejected: Alchemy's Data API `transactions/history/by-address`, which does not support this network.
 
-Reopens if: Alchemy adds the `internal` category for this network, which the adapter would pick up on its own and which would make the `blockscout` entry a pure fallback; or Etherscan adds chain 4663, which would also bring gas-oracle support.
+Reopens if: Alchemy adds the `internal` category for this network, which the adapter would pick up on its own and which would make the `blockscout` and `evmscan` entries pure fallbacks; or Blockscout's hosted API stops answering, which would make Etherscan the first internal-transaction source. The trigger "Etherscan adds chain 4663" fired in phase 10.
 
 ### Decision 3: `ethBalCheckerContract` is a fresh deployment
 
@@ -551,7 +581,7 @@ Application Binary Interface: the JSON description of a contract's functions and
 
 ### Blockscout
 
-An open-source blockchain explorer that exposes an Etherscan-compatible REST API at `/api`. Here it is the sole transaction-history source, configured as the plugin's `evmscan` adapter. Its `proxy` and `gastracker` modules are absent on this deployment. See [Blockscout API documentation](https://docs.blockscout.com/devs/apis/rpc).
+An open-source blockchain explorer that exposes an Etherscan-compatible REST API at `/api`. Here it is the first internal-transaction source and a history fallback behind Alchemy, configured as the plugin's `blockscout` adapter, with Etherscan V2 behind it. Its `proxy` and `gastracker` modules are absent on this deployment. See [Blockscout API documentation](https://docs.blockscout.com/devs/apis/rpc).
 
 ### ERC-1967 proxy
 

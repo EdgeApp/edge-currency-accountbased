@@ -1,54 +1,83 @@
 import AggregateError from 'es-aggregate-error'
 
-import { snooze } from './utils'
-
 type AsyncFunction = () => Promise<any>
 
+/**
+ * Runs `asyncFuncs` one after another, starting the next one when the
+ * current one rejects or has run for `timeoutMs`, and resolves with the
+ * first success. A rejection only takes its own function out of the race;
+ * the others still running keep their chance to answer.
+ *
+ * The call rejects with the last error once every function has started and
+ * every one of them has rejected. The last function to start is awaited
+ * until it settles, the same as a list of one, whatever the earlier ones do.
+ * Once it has rejected, the earlier functions still running get one more
+ * `timeoutMs` to answer before the call rejects, so a hung earlier function
+ * cannot hold the call open after the last one has failed.
+ */
 export async function asyncWaterfall(
   asyncFuncs: AsyncFunction[],
   timeoutMs: number = 5000
 ): Promise<any> {
-  let pending = asyncFuncs.length
-  const promises: Array<Promise<any>> = []
-  for (const func of asyncFuncs) {
-    const index = promises.length
-    promises.push(
-      func().catch(e => {
-        e.index = index
-        throw e
-      })
-    )
-    if (pending > 1) {
-      promises.push(
-        new Promise(resolve => {
-          snooze(timeoutMs).then(() => {
-            resolve('async_waterfall_timed_out')
-          })
-        })
-      )
+  if (asyncFuncs.length === 0) return
+
+  return await new Promise((resolve, reject) => {
+    let nextIndex = 0
+    let running = 0
+    let settled = false
+    let lastError: unknown
+    let lastFuncFailed = false
+    let staggerTimer: ReturnType<typeof setTimeout> | undefined
+    let graceTimer: ReturnType<typeof setTimeout> | undefined
+
+    function settle(): void {
+      settled = true
+      clearTimeout(staggerTimer)
+      clearTimeout(graceTimer)
     }
-    try {
-      const result = await Promise.race(promises)
-      if (result === 'async_waterfall_timed_out') {
-        const p = promises.pop()
-        // eslint-disable-next-line @typescript-eslint/no-floating-promises
-        p?.then().catch()
-        --pending
-      } else {
-        return result
-      }
-    } catch (e: any) {
-      const i = e.index
-      promises.splice(i, 1)
-      const p = promises.pop()
-      // eslint-disable-next-line @typescript-eslint/no-floating-promises
-      p?.then().catch()
-      --pending
-      if (pending === 0) {
-        throw e
+
+    function onError(error: unknown, isLastFunc: boolean): void {
+      if (settled) return
+      --running
+      lastError = error
+      if (isLastFunc) lastFuncFailed = true
+      if (nextIndex < asyncFuncs.length) {
+        startNext()
+      } else if (running === 0) {
+        settle()
+        reject(lastError)
+      } else if (lastFuncFailed && graceTimer == null) {
+        graceTimer = setTimeout(() => {
+          settle()
+          reject(lastError)
+        }, timeoutMs)
       }
     }
-  }
+
+    function startNext(): void {
+      clearTimeout(staggerTimer)
+      staggerTimer = undefined
+      const func = asyncFuncs[nextIndex++]
+      const isLastFunc = nextIndex === asyncFuncs.length
+      ++running
+      if (!isLastFunc) {
+        staggerTimer = setTimeout(startNext, timeoutMs)
+      }
+      // Calling through `then` turns a synchronous throw into a rejection:
+      Promise.resolve()
+        .then(func)
+        .then(
+          result => {
+            if (settled) return
+            settle()
+            resolve(result)
+          },
+          error => onError(error, isLastFunc)
+        )
+    }
+
+    startNext()
+  })
 }
 
 /**
