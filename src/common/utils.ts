@@ -147,6 +147,17 @@ export function pickRandomOne<T>(list: T[]): T {
 }
 
 /**
+ * Whether an API key init option holds a usable key. The app's `env.json`
+ * schema fills an unset key with an empty string or an empty list rather
+ * than leaving it out, so those mean no key, and so does a list whose
+ * entries are all blank.
+ */
+export function hasApiKey(key: unknown): boolean {
+  const keys: unknown[] = Array.isArray(key) ? key : [key]
+  return keys.some(entry => typeof entry === 'string' && entry.trim() !== '')
+}
+
+/**
  * Safely read `otherParams` from a transaction, throwing if it's missing.
  */
 export function getOtherParams<T extends JsonObject>(tx: EdgeTransaction): T {

@@ -20,7 +20,13 @@ import {
 } from 'edge-core-js/types'
 
 import { asIntegerString } from '../../common/types'
-import { decimalToHex, pickRandom, safeErrorMessage } from '../../common/utils'
+import {
+  decimalToHex,
+  hasApiKey,
+  pickRandom,
+  safeErrorMessage
+} from '../../common/utils'
+import type { EthereumEngine } from '../EthereumEngine'
 import {
   BroadcastResults,
   EdgeTransactionsBlockHeightTuple,
@@ -63,12 +69,32 @@ interface GetEthscanAllTxsResponse {
 
 const NUM_TRANSACTIONS_TO_QUERY = 50
 
+/**
+ * Per-server-list moment (ms since epoch) before which `fetchInternalTxs` is
+ * skipped after a throttle reply, shared by every wallet on the same servers
+ * so one 429 pauses all of them instead of each rediscovering it. The hosted
+ * APIs throttle per API key across all of their chains, so the key leaves the
+ * chain out.
+ */
+const internalTxsCooldownUntil = new Map<string, number>()
+const INTERNAL_TXS_COOLDOWN_MS = 60 * 1000
+
 export interface EvmScanAdapterConfig {
   type: 'evmscan'
   servers: string[]
 
   /** Whether the API supports gastracker module */
   gastrackerSupport?: boolean
+
+  /**
+   * Serve `txlistinternal` through `fetchInternalTxs`, so the engine merges
+   * internal transactions into a native-asset sync whose `fetchTxs` came
+   * from an adapter that cannot see them. Without a usable `etherscanApiKey`
+   * the adapter also drops its etherscan.io servers, since Etherscan answers
+   * keyless requests with an error on every pass, and leaves every waterfall
+   * when no server remains.
+   */
+  internalTxsSource?: boolean
 }
 
 export class EvmScanAdapter<
@@ -76,7 +102,11 @@ export class EvmScanAdapter<
     | EvmScanAdapterConfig
     | BlockscoutAdapterConfig = EvmScanAdapterConfig
 > extends NetworkAdapter<Config> {
-  /** Blockscout serves these separately; see `BlockscoutAdapter` */
+  /**
+   * Set by the constructor when the config opts in with `internalTxsSource`,
+   * unless the network disables Etherscan internal transactions; Blockscout
+   * always serves them (see `BlockscoutAdapter`).
+   */
   fetchInternalTxs:
     | ((params: GetTxsParams) => Promise<EthereumNetworkUpdate>)
     | null = null
@@ -99,6 +129,38 @@ export class EvmScanAdapter<
   getBaseFeePerGas = null
   multicastRpc = null
   subscribeAddressSync = null
+
+  constructor(ethEngine: EthereumEngine, config: Config) {
+    super(ethEngine, config)
+    if (!this.isInternalTxsSource()) return
+
+    // Etherscan answers a keyless request with a `NOTOK` error rather than
+    // data, so a build without an `etherscanApiKey` drops the etherscan.io
+    // servers, the only ones that key serves (see `getEvmScanApiKey`). With
+    // no server left the adapter leaves every waterfall and the broadcast, the
+    // way `BlockscoutAdapter` and `AlchemyAdapter` do, since each remaining
+    // call could only fail.
+    this.dropKeylessServers(
+      ethEngine.initOptions.etherscanApiKey,
+      'etherscanApiKey',
+      'etherscan.io'
+    )
+    if (this.config.servers.length === 0) {
+      this.broadcast = null
+      this.fetchBlockheight = null
+      this.fetchNonce = null
+      this.fetchTokenBalance = null
+      this.fetchTxs = null
+      return
+    }
+
+    if (ethEngine.networkInfo.disableEvmScanInternal !== true) {
+      this.fetchInternalTxs = async (
+        params: GetTxsParams
+      ): Promise<EthereumNetworkUpdate> =>
+        await this.fetchInternalTxsEthscan(params)
+    }
+  }
 
   /** Nullable so a subclass can leave the waterfall; see `BlockscoutAdapter` */
   fetchBlockheight: (() => Promise<EthereumNetworkUpdate>) | null =
@@ -129,53 +191,53 @@ export class EvmScanAdapter<
       return { blockHeight: clean.result, server }
     }
 
-  broadcast = async (
-    edgeTransaction: EdgeTransaction
-  ): Promise<BroadcastResults> => {
-    return await this.parallelServers(async baseUrl => {
-      // RSK also uses the "eth_sendRaw" syntax
-      const urlSuffix = `?module=proxy&action=eth_sendRawTransaction&hex=${edgeTransaction.signedTx}`
-      const response = await this.fetchGetEtherscan(baseUrl, urlSuffix)
-      return {
-        result: this.broadcastResponseHandler(
-          response,
-          baseUrl,
-          edgeTransaction
-        ),
-        server: 'etherscan'
-      }
-    }, 'Broadcast failed:')
-  }
+  broadcast: ((tx: EdgeTransaction) => Promise<BroadcastResults>) | null =
+    async (edgeTransaction: EdgeTransaction): Promise<BroadcastResults> => {
+      return await this.parallelServers(async baseUrl => {
+        // RSK also uses the "eth_sendRaw" syntax
+        const urlSuffix = `?module=proxy&action=eth_sendRawTransaction&hex=${edgeTransaction.signedTx}`
+        const response = await this.fetchGetEtherscan(baseUrl, urlSuffix)
+        return {
+          result: this.broadcastResponseHandler(
+            response,
+            baseUrl,
+            edgeTransaction
+          ),
+          server: 'etherscan'
+        }
+      }, 'Broadcast failed:')
+    }
 
-  fetchNonce = async (): Promise<EthereumNetworkUpdate> => {
-    const address = this.ethEngine.walletLocalData.publicKey
+  fetchNonce: (() => Promise<EthereumNetworkUpdate>) | null =
+    async (): Promise<EthereumNetworkUpdate> => {
+      const address = this.ethEngine.walletLocalData.publicKey
 
-    const url = `?module=proxy&action=eth_getTransactionCount&address=${address}&tag=latest`
-    const response = await this.serialServers(async server => {
-      // if falsy URL then error thrown
-      if (!server.includes('etherscan') && !server.includes('blockscout')) {
-        throw new Error(
-          `Unsupported command eth_getTransactionCount in ${server}`
-        )
-      }
-      const response = await this.fetchGetEtherscan(server, url)
-      if ('status' in response && response.status === '0') {
-        this.handledUnexpectedResponse(
-          server,
-          'eth_getTransactionCount',
-          response
-        )
-      }
-      return { server, result: response }
-    })
+      const url = `?module=proxy&action=eth_getTransactionCount&address=${address}&tag=latest`
+      const response = await this.serialServers(async server => {
+        // if falsy URL then error thrown
+        if (!server.includes('etherscan') && !server.includes('blockscout')) {
+          throw new Error(
+            `Unsupported command eth_getTransactionCount in ${server}`
+          )
+        }
+        const response = await this.fetchGetEtherscan(server, url)
+        if ('status' in response && response.status === '0') {
+          this.handledUnexpectedResponse(
+            server,
+            'eth_getTransactionCount',
+            response
+          )
+        }
+        return { server, result: response }
+      })
 
-    const clean = asEtherscanGetAccountNonce(response.result)
-    return { newNonce: clean.result, server: response.server }
-  }
+      const clean = asEtherscanGetAccountNonce(response.result)
+      return { newNonce: clean.result, server: response.server }
+    }
 
-  fetchTokenBalance = async (
-    tokenId: EdgeTokenId
-  ): Promise<EthereumNetworkUpdate> => {
+  fetchTokenBalance:
+    | ((tokenId: EdgeTokenId) => Promise<EthereumNetworkUpdate>)
+    | null = async (tokenId: EdgeTokenId): Promise<EthereumNetworkUpdate> => {
     const address = this.ethEngine.walletLocalData.publicKey
     let response
     let jsonObj
@@ -319,21 +381,102 @@ export class EvmScanAdapter<
         }
       }
 
-      const edgeTransactionsBlockHeightTuple: EdgeTransactionsBlockHeightTuple =
-        {
-          blockHeight: startBlock,
-          edgeTransactions: allTransactions,
-          includesInternal
-        }
-      const maxBlockHeight = allTransactions.reduce((max, tx) => {
-        return Math.max(max, tx.blockHeight)
-      }, 0)
-      return {
-        tokenTxs: new Map([[tokenId, edgeTransactionsBlockHeightTuple]]),
-        blockHeight: maxBlockHeight,
-        server
-      }
+      return this.makeTxsUpdate(tokenId, startBlock, allTransactions, server, {
+        includesInternal
+      })
     }
+
+  /**
+   * `txlistinternal` for the wallet's address, paused for every wallet on
+   * the same servers for a minute after a throttle reply.
+   */
+  protected async fetchInternalTxsEthscan(
+    params: GetTxsParams
+  ): Promise<EthereumNetworkUpdate> {
+    const { startBlock } = params
+    const cooldownKey = this.config.servers.join(',')
+    const cooldownUntil = internalTxsCooldownUntil.get(cooldownKey) ?? 0
+    if (Date.now() < cooldownUntil) {
+      throw new Error(
+        `Internal transactions from ${cooldownKey} paused ${Math.ceil(
+          (cooldownUntil - Date.now()) / 1000
+        )}s after a rate limit`
+      )
+    }
+
+    let response: GetEthscanAllTxsResponse
+    try {
+      response = await this.getAllTxsEthscan(
+        startBlock,
+        null,
+        asEvmScanInternalTransaction,
+        { searchRegularTxs: false }
+      )
+    } catch (error: unknown) {
+      if (error instanceof RateLimitError) {
+        internalTxsCooldownUntil.set(
+          cooldownKey,
+          Date.now() + INTERNAL_TXS_COOLDOWN_MS
+        )
+      }
+      throw error
+    }
+    const { allTransactions, server } = response
+    return this.makeTxsUpdate(null, startBlock, allTransactions, server, {
+      includesInternal: true
+    })
+  }
+
+  protected makeTxsUpdate(
+    tokenId: EdgeTokenId,
+    startBlock: number,
+    edgeTransactions: EdgeTransactionsBlockHeightTuple['edgeTransactions'],
+    server: string | undefined,
+    options: { includesInternal: boolean }
+  ): EthereumNetworkUpdate {
+    const tuple: EdgeTransactionsBlockHeightTuple = {
+      blockHeight: startBlock,
+      edgeTransactions,
+      includesInternal: options.includesInternal
+    }
+    const maxBlockHeight = edgeTransactions.reduce((max, tx) => {
+      return Math.max(max, tx.blockHeight)
+    }, 0)
+    return {
+      tokenTxs: new Map([[tokenId, tuple]]),
+      blockHeight: maxBlockHeight,
+      server: server ?? ''
+    }
+  }
+
+  /** Whether an Etherscan config opted in with `internalTxsSource` */
+  /**
+   * Removes the servers whose URL includes `host` when the init option
+   * `keyName` holds no usable key, for a host that answers a keyless request
+   * with an error rather than data. The app's `env.json` schema fills an
+   * unset key with an empty string or an empty list rather than leaving it
+   * out; `hasApiKey` reads all of them.
+   */
+  protected dropKeylessServers(
+    key: unknown,
+    keyName: string,
+    host: string
+  ): void {
+    if (hasApiKey(key)) return
+    this.config = {
+      ...this.config,
+      servers: this.config.servers.filter(server => {
+        if (!server.includes(host)) return true
+        this.ethEngine.warn(`Server dropped: no ${keyName} for ${server}`)
+        return false
+      })
+    }
+  }
+
+  private isInternalTxsSource(): boolean {
+    const config: EvmScanAdapterConfig | BlockscoutAdapterConfig = this.config
+    return config.type === 'evmscan' && config.internalTxsSource === true
+  }
 
   // TODO: Clean return type
   protected async fetchGetEtherscan(
@@ -351,8 +494,13 @@ export class EvmScanAdapter<
     const useFetchCors = server.indexOf('cors-http') === 0
     if (useFetchCors) server = server.replace(/^cors-http/, 'http')
 
+    // `hasApiKey` accepts a list with blank entries, so only real keys are
+    // picked from:
     const apiKey = Array.isArray(scanApiKey)
-      ? pickRandom(scanApiKey, 1)[0]
+      ? pickRandom(
+          scanApiKey.filter(key => key.trim() !== ''),
+          1
+        )[0] ?? ''
       : scanApiKey ?? ''
     const apiKeyParam = apiKey !== '' ? `&apikey=${apiKey}` : ''
 

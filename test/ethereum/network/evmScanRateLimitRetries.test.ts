@@ -21,7 +21,7 @@ describe('EvmScanAdapter rate limit retries', function () {
       })
     })
 
-    const error = await rejectionOf(adapter.fetchNonce())
+    const error = await rejectionOf(fetchNonce(adapter))
     assert.instanceOf(error, RateLimitError)
     // The first call, the backoff's own first call, then three retries:
     assert.equal(calls, 5)
@@ -42,7 +42,7 @@ describe('EvmScanAdapter rate limit retries', function () {
         : fakeResponse({ id: 1, jsonrpc: '2.0', result: '0x5' })
     })
 
-    const update = await adapter.fetchNonce()
+    const update = await fetchNonce(adapter)
     assert.equal(update.newNonce, '5')
     assert.equal(calls, 3)
   })
@@ -64,6 +64,13 @@ function makeAdapter(engineFetch: EngineFetch): EvmScanAdapter {
     type: 'evmscan',
     servers: ['https://api.etherscan.io']
   })
+}
+
+async function fetchNonce(
+  adapter: EvmScanAdapter
+): ReturnType<NonNullable<EvmScanAdapter['fetchNonce']>> {
+  if (adapter.fetchNonce == null) throw new Error('fetchNonce is null')
+  return await adapter.fetchNonce()
 }
 
 function fakeResponse(json: unknown): Awaited<ReturnType<EngineFetch>> {
