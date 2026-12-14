@@ -52,7 +52,7 @@ const networkInfo: EthereumNetworkInfo = {
     {
       type: 'evmscan',
       gastrackerSupport: true,
-      servers: ['https://api.abscan.org/']
+      servers: ['https://api.etherscan.io']
     }
   ],
   uriNetworks: ['abstract'],
