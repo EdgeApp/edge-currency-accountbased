@@ -4,15 +4,21 @@
 import '../../../src/ethereum/EthereumNetwork'
 
 import { assert } from 'chai'
+import type { EdgeLog, EdgeTransaction } from 'edge-core-js/types'
 import { describe, it } from 'mocha'
 
 import type { EthereumEngine } from '../../../src/ethereum/EthereumEngine'
 import { asEthereumInfoPayload } from '../../../src/ethereum/ethereumTypes'
+import { getEvmScanApiKey } from '../../../src/ethereum/fees/feeProviders'
+import { currencyInfo as robinhoodCurrencyInfo } from '../../../src/ethereum/info/robinhoodInfo'
 import {
   EvmScanAdapter,
   EvmScanAdapterConfig
 } from '../../../src/ethereum/networkAdapters/EvmScanAdapter'
-import { RateLimitError } from '../../../src/ethereum/networkAdapters/networkAdapterTypes'
+import {
+  NetworkAdapterConfig,
+  RateLimitError
+} from '../../../src/ethereum/networkAdapters/networkAdapterTypes'
 import { useFakeTimers } from '../../fakeTimers'
 import { allTokensMapFixture } from '../network/allTokensMapFixture'
 import { currencyInfoFixture } from '../network/currencyInfoFixture'
@@ -263,6 +269,108 @@ describe('internalTxsSource in an info-server payload', function () {
     })
     const [config] = payload.networkAdapterConfigs ?? []
     assert.isTrue(config.internalTxsSource)
+  })
+})
+
+describe('Robinhood Chain network adapters', function () {
+  const { otherSettings } = robinhoodCurrencyInfo.defaultSettings ?? {}
+  const { networkAdapterConfigs: configs } = otherSettings as {
+    networkAdapterConfigs: NetworkAdapterConfig[]
+  }
+
+  it('falls back to Etherscan after Blockscout', function () {
+    assert.deepEqual(
+      configs.map(config => config.type),
+      ['alchemy', 'rpc', 'blockscout', 'evmscan']
+    )
+    const evmscan = configs[3] as EvmScanAdapterConfig
+    assert.deepEqual(evmscan.servers, ['https://api.etherscan.io'])
+    assert.isTrue(evmscan.internalTxsSource)
+  })
+
+  it('opens Etherscan for explorer links', function () {
+    assert.equal(
+      robinhoodCurrencyInfo.addressExplorer,
+      'https://robin.etherscan.io/address/%s'
+    )
+    assert.equal(
+      robinhoodCurrencyInfo.transactionExplorer,
+      'https://robin.etherscan.io/tx/%s'
+    )
+  })
+})
+
+describe('EvmScanAdapter broadcast', function () {
+  const txid = '0x' + 'ab'.repeat(32)
+  const tx = {
+    signedTx: '0xsigned',
+    tokenId: null,
+    txid
+  } as unknown as EdgeTransaction
+
+  it('rejects an Etherscan error reply', async function () {
+    const { adapter } = makeAdapter('https://api.etherscan.io', {
+      engineFetch: () => ({
+        message: 'NOTOK',
+        result: 'Free API access is not supported for this chain.',
+        status: '0'
+      })
+    })
+    if (adapter.broadcast == null) throw new Error('no broadcast')
+    const error = await rejectionOf(adapter.broadcast(tx))
+    assert.include(error.message, 'NOTOK')
+    assert.include(error.message, 'Free API access is not supported')
+  })
+
+  it('sends a real key from a list with blank entries', async function () {
+    for (let i = 0; i < 20; ++i) {
+      const { adapter, urls } = makeAdapter('https://api.etherscan.io', {
+        engineFetch: () => ({ id: 1, jsonrpc: '2.0', result: txid }),
+        etherscanApiKey: ['', ' ', 'real-key']
+      })
+      if (adapter.broadcast == null) throw new Error('no broadcast')
+      await adapter.broadcast(tx)
+      assert.include(urls[0], 'apikey=real-key')
+    }
+  })
+
+  it('accepts a txid', async function () {
+    const { adapter } = makeAdapter('https://api.etherscan.io', {
+      engineFetch: () => ({ id: 1, jsonrpc: '2.0', result: txid })
+    })
+    if (adapter.broadcast == null) throw new Error('no broadcast')
+    const { server } = await adapter.broadcast(tx)
+    assert.equal(server, 'etherscan')
+  })
+})
+
+describe('getEvmScanApiKey on an ETH chain', function () {
+  const log = Object.assign(() => undefined, {
+    warn: () => undefined
+  }) as unknown as EdgeLog
+  const initOptions = { etherscanApiKey: 'etherscan-key' }
+
+  it('sends etherscanApiKey to Etherscan', function () {
+    assert.equal(
+      getEvmScanApiKey(
+        initOptions,
+        robinhoodCurrencyInfo,
+        log,
+        'https://api.etherscan.io'
+      ),
+      'etherscan-key'
+    )
+  })
+
+  it('keeps etherscanApiKey from the chain Blockscout', function () {
+    assert.isUndefined(
+      getEvmScanApiKey(
+        initOptions,
+        robinhoodCurrencyInfo,
+        log,
+        'https://robinhoodchain.blockscout.com'
+      )
+    )
   })
 })
 

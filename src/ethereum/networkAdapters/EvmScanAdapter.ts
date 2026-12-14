@@ -197,6 +197,16 @@ export class EvmScanAdapter<
         // RSK also uses the "eth_sendRaw" syntax
         const urlSuffix = `?module=proxy&action=eth_sendRawTransaction&hex=${edgeTransaction.signedTx}`
         const response = await this.fetchGetEtherscan(baseUrl, urlSuffix)
+        // A JSON-RPC answer has no `status`. A key or plan problem comes back
+        // in the explorer's own envelope instead, `status: '0'` with the
+        // reason as a string `result`, which must not pass for a txid:
+        if ('status' in response && response.status === '0') {
+          this.handledUnexpectedResponse(
+            baseUrl,
+            'eth_sendRawTransaction',
+            response
+          )
+        }
         return {
           result: this.broadcastResponseHandler(
             response,
@@ -673,9 +683,13 @@ export class EvmScanAdapter<
     action: string,
     response: EvmScanErrorResponse
   ): never {
-    const message = `Unexpected response from ${server} for action '${action}': ${
-      response.status
-    } ${response.message} (results: ${typeof response.result})`
+    // A string `result` is the explorer's reason, such as a plan or key
+    // error; anything else is data and stays out of the log:
+    const detail =
+      typeof response.result === 'string'
+        ? response.result.slice(0, 200)
+        : `results: ${typeof response.result}`
+    const message = `Unexpected response from ${server} for action '${action}': ${response.status} ${response.message} (${detail})`
     this.ethEngine.error(message)
     throw new Error(message)
   }

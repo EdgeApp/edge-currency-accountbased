@@ -117,8 +117,8 @@ const networkInfo: EthereumNetworkInfo = {
   networkAdapterConfigs: [
     {
       // Keyed history source. Alchemy does not serve the `internal` category
-      // on this network; the `blockscout` adapter below supplies those rows,
-      // merged into every native-asset sync.
+      // on this network; the `blockscout` and `evmscan` adapters below supply
+      // those rows, merged into every native-asset sync.
       type: 'alchemy',
       servers: ['https://robinhood-mainnet.g.alchemy.com/v2/{{alchemyApiKey}}']
     },
@@ -132,10 +132,10 @@ const networkInfo: EthereumNetworkInfo = {
       ethBalCheckerContract: '0x8950F12786CAE64F94a02733A260ca6FecDaeD7f'
     },
     {
-      // Etherscan V2 does not support chain 4663 and Alchemy does not serve
-      // the `internal` category here, so Blockscout is this chain's only
-      // source for the internal transactions the engine merges into every
-      // native-asset sync, and its history fallback when Alchemy fails.
+      // Alchemy does not serve the `internal` category here, so Blockscout is
+      // the first source for the internal transactions the engine merges into
+      // every native-asset sync, and the first history fallback when Alchemy
+      // fails. Etherscan, below, takes over when Blockscout fails.
       //
       // Blockscout's hosted API is the one that answers: it needs the
       // `blockscoutApiKey` init option and drops out of the list without it.
@@ -148,6 +148,18 @@ const networkInfo: EthereumNetworkInfo = {
         'https://api.blockscout.com',
         'https://robinhoodchain.blockscout.com'
       ]
+    },
+    {
+      // Etherscan V2 covers chain 4663 only on a paid plan. A free-tier key
+      // answers "Free API access is not supported for this chain", so the
+      // etherscanApiKey shipped for this chain has to be a paid one; without
+      // any key the adapter leaves the history waterfalls. Listed last so
+      // Blockscout keeps the internal-transaction load and Etherscan, whose
+      // key every Etherscan-backed chain shares, answers only when Blockscout
+      // fails or is still working after the waterfall's stagger.
+      type: 'evmscan',
+      servers: ['https://api.etherscan.io'],
+      internalTxsSource: true
     }
   ],
   uriNetworks: ['robinhood'],
@@ -185,8 +197,8 @@ export const currencyInfo: EdgeCurrencyInfo = {
   walletType: 'wallet:robinhood',
 
   // Explorers:
-  addressExplorer: 'https://robinhoodchain.blockscout.com/address/%s',
-  transactionExplorer: 'https://robinhoodchain.blockscout.com/tx/%s',
+  addressExplorer: 'https://robin.etherscan.io/address/%s',
+  transactionExplorer: 'https://robin.etherscan.io/tx/%s',
 
   denominations: [
     {

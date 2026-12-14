@@ -374,8 +374,15 @@ export const getEvmScanApiKey = (
 
   if (evmScanApiKey != null) return evmScanApiKey
 
-  // For networks that don't support Etherscan v2, fall back to network-specific keys
-  if (currencyCode === 'ETH' && etherscanApiKey != null) {
+  // For networks that don't support Etherscan v2, fall back to network-specific keys.
+  // A chain's own Blockscout instance never gets `etherscanApiKey`: that key
+  // is Etherscan's, and an ETH chain that also lists an Etherscan server
+  // (Robinhood Chain) has it set:
+  if (
+    currencyCode === 'ETH' &&
+    etherscanApiKey != null &&
+    !serverUrl.includes('blockscout')
+  ) {
     log.warn(
       "INIT OPTION 'etherscanApiKey' IS DEPRECATED. USE 'evmScanApiKey' INSTEAD"
     )

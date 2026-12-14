@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- added: (Robinhood Chain) Etherscan as a provider for history, balances, nonces and broadcast
+- changed: (Robinhood Chain) Block explorer links open Etherscan
+- fixed: (EVM) An explorer error reply no longer counts as a successful broadcast
+- fixed: (All plugins) A fast failure from the last server no longer discards a slower server's answer still on its way
+
 ## 4.103.0 (2026-10-28)
 
 - changed: Update chain-registry
