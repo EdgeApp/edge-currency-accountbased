@@ -136,6 +136,19 @@ export class EvmScanAdapter<
       // RSK also uses the "eth_sendRaw" syntax
       const urlSuffix = `?module=proxy&action=eth_sendRawTransaction&hex=${edgeTransaction.signedTx}`
       const response = await this.fetchGetEtherscan(baseUrl, urlSuffix)
+      // The proxy module answers every real send in JSON-RPC shape. A
+      // `status: "0"` envelope means the API refused the call before it
+      // reached a node (a plan or key refusal, an unknown module), and its
+      // `result` is a string, which `broadcastResponseHandler` would count
+      // as a transaction id:
+      if ('status' in response && response.status === '0') {
+        const { message, result } = response
+        throw new Error(
+          `${baseUrl} refused the broadcast: ${message}: ${
+            typeof result === 'string' ? result : JSON.stringify(result)
+          }`
+        )
+      }
       return {
         result: this.broadcastResponseHandler(
           response,
