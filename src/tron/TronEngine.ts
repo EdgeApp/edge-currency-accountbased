@@ -5,6 +5,7 @@ import {
   EdgeCurrencyEngineOptions,
   EdgeFetchFunction,
   EdgeMemo,
+  EdgeSignMessageOptions,
   EdgeSpendInfo,
   EdgeStakingStatus,
   EdgeTransaction,
@@ -20,6 +21,7 @@ import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { getRandomDelayMs } from '../common/network'
 import { asyncWaterfall } from '../common/promiseUtils'
+import { checkSignAddress } from '../common/signMessage'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import {
   getOtherParams,
@@ -87,6 +89,7 @@ const {
   utils: {
     abi: { decodeParams, encodeParams },
     crypto: { signTransaction },
+    message: { signMessage },
     transaction: { txJsonToPb, txPbToTxID }
   }
 } = TronWeb
@@ -1879,6 +1882,24 @@ export class TronEngine extends CurrencyEngine<
     }
 
     return edgeTransaction
+  }
+
+  /**
+   * Signs a message with the wallet's key the way TronLink's
+   * `signMessageV2` does (TIP-191): a secp256k1 signature over the keccak256
+   * hash of "\x19TRON Signed Message:\n", the byte length and the bytes, as
+   * 0x-prefixed hex. The prefix keeps it from ever matching a transaction
+   * signature, which covers the SHA-256 of the raw transaction, so this can
+   * sign any bytes.
+   */
+  async signBytes(
+    bytes: Uint8Array,
+    privateKeys: JsonObject,
+    opts: EdgeSignMessageOptions
+  ): Promise<string> {
+    checkSignAddress(opts, this.walletLocalData.publicKey, 'Tron')
+    const { tronKey } = asTronPrivateKeys(privateKeys)
+    return signMessage(bytes, tronKey)
   }
 
   async signTx(
