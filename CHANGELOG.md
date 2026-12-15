@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- changed: (Zcash) Stop offering a Sapling receive address, since NU8 (ZIP 219) closes the Sapling pool to deposits from other pools
+
 ## 4.110.0 (2026-12-15)
 
 - fixed: (EVM) Ship the JSON files the Node build imports, such as the two Ethereum ABI files, whose absence failed every EVM wallet under Node with "Cannot find module".

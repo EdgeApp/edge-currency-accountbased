@@ -1,6 +1,7 @@
 import {
   asBoolean,
   asCodec,
+  asEither,
   asMaybe,
   asNumber,
   asObject,
@@ -26,19 +27,35 @@ export interface ZcashNetworkInfo {
   defaultNetworkFee: string
 }
 
-const asCachedEdgeAddresses = asTuple<EdgeAddress[]>(
-  asObject({
-    addressType: asValue('unifiedAddress'),
-    publicAddress: asString
-  }),
-  asObject({
-    addressType: asValue('saplingAddress'),
-    publicAddress: asString
-  }),
-  asObject({
-    addressType: asValue('transparentAddress'),
-    publicAddress: asString
-  })
+const asUnifiedEdgeAddress = asObject({
+  addressType: asValue('unifiedAddress'),
+  publicAddress: asString
+})
+const asTransparentEdgeAddress = asObject({
+  addressType: asValue('transparentAddress'),
+  publicAddress: asString
+})
+
+/**
+ * Caches written before NU8 also hold a Sapling address between the other
+ * two. Keep their unified and transparent entries, so an upgraded wallet
+ * still answers `getAddresses` from the cache.
+ */
+const asLegacyCachedEdgeAddresses: Cleaner<EdgeAddress[]> = raw => {
+  const [unified, , transparent] = asTuple(
+    asUnifiedEdgeAddress,
+    asObject({
+      addressType: asValue('saplingAddress'),
+      publicAddress: asString
+    }),
+    asTransparentEdgeAddress
+  )(raw)
+  return [unified, transparent]
+}
+
+const asCachedEdgeAddresses = asEither(
+  asTuple<EdgeAddress[]>(asUnifiedEdgeAddress, asTransparentEdgeAddress),
+  asLegacyCachedEdgeAddresses
 )
 export type CachedEdgeAddresses = ReturnType<typeof asCachedEdgeAddresses>
 
