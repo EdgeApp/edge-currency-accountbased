@@ -565,6 +565,13 @@ export async function packUpload(
 
   let uploaded = false
   let sha512 = build.sha512
+  const reuse = async (): Promise<void> => {
+    // Never overwrite a name: record what is already served under it.
+    ctx.log.info(`${build.name} is already in the Space; not uploading`)
+    const got = await http(url)
+    if (got.status !== 200) throw new Error(`GET ${url} answered ${got.status}`)
+    sha512 = integrity(new Uint8Array(await got.arrayBuffer()))
+  }
   // Signed, so a missing object answers 404 rather than an anonymous 403.
   const head = await http(`${origin}/${build.name}`, {
     method: 'HEAD',
@@ -577,11 +584,7 @@ export async function packUpload(
     )
   })
   if (head.status === 200) {
-    // Never overwrite a name: record what is already served under it.
-    ctx.log.info(`${build.name} is already in the Space; not uploading`)
-    const got = await http(url)
-    if (got.status !== 200) throw new Error(`GET ${url} answered ${got.status}`)
-    sha512 = integrity(new Uint8Array(await got.arrayBuffer()))
+    await reuse()
   } else if (head.status === 404) {
     const headers = signedRequest(key, 'PUT', build.name, data, new Date())
     const put = await http(`${origin}/${build.name}`, {
@@ -589,11 +592,14 @@ export async function packUpload(
       headers,
       body: data
     })
-    if (put.status !== 200) {
+    if (put.status === 200) {
+      uploaded = true
+      ctx.log.info(`uploaded ${url}`)
+    } else if (put.status === 412 || put.status === 409) {
+      await reuse()
+    } else {
       throw new Error(`upload of ${build.name} answered ${put.status}`)
     }
-    uploaded = true
-    ctx.log.info(`uploaded ${url}`)
   } else {
     throw new Error(`HEAD ${build.name} answered ${head.status}`)
   }
@@ -680,6 +686,8 @@ export function signedRequest(
     // Set explicitly: a .tgz stored with a guessed Content-Encoding: gzip is
     // gunzipped in transit by the CDN, and npm then rejects it.
     headers['content-type'] = 'application/octet-stream'
+    // Atomic create-only: prevent concurrent uploads from overwriting an object.
+    headers['if-none-match'] = '*'
     headers['x-amz-acl'] = 'public-read'
   }
   // host is signed, and fetch sends it from the URL.

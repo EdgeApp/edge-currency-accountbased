@@ -757,9 +757,10 @@ describe('the upload stage', () => {
     const put = requests[1].headers
     assert.equal(put['x-amz-acl'], 'public-read')
     assert.equal(put['content-type'], 'application/octet-stream')
+    assert.equal(put['if-none-match'], '*')
     assert.match(
       put.authorization,
-      /^AWS4-HMAC-SHA256 Credential=DO00FIXTUREACCESSKEY\/\d{8}\/fixture-1\/s3\/aws4_request, SignedHeaders=content-type;host;x-amz-acl;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/
+      /^AWS4-HMAC-SHA256 Credential=DO00FIXTUREACCESSKEY\/\d{8}\/fixture-1\/s3\/aws4_request, SignedHeaders=content-type;host;if-none-match;x-amz-acl;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/
     )
     assert.equal(put.host, undefined)
     assert.match(
@@ -810,6 +811,27 @@ describe('the upload stage', () => {
       integrity(Buffer.from('the bytes already served'))
     )
     assert.ok(logs.some(l => l.includes('not uploading')))
+  })
+
+  it('reuses what is served when a concurrent upload wins the PUT', async () => {
+    for (const status of [412, 409]) {
+      const { ctx, logs, root } = recordStage({ secrets: { DEV_SPACE } })
+      const name = stashed(root)
+      const { http, requests } = recordFetch({
+        HEAD: { status: 404 },
+        PUT: { status },
+        GET: { status: 200, body: 'the winner bytes' }
+      })
+      const pack = await packUpload(ctx, http)
+      assert.deepEqual(
+        requests.map(r => r.method),
+        ['HEAD', 'PUT', 'GET']
+      )
+      assert.equal(requests[2].url, `https://balls.edge.app/${name}`)
+      assert.equal(pack.uploaded, false)
+      assert.equal(pack.sha512, integrity(Buffer.from('the winner bytes')))
+      assert.ok(logs.some(l => l.includes('not uploading')))
+    }
   })
 
   it('fails without leaking the key when the Space refuses', async () => {
