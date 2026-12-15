@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- changed: (Robinhood Chain) Use Etherscan for internal transactions and explorer links
+- fixed: (EVM) Report a broadcast refused by an Etherscan-compatible API as failed
+- fixed: (EVM) Keep the app's scan API keys off self-hosted Blockscout instances
+- fixed: (EVM) Keep RPC API keys out of RPC error logs
+- fixed: (EVM) Stop sending an Etherscan-compatible API a key it refused
+
 ## 4.103.0 (2026-10-28)
 
 - changed: Update chain-registry
