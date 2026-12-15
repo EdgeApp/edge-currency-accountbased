@@ -49,8 +49,12 @@ const signedTx: EdgeTransaction = {
 
 describe('EvmScanAdapter broadcast', function () {
   it('fails on a plan refusal instead of reporting a send', async function () {
+    // A chain of its own: the refusal leaves this key out on the chain.
     const adapter = new EvmScanAdapter(
-      makeEngine(async () => fakeResponse(ETHERSCAN_PLAN_REFUSAL)),
+      makeEngine(async () => fakeResponse(ETHERSCAN_PLAN_REFUSAL), {
+        etherscanApiKey: 'test-api-key',
+        chainId: 46632
+      }),
       { type: 'evmscan', servers: [ETHERSCAN] }
     )
 
@@ -204,8 +208,7 @@ describe('EvmScanAdapter internalTxsSupport', function () {
 
   it('rejects on a plan refusal without retrying it as a rate limit', async function () {
     let calls = 0
-    // A chain of its own: the pause this sets is shared by every adapter on
-    // the same chain and servers.
+    // A chain of its own: the refusal leaves this key out on the chain.
     const engine = makeEngine(
       async () => {
         ++calls
@@ -224,6 +227,24 @@ describe('EvmScanAdapter internalTxsSupport', function () {
     assert.equal(calls, 1)
   })
 
+  it('never sends a blank key from a list', async function () {
+    const urls: string[] = []
+    const adapter = new EvmScanAdapter(
+      makeEngine(
+        async uri => {
+          urls.push(String(uri))
+          return fakeResponse({ id: 1, jsonrpc: '2.0', result: '0xabc' })
+        },
+        { etherscanApiKey: ['', ' ', ' test-api-key '] }
+      ),
+      { type: 'evmscan', servers: [ETHERSCAN] }
+    )
+
+    for (let i = 0; i < 10; ++i) await adapter.broadcast(signedTx)
+    assert.lengthOf(urls, 10)
+    for (const url of urls) assert.match(url, /&apikey=test-api-key$/)
+  })
+
   it('keeps the flag through the info-server payload cleaner', function () {
     const { networkAdapterConfigs } = asEthereumInfoPayload({
       networkAdapterConfigs: [optedIn]
@@ -236,6 +257,155 @@ describe('EvmScanAdapter internalTxsSupport', function () {
         internalTxsSupport: true
       }
     ])
+  })
+})
+
+describe('EvmScanAdapter key refusals', function () {
+  const config: EvmScanAdapterConfig = {
+    type: 'evmscan',
+    servers: [ETHERSCAN],
+    internalTxsSupport: true
+  }
+
+  // Each test takes a chain of its own, since a refusal holds per server,
+  // chain and key for every adapter in the process.
+  it('stops sending a refused key, for every wallet and method', async function () {
+    let calls = 0
+    const engine = makeEngine(
+      async () => {
+        ++calls
+        return fakeResponse(ETHERSCAN_PLAN_REFUSAL)
+      },
+      { etherscanApiKey: 'refused-key', chainId: 46633 }
+    )
+
+    await rejectionOf(new EvmScanAdapter(engine, config).broadcast(signedTx))
+    assert.equal(calls, 1)
+
+    const nextWallet = new EvmScanAdapter(engine, config)
+    if (nextWallet.fetchInternalTxs == null) assert.fail('expected the opt-in')
+    const error = await rejectionOf(
+      nextWallet.fetchInternalTxs({
+        startBlock: 0,
+        startDate: 0,
+        tokenId: null
+      })
+    )
+    assert.instanceOf(error, EvmScanKeyRefusalError)
+    assert.match(error.message, /refused every key in the last hour/)
+    assert.notInclude(error.message, 'refused-key')
+    assert.equal(calls, 1)
+  })
+
+  it('keeps sending the keys it did not refuse', async function () {
+    const chainId = 46634
+    const urls: string[] = []
+    const engineFetch: EngineFetch = async uri => {
+      urls.push(String(uri))
+      return String(uri).includes('apikey=bad-key')
+        ? fakeResponse(ETHERSCAN_PLAN_REFUSAL)
+        : fakeResponse({ id: 1, jsonrpc: '2.0', result: '0xabc' })
+    }
+    const refused = new EvmScanAdapter(
+      makeEngine(engineFetch, { etherscanApiKey: 'bad-key', chainId }),
+      config
+    )
+    await rejectionOf(refused.broadcast(signedTx))
+
+    const listed = new EvmScanAdapter(
+      makeEngine(engineFetch, {
+        etherscanApiKey: ['bad-key', 'good-key'],
+        chainId
+      }),
+      config
+    )
+    for (let i = 0; i < 10; ++i) await listed.broadcast(signedTx)
+    assert.lengthOf(urls, 11)
+    for (const url of urls.slice(1)) assert.match(url, /&apikey=good-key$/)
+  })
+
+  it('keeps sending a key the server called invalid', async function () {
+    // "Invalid API Key" can be a passing fault, so it pauses nothing:
+    let calls = 0
+    const adapter = new EvmScanAdapter(
+      makeEngine(
+        async () => {
+          ++calls
+          return fakeResponse({
+            status: '0',
+            message: 'NOTOK',
+            result: 'Invalid API Key'
+          })
+        },
+        { etherscanApiKey: 'flaky-key', chainId: 46636 }
+      ),
+      config
+    )
+
+    await rejectionOf(adapter.broadcast(signedTx))
+    await rejectionOf(adapter.broadcast(signedTx))
+    assert.equal(calls, 2)
+  })
+
+  it('leaves out a refused key whose reply also names a rate limit', async function () {
+    let calls = 0
+    const adapter = new EvmScanAdapter(
+      makeEngine(
+        async () => {
+          ++calls
+          return fakeResponse({
+            ...ETHERSCAN_PLAN_REFUSAL,
+            result: `${ETHERSCAN_PLAN_REFUSAL.result} (rate limit 3/sec)`
+          })
+        },
+        { etherscanApiKey: 'refused-key', chainId: 46637 }
+      ),
+      config
+    )
+
+    await rejectionOf(adapter.broadcast(signedTx))
+    assert.equal(calls, 1)
+    await rejectionOf(adapter.broadcast(signedTx))
+    assert.equal(calls, 1)
+  })
+
+  it('keeps the refusal as the cause of a balance error', async function () {
+    const adapter = new EvmScanAdapter(
+      makeEngine(async () => fakeResponse(ETHERSCAN_PLAN_REFUSAL), {
+        etherscanApiKey: 'refused-key',
+        chainId: 46638
+      }),
+      config
+    )
+
+    for (let i = 0; i < 2; ++i) {
+      const error = await rejectionOf(adapter.fetchTokenBalance(null))
+      assert.instanceOf(error, EvmScanKeyRefusalError)
+    }
+  })
+
+  it('stops sending keyless requests the server refused', async function () {
+    // The app fills an unset `etherscanApiKey` with '':
+    const urls: string[] = []
+    const adapter = new EvmScanAdapter(
+      makeEngine(
+        async uri => {
+          urls.push(String(uri))
+          return fakeResponse(ETHERSCAN_PLAN_REFUSAL)
+        },
+        { etherscanApiKey: '', chainId: 46635 }
+      ),
+      config
+    )
+
+    await rejectionOf(adapter.broadcast(signedTx))
+    assert.lengthOf(urls, 1)
+    assert.notInclude(urls[0], 'apikey=')
+
+    // `broadcast` gathers its servers' errors into one:
+    const error = await rejectionOf(adapter.broadcast(signedTx))
+    assert.match(error.message, /refused keyless requests in the last hour/)
+    assert.lengthOf(urls, 1)
   })
 })
 

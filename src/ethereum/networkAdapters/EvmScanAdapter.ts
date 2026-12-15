@@ -20,7 +20,11 @@ import {
 } from 'edge-core-js/types'
 
 import { asIntegerString } from '../../common/types'
-import { decimalToHex, pickRandom, safeErrorMessage } from '../../common/utils'
+import {
+  decimalToHex,
+  pickRandomOne,
+  safeErrorMessage
+} from '../../common/utils'
 import {
   BroadcastResults,
   EdgeTransactionsBlockHeightTuple,
@@ -68,6 +72,17 @@ const NUM_TRANSACTIONS_TO_QUERY = 50
 const internalTxsRateLimits = new Map<string, number>()
 /** A throttle clears within the provider's window */
 const RATE_LIMIT_COOLDOWN_MS = 60 * 1000
+
+/**
+ * Per server, chain and key (`''` for a keyless request), when a key whose
+ * plan the server said does not cover the chain may be sent again. Only that
+ * plan refusal counts: it repeats until the key or plan changes, while
+ * "Invalid API Key" can be a passing fault about a good key. A changed key
+ * takes an app restart, which clears this map, and the hour bounds how long
+ * a plan upgrade waits to take effect.
+ */
+const keyRefusals = new Map<string, number>()
+const KEY_REFUSAL_COOLDOWN_MS = 60 * 60 * 1000
 
 export interface EvmScanAdapterConfig {
   type: 'evmscan'
@@ -264,6 +279,8 @@ export class EvmScanAdapter<
         )} `,
         e
       )
+      // A key refusal keeps its own cause for the caller:
+      if (e instanceof EvmScanKeyRefusalError) throw e
       throw new Error(
         `checkTokenBalEthscan invalid ${tokenId} response ${JSON.stringify(
           jsonObj
@@ -446,25 +463,48 @@ export class EvmScanAdapter<
     }
   }
 
-  // TODO: Clean return type
-  protected async fetchGetEtherscan(
-    server: string,
-    cmd: string
-  ): Promise<EvmScanResponse<unknown>> {
-    const scanApiKey = getEvmScanApiKey(
+  /** The init option holding the key or keys `server` takes */
+  protected scanApiKey(server: string): unknown {
+    return getEvmScanApiKey(
       this.ethEngine.initOptions,
       this.ethEngine.currencyInfo,
       this.ethEngine.log,
       server
     )
+  }
+
+  /**
+   * One GET against `server`, with one of its keys picked at random. A build
+   * with no usable key sends keyless requests, which count as the key `''`.
+   * A key whose plan the server says does not cover this chain is left out
+   * for an hour, for every wallet and method, and a call with no key left
+   * throws without a request.
+   */
+  // TODO: Clean return type
+  protected async fetchGetEtherscan(
+    server: string,
+    cmd: string
+  ): Promise<EvmScanResponse<unknown>> {
+    const { chainId } = this.ethEngine.networkInfo.chainParams
+    const apiKeys = usableApiKeys(this.scanApiKey(server))
+    const source = `${server} (chain ${chainId})`
+    const now = Date.now()
+    const sendableKeys = (apiKeys.length > 0 ? apiKeys : ['']).filter(
+      key => (keyRefusals.get(`${source} ${key}`) ?? 0) <= now
+    )
+    if (sendableKeys.length === 0) {
+      throw new EvmScanKeyRefusalError(
+        `${source} refused ${
+          apiKeys.length > 0 ? 'every key' : 'keyless requests'
+        } in the last hour`
+      )
+    }
 
     // Quick hack to signal to use slower engineFetch over fetch from EdgeIo
     const useFetchCors = server.indexOf('cors-http') === 0
     if (useFetchCors) server = server.replace(/^cors-http/, 'http')
 
-    const apiKey = Array.isArray(scanApiKey)
-      ? pickRandom(scanApiKey, 1)[0]
-      : scanApiKey ?? ''
+    const apiKey = pickRandomOne(sendableKeys)
     const apiKeyParam = apiKey !== '' ? `&apikey=${apiKey}` : ''
 
     const url = makeEvmScanUrl(
@@ -485,12 +525,17 @@ export class EvmScanAdapter<
 
     const data = await response.json()
     const cleanData = asEvmScanResponse(asUnknown)(data)
-    if (
-      'status' in cleanData &&
-      cleanData.status === '0' &&
-      isEvmScanRateLimitResponse(cleanData)
-    ) {
-      throw new RateLimitError(`fetchGetEtherscan rate limit for ${server}`)
+    if ('status' in cleanData && cleanData.status === '0') {
+      // The plan refusal goes first, so that a refusal that also mentions a
+      // rate limit still leaves the key out instead of retrying it:
+      if (isEvmScanPlanRefusalResponse(cleanData)) {
+        keyRefusals.set(
+          `${source} ${apiKey}`,
+          Date.now() + KEY_REFUSAL_COOLDOWN_MS
+        )
+      } else if (isEvmScanRateLimitResponse(cleanData)) {
+        throw new RateLimitError(`fetchGetEtherscan rate limit for ${server}`)
+      }
     }
     return cleanData
   }
@@ -880,6 +925,20 @@ export function isEvmScanRateLimitResponse(
 }
 
 /**
+ * Whether a `status: "0"` reply says the key's plan, or keyless use, does not
+ * cover the chain. Etherscan V2 sends it for a free-tier key or a keyless
+ * request on a paid-only chain.
+ */
+export function isEvmScanPlanRefusalResponse(
+  response: EvmScanErrorResponse
+): boolean {
+  return (
+    typeof response.result === 'string' &&
+    /Free API access is not supported/i.test(response.result)
+  )
+}
+
+/**
  * Whether a `status: "0"` reply refuses the key itself: missing, invalid, or
  * on a plan that does not cover the chain. Etherscan puts the text in
  * `result` ("Missing/Invalid API Key", "Free API access is not supported for
@@ -897,7 +956,8 @@ export function isEvmScanKeyRefusalResponse(
 /**
  * The keys in an API-key init option that can authenticate a request,
  * trimmed. The app's `env.json` schema fills an unset key with `''` or `[]`
- * and a list can carry blank entries, so only non-blank strings count.
+ * and a list can carry blank entries, so only non-blank strings count: a
+ * caller that picks one at random never picks a blank one.
  */
 export function usableApiKeys(apiKey: unknown): string[] {
   const keys: unknown[] = Array.isArray(apiKey) ? apiKey : [apiKey]

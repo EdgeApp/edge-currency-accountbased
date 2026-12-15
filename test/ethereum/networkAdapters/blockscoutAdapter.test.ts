@@ -74,3 +74,49 @@ describe('BlockscoutAdapter with a blockscoutApiKey', function () {
     assert.isNotNull(adapter.fetchInternalTxs)
   })
 })
+
+describe('BlockscoutAdapter API keys', function () {
+  // Every key option an ETH-denominated chain could carry, so the test
+  // fails if any of them reaches a host it does not belong to:
+  const initOptions = {
+    blockscoutApiKey: 'blockscout-key',
+    etherscanApiKey: 'etherscan-key',
+    evmScanApiKey: 'evmscan-key'
+  }
+
+  async function requestedUrl(server: string): Promise<string> {
+    const urls: string[] = []
+    const engine = {
+      currencyInfo: { currencyCode: 'ETH', pluginId: 'robinhood' },
+      async engineFetch(uri: string) {
+        urls.push(uri)
+        return {
+          json: async () => ({ message: 'OK', result: '0x10', status: '1' }),
+          ok: true
+        }
+      },
+      initOptions,
+      log: Object.assign(() => undefined, { warn: () => undefined }),
+      networkInfo: { chainParams: { chainId: 4663 } },
+      warn: () => undefined
+    }
+    const adapter = new BlockscoutAdapter(engine as unknown as EthereumEngine, {
+      type: 'blockscout',
+      servers: [server]
+    })
+    if (adapter.fetchBlockheight == null) assert.fail('expected a server')
+    await adapter.fetchBlockheight()
+    assert.lengthOf(urls, 1)
+    return urls[0]
+  }
+
+  it('sends an instance no key', async function () {
+    const url = await requestedUrl(INSTANCE)
+    assert.notInclude(url, 'apikey')
+  })
+
+  it('sends the hosted API its own key', async function () {
+    const url = await requestedUrl(HOSTED)
+    assert.match(url, /&apikey=blockscout-key$/)
+  })
+})

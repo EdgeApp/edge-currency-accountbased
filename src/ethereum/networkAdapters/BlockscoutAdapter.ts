@@ -163,4 +163,17 @@ export class BlockscoutAdapter extends EvmScanAdapter<BlockscoutAdapterConfig> {
     | ((params: GetTxsParams) => Promise<EthereumNetworkUpdate>)
     | null = async (params: GetTxsParams): Promise<EthereumNetworkUpdate> =>
     await this.fetchEvmScanInternalTxs(params)
+
+  /**
+   * Only the hosted API takes a key, and only its own. An instance answers
+   * without one, and every other key the app holds belongs to another
+   * service: `getEvmScanApiKey` would hand an instance the chain's
+   * `evmScanApiKey` or, on an ETH-denominated chain, the deprecated
+   * `etherscanApiKey` fallback, sending a paid Etherscan key to whoever runs
+   * the instance.
+   */
+  protected scanApiKey(server: string): unknown {
+    if (!server.includes(BLOCKSCOUT_PRO_HOST)) return undefined
+    return super.scanApiKey(server)
+  }
 }
