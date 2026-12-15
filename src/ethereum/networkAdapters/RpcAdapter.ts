@@ -5,6 +5,7 @@ import parse from 'url-parse'
 
 import { asMaybeContractLocation } from '../../common/tokenHelpers'
 import {
+  cleanServerUrl,
   hexToDecimal,
   isHex,
   padHex,
@@ -27,6 +28,19 @@ export interface RpcAdapterConfig {
 export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
   fetchInternalTxs = null
   connect = null
+
+  /**
+   * Replaces each configured server URL in `text` with its origin.
+   * The servers hold resolved API keys, and ethers errors quote the
+   * request URL in their message.
+   */
+  private redactServerUrls(text: string): string {
+    return this.config.servers.reduce(
+      (out, server) => out.split(server).join(cleanServerUrl(server)),
+      text
+    )
+  }
+
   disconnect = null
   fetchTxs = null
   subscribeAddressSync = null
@@ -61,9 +75,9 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
         // Check if successful http response was actually an error
         if (result.error != null) {
           this.ethEngine.error(
-            `Successful eth_blockNumber response object from ${baseUrl} included an error ${JSON.stringify(
-              result.error
-            )}`
+            `Successful eth_blockNumber response object from ${cleanServerUrl(
+              baseUrl
+            )} included an error ${JSON.stringify(result.error)}`
           )
           throw new Error(
             'Successful eth_blockNumber response object included an error'
@@ -94,7 +108,7 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
       return {
         result: this.broadcastResponseHandler(
           jsonObj,
-          parsedUrl.toString(),
+          parsedUrl.hostname,
           edgeTransaction
         ),
         server: parsedUrl.hostname
@@ -119,9 +133,9 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
                 baseUrl
               ).then(response => {
                 if (response.error != null) {
-                  const errorMessage = `multicast get_baseFeePerGas error response from ${baseUrl}: ${JSON.stringify(
-                    response.error
-                  )}`
+                  const errorMessage = `multicast get_baseFeePerGas error response from ${cleanServerUrl(
+                    baseUrl
+                  )}: ${JSON.stringify(response.error)}`
                   this.ethEngine.warn(errorMessage)
                   throw new Error(errorMessage)
                 }
@@ -145,9 +159,9 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
       // Check if successful http response was actually an error
       if (result.error != null) {
         this.ethEngine.error(
-          `Successful ${method} response object from ${baseUrl} included an error ${JSON.stringify(
-            result.error
-          )}`
+          `Successful ${method} response object from ${cleanServerUrl(
+            baseUrl
+          )} included an error ${JSON.stringify(result.error)}`
         )
         throw new Error(
           `Successful ${method} response object included an error: ${result.error.message}`
@@ -229,9 +243,9 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
       // Check if successful http response was actually an error
       if (result.error != null) {
         this.ethEngine.error(
-          `Successful eth_getTransactionCount_RPC response object from ${baseUrl} included an error ${JSON.stringify(
-            result.error
-          )}`
+          `Successful eth_getTransactionCount_RPC response object from ${cleanServerUrl(
+            baseUrl
+          )} included an error ${JSON.stringify(result.error)}`
         )
         throw new Error(
           'Successful eth_getTransactionCount_RPC response object included an error'
@@ -273,9 +287,9 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
           // Check if successful http response was actually an error
           if (result.error != null) {
             this.ethEngine.error(
-              `Successful eth_getBalance response object from ${baseUrl} included an error ${JSON.stringify(
-                result.error
-              )}`
+              `Successful eth_getBalance response object from ${cleanServerUrl(
+                baseUrl
+              )} included an error ${JSON.stringify(result.error)}`
             )
             throw new Error(
               'Successful eth_getBalance response object included an error'
@@ -383,9 +397,11 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
               throw new Error('checkEthBalChecker balances length mismatch')
             }
             return contractCallRes
-          }).catch((e: any) => {
+          }).catch((e: unknown) => {
             throw new Error(
-              `All rpc servers failed eth balance checks: ${String(e)}`
+              `All rpc servers failed eth balance checks: ${this.redactServerUrls(
+                String(e)
+              )}`
             )
           })
 
