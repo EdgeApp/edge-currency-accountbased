@@ -1,7 +1,7 @@
 import { assert } from 'chai'
 import { describe, it } from 'mocha'
 
-import { EthereumEngine } from '../../../src/ethereum/EthereumEngine'
+import type { EthereumEngine } from '../../../src/ethereum/EthereumEngine'
 import {
   BlockscoutAdapter,
   BlockscoutAdapterConfig
@@ -43,7 +43,7 @@ describe('BlockscoutAdapter without a blockscoutApiKey', function () {
   })
 
   it('treats an empty string and an empty list as no key', function () {
-    for (const key of ['', []]) {
+    for (const key of ['', ' ', [], ['', ' ']]) {
       const { adapter } = makeAdapter([HOSTED, INSTANCE], key)
       assert.deepEqual(adapter.config.servers, [INSTANCE])
     }

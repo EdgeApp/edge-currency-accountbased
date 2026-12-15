@@ -41,6 +41,7 @@ import { getEvmScanApiKey } from '../fees/feeProviders'
 import type { BlockscoutAdapterConfig } from './BlockscoutAdapter'
 import { makeEvmScanUrl } from './evmScanUrl'
 import {
+  EvmScanKeyRefusalError,
   GetTxsParams,
   NetworkAdapter,
   RateLimitError
@@ -63,12 +64,27 @@ interface GetEthscanAllTxsResponse {
 
 const NUM_TRANSACTIONS_TO_QUERY = 50
 
+/** Per source, when `fetchInternalTxs` may call it again after a throttle */
+const internalTxsRateLimits = new Map<string, number>()
+/** A throttle clears within the provider's window */
+const RATE_LIMIT_COOLDOWN_MS = 60 * 1000
+
 export interface EvmScanAdapterConfig {
   type: 'evmscan'
   servers: string[]
 
   /** Whether the API supports gastracker module */
   gastrackerSupport?: boolean
+
+  /**
+   * Also serve `txlistinternal` through `fetchInternalTxs`, for a chain whose
+   * primary history source cannot see internal transactions (the Alchemy
+   * adapter on networks without the `internal` category). Off by default:
+   * the engine calls `fetchInternalTxs` on every native-asset sync whose
+   * history lacks internal rows, so turning it on everywhere would add a
+   * request per sync on every chain.
+   */
+  internalTxsSupport?: boolean
 }
 
 export class EvmScanAdapter<
@@ -76,10 +92,17 @@ export class EvmScanAdapter<
     | EvmScanAdapterConfig
     | BlockscoutAdapterConfig = EvmScanAdapterConfig
 > extends NetworkAdapter<Config> {
-  /** Blockscout serves these separately; see `BlockscoutAdapter` */
+  /**
+   * `fetchTxs` folds internal transactions in, so this stays out of the
+   * waterfall unless the config sets `internalTxsSupport`. `BlockscoutAdapter`
+   * always serves them here instead.
+   */
   fetchInternalTxs:
     | ((params: GetTxsParams) => Promise<EthereumNetworkUpdate>)
-    | null = null
+    | null = this.servesInternalTxs()
+    ? async (params: GetTxsParams): Promise<EthereumNetworkUpdate> =>
+        await this.fetchEvmScanInternalTxs(params)
+    : null
 
   /** Extra headers on every `/api` request; subclasses set them per provider */
   protected requestHeaders: Record<string, string> | undefined = undefined
@@ -332,21 +355,96 @@ export class EvmScanAdapter<
         }
       }
 
-      const edgeTransactionsBlockHeightTuple: EdgeTransactionsBlockHeightTuple =
-        {
-          blockHeight: startBlock,
-          edgeTransactions: allTransactions,
-          includesInternal
-        }
-      const maxBlockHeight = allTransactions.reduce((max, tx) => {
-        return Math.max(max, tx.blockHeight)
-      }, 0)
-      return {
-        tokenTxs: new Map([[tokenId, edgeTransactionsBlockHeightTuple]]),
-        blockHeight: maxBlockHeight,
-        server
-      }
+      return this.makeTxsUpdate(tokenId, startBlock, allTransactions, server, {
+        includesInternal
+      })
     }
+
+  /**
+   * Whether `fetchInternalTxs` takes part in the waterfall. Left out without
+   * a server, since `getAllTxsEthscan` answers an empty list with zero rows
+   * that would be marked complete and keep the engine from asking the next
+   * source. Left out on etherscan.io without a key: every call there would
+   * fail; `usableApiKeys` decides what counts as a key.
+   */
+  private servesInternalTxs(): boolean {
+    const { config, ethEngine } = this
+    if (!('internalTxsSupport' in config) || config.internalTxsSupport !== true)
+      return false
+    if (config.servers.length === 0) return false
+    if (ethEngine.networkInfo.disableEvmScanInternal === true) return false
+
+    const hasEtherscanKey =
+      usableApiKeys(ethEngine.initOptions.etherscanApiKey).length > 0
+    return (
+      hasEtherscanKey ||
+      !config.servers.some(server => server.includes('etherscan.io'))
+    )
+  }
+
+  /**
+   * `txlistinternal` for `fetchInternalTxs`, skipped for a minute after the
+   * source throttles. A throttle reply to one wallet pauses every wallet on
+   * the same chain and servers, so each one hands the call straight to the
+   * next source in the waterfall instead of spending a request to rediscover
+   * it.
+   */
+  protected async fetchEvmScanInternalTxs(
+    params: GetTxsParams
+  ): Promise<EthereumNetworkUpdate> {
+    const { startBlock } = params
+    const { chainId } = this.ethEngine.networkInfo.chainParams
+    const source = `${this.config.servers.join(',')} (chain ${chainId})`
+    const pausedUntil = internalTxsRateLimits.get(source) ?? 0
+    if (Date.now() < pausedUntil) {
+      throw new Error(
+        `Internal transactions from ${source} paused ${Math.ceil(
+          (pausedUntil - Date.now()) / 1000
+        )}s after a rate limit`
+      )
+    }
+
+    let response: GetEthscanAllTxsResponse
+    try {
+      response = await this.getAllTxsEthscan(
+        startBlock,
+        null,
+        asEvmScanInternalTransaction,
+        { searchRegularTxs: false }
+      )
+    } catch (error: unknown) {
+      if (error instanceof RateLimitError) {
+        internalTxsRateLimits.set(source, Date.now() + RATE_LIMIT_COOLDOWN_MS)
+      }
+      throw error
+    }
+    const { allTransactions, server } = response
+    return this.makeTxsUpdate(null, startBlock, allTransactions, server, {
+      includesInternal: true
+    })
+  }
+
+  protected makeTxsUpdate(
+    tokenId: EdgeTokenId,
+    startBlock: number,
+    edgeTransactions: EdgeTransactionsBlockHeightTuple['edgeTransactions'],
+    server: string | undefined,
+    options: { includesInternal: boolean }
+  ): EthereumNetworkUpdate {
+    const tuple: EdgeTransactionsBlockHeightTuple = {
+      blockHeight: startBlock,
+      edgeTransactions,
+      includesInternal: options.includesInternal
+    }
+    const maxBlockHeight = edgeTransactions.reduce((max, tx) => {
+      return Math.max(max, tx.blockHeight)
+    }, 0)
+    return {
+      tokenTxs: new Map([[tokenId, tuple]]),
+      blockHeight: maxBlockHeight,
+      server: server ?? ''
+    }
+  }
 
   // TODO: Clean return type
   protected async fetchGetEtherscan(
@@ -542,7 +640,9 @@ export class EvmScanAdapter<
       response.status
     } ${response.message} (results: ${typeof response.result})`
     this.ethEngine.error(message)
-    throw new Error(message)
+    throw isEvmScanKeyRefusalResponse(response)
+      ? new EvmScanKeyRefusalError(message)
+      : new Error(message)
   }
 }
 
@@ -777,6 +877,35 @@ export function isEvmScanRateLimitResponse(
     return true
   }
   return /too many requests|rate limit/i.test(response.message)
+}
+
+/**
+ * Whether a `status: "0"` reply refuses the key itself: missing, invalid, or
+ * on a plan that does not cover the chain. Etherscan puts the text in
+ * `result` ("Missing/Invalid API Key", "Free API access is not supported for
+ * this chain"). Unlike a throttle, waiting does not clear it.
+ */
+export function isEvmScanKeyRefusalResponse(
+  response: EvmScanErrorResponse
+): boolean {
+  return (
+    typeof response.result === 'string' &&
+    /Invalid API Key|Free API access is not supported/i.test(response.result)
+  )
+}
+
+/**
+ * The keys in an API-key init option that can authenticate a request,
+ * trimmed. The app's `env.json` schema fills an unset key with `''` or `[]`
+ * and a list can carry blank entries, so only non-blank strings count.
+ */
+export function usableApiKeys(apiKey: unknown): string[] {
+  const keys: unknown[] = Array.isArray(apiKey) ? apiKey : [apiKey]
+  const usable: string[] = []
+  for (const key of keys) {
+    if (typeof key === 'string' && key.trim() !== '') usable.push(key.trim())
+  }
+  return usable
 }
 
 export interface EvmScanErrorResponse {

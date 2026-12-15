@@ -33,6 +33,21 @@ describe('EvmScanAdapter rate limit classification', function () {
     )
   })
 
+  it('leaves the Etherscan plan refusal alone', function () {
+    // Captured 2026-12-15 from a keyless
+    // https://api.etherscan.io/v2/api?chainid=4663 call. Retrying it as a
+    // throttle would hold a sync open forever instead of moving on to
+    // Blockscout:
+    assert.isFalse(
+      isEvmScanRateLimitResponse({
+        message: 'NOTOK',
+        result:
+          'Free API access is not supported for this chain. Please upgrade your api plan for full chain coverage. https://etherscan.io/apis',
+        status: '0'
+      })
+    )
+  })
+
   it('leaves ordinary empty-result replies alone', function () {
     assert.isFalse(
       isEvmScanRateLimitResponse({

@@ -254,6 +254,17 @@ export class RateLimitError extends Error {
 }
 
 /**
+ * An Etherscan-compatible API refused the key, or a keyless request, as
+ * `isEvmScanKeyRefusalResponse` classifies its reply
+ */
+export class EvmScanKeyRefusalError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'EvmScanKeyRefusalError'
+  }
+}
+
+/**
  * Detects if an RPC error response indicates a rate limit error
  */
 function isRateLimitError(error: any): boolean {

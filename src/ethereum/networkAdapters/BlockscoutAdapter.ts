@@ -1,27 +1,14 @@
-import { EdgeTokenId } from 'edge-core-js/types'
-
 import { EthereumEngine } from '../EthereumEngine'
-import {
-  EdgeTransactionsBlockHeightTuple,
-  EthereumNetworkUpdate
-} from '../EthereumNetwork'
+import { EthereumNetworkUpdate } from '../EthereumNetwork'
 import { asEtherscanGetBlockHeight } from '../ethereumSchema'
 import {
-  asEvmScanInternalTransaction,
   asEvmScanTokenTransaction,
   asEvmScanTransaction,
-  EvmScanAdapter
+  EvmScanAdapter,
+  usableApiKeys
 } from './EvmScanAdapter'
 import { BLOCKSCOUT_PRO_HOST } from './evmScanUrl'
-import { GetTxsParams, RateLimitError } from './networkAdapterTypes'
-
-/**
- * Per-instance moment (ms since epoch) before which `fetchInternalTxs` is
- * skipped after a throttle reply, shared by every wallet on the same
- * instance so one 429 pauses all of them instead of each rediscovering it.
- */
-const internalTxsCooldownUntil = new Map<string, number>()
-const INTERNAL_TXS_COOLDOWN_MS = 60 * 1000
+import { GetTxsParams } from './networkAdapterTypes'
 
 /**
  * Public Blockscout instances sit behind Cloudflare, and some of them (the
@@ -69,7 +56,8 @@ export interface BlockscoutAdapterConfig {
  * transactions are served through `fetchInternalTxs` rather than folded into
  * `fetchTxs`, so a chain whose primary history source cannot see them (the
  * Alchemy adapter on networks without the `internal` category) still gets
- * them merged into every native-asset sync by the engine.
+ * them merged into every native-asset sync by the engine. An `evmscan`
+ * config opts into the same split with `internalTxsSupport`.
  */
 export class BlockscoutAdapter extends EvmScanAdapter<BlockscoutAdapterConfig> {
   // A throttled public instance must not hold a native-asset sync open:
@@ -84,15 +72,8 @@ export class BlockscoutAdapter extends EvmScanAdapter<BlockscoutAdapterConfig> {
     // The hosted API answers 402 without a key, which `throwError` classifies
     // as a rate limit, so `serialServers` would spend its whole backoff (1s,
     // 2s, 4s) rediscovering that on every call before the waterfall reaches an
-    // instance that answers. A keyless build drops the server instead. The
-    // app's `env.json` schema fills an unset key with an empty string or an
-    // empty list rather than leaving it out, so all three shapes mean no key.
-    const { blockscoutApiKey } = ethEngine.initOptions
-    const hasApiKey = Array.isArray(blockscoutApiKey)
-      ? blockscoutApiKey.length > 0
-      : blockscoutApiKey != null && blockscoutApiKey !== ''
-
-    if (!hasApiKey) {
+    // instance that answers. A keyless build drops the server instead.
+    if (usableApiKeys(ethEngine.initOptions.blockscoutApiKey).length === 0) {
       this.config = {
         ...config,
         servers: config.servers.filter(server => {
@@ -180,60 +161,6 @@ export class BlockscoutAdapter extends EvmScanAdapter<BlockscoutAdapterConfig> {
 
   fetchInternalTxs:
     | ((params: GetTxsParams) => Promise<EthereumNetworkUpdate>)
-    | null = async (params: GetTxsParams): Promise<EthereumNetworkUpdate> => {
-    const { startBlock } = params
-    const cooldownKey = this.config.servers.join(',')
-    const cooldownUntil = internalTxsCooldownUntil.get(cooldownKey) ?? 0
-    if (Date.now() < cooldownUntil) {
-      throw new Error(
-        `Blockscout internal transactions paused ${Math.ceil(
-          (cooldownUntil - Date.now()) / 1000
-        )}s after a rate limit`
-      )
-    }
-
-    let response: Awaited<ReturnType<typeof this.getAllTxsEthscan>>
-    try {
-      response = await this.getAllTxsEthscan(
-        startBlock,
-        null,
-        asEvmScanInternalTransaction,
-        { searchRegularTxs: false }
-      )
-    } catch (error: unknown) {
-      if (error instanceof RateLimitError) {
-        internalTxsCooldownUntil.set(
-          cooldownKey,
-          Date.now() + INTERNAL_TXS_COOLDOWN_MS
-        )
-      }
-      throw error
-    }
-    const { allTransactions, server } = response
-    return this.makeTxsUpdate(null, startBlock, allTransactions, server, {
-      includesInternal: true
-    })
-  }
-
-  private makeTxsUpdate(
-    tokenId: EdgeTokenId,
-    startBlock: number,
-    edgeTransactions: EdgeTransactionsBlockHeightTuple['edgeTransactions'],
-    server: string | undefined,
-    options: { includesInternal: boolean }
-  ): EthereumNetworkUpdate {
-    const tuple: EdgeTransactionsBlockHeightTuple = {
-      blockHeight: startBlock,
-      edgeTransactions,
-      includesInternal: options.includesInternal
-    }
-    const maxBlockHeight = edgeTransactions.reduce((max, tx) => {
-      return Math.max(max, tx.blockHeight)
-    }, 0)
-    return {
-      tokenTxs: new Map([[tokenId, tuple]]),
-      blockHeight: maxBlockHeight,
-      server: server ?? ''
-    }
-  }
+    | null = async (params: GetTxsParams): Promise<EthereumNetworkUpdate> =>
+    await this.fetchEvmScanInternalTxs(params)
 }
