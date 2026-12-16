@@ -65,6 +65,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'THORChain Stagenet',
   pluginId: 'thorchainrunestagenet',
   walletType: 'wallet:thorchainrunestagenet',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://viewblock.io/thorchain/address/%s?network=stagenet',

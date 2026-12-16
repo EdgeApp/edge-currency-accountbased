@@ -9,7 +9,11 @@ import {
   EthereumInfoPayload,
   EthereumNetworkInfo
 } from '../ethereumTypes'
-import { evmCustomFeeTemplate, evmMemoOptions } from './ethereumCommonInfo'
+import {
+  evmCustomFeeTemplate,
+  evmMemoOptions,
+  hasEvmTokenDetection
+} from './ethereumCommonInfo'
 
 const builtinTokens: EdgeTokenMap = {
   '8c97f94b2cdbf7dc0098057334d9908c4dc0a885': {
@@ -158,6 +162,7 @@ export const filecoinfevmcalibration = makeOuterPlugin<
   asInfoPayload: asEthereumInfoPayload,
   createTokenId: createEvmTokenId,
   networkInfo,
+  detectsTokens: hasEvmTokenDetection,
 
   async getInnerPlugin() {
     return await import(

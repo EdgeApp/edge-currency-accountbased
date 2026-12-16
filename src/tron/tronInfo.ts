@@ -122,6 +122,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'Tron',
   pluginId: 'tron',
   walletType: 'wallet:tron',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://tronscan.org/#/address/%s',

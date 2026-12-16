@@ -12,6 +12,7 @@ import {
 import {
   evmCustomFeeTemplate,
   evmMemoOptions,
+  hasEvmTokenDetection,
   makeEvmDefaultSettings
 } from './ethereumCommonInfo'
 
@@ -165,6 +166,7 @@ export const filecoinfevm = makeOuterPlugin<
   asInfoPayload: asEthereumInfoPayload,
   createTokenId: createEvmTokenId,
   networkInfo,
+  detectsTokens: hasEvmTokenDetection,
 
   async getInnerPlugin() {
     return await import(

@@ -72,6 +72,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'THORChain',
   pluginId: 'thorchainrune',
   walletType: 'wallet:thorchainrune',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://viewblock.io/thorchain/address/%s',

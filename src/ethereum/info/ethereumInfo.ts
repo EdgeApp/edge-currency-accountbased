@@ -14,6 +14,7 @@ import {
   evmCustomFeeTemplate,
   evmCustomTokenTemplate,
   evmMemoOptions,
+  hasEvmTokenDetection,
   makeEvmDefaultSettings
 } from './ethereumCommonInfo'
 
@@ -1290,6 +1291,7 @@ export const ethereum = makeOuterPlugin<
   builtinTokens,
   currencyInfo,
   networkInfo,
+  detectsTokens: hasEvmTokenDetection,
   otherMethodNames: ethOtherMethodNames,
 
   async getInnerPlugin() {

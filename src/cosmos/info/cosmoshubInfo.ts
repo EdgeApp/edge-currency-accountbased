@@ -36,6 +36,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'Cosmos Hub',
   pluginId: 'cosmoshub',
   walletType: 'wallet:cosmoshub',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://www.mintscan.io/cosmos/address/%s',

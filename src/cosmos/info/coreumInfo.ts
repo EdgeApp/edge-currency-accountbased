@@ -164,6 +164,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'TX',
   pluginId: 'coreum',
   walletType: 'wallet:coreum',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://explorer.coreum.com/coreum/accounts/%s',

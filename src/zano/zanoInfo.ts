@@ -151,6 +151,7 @@ export const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'Zano',
   pluginId: 'zano',
   walletType: 'wallet:zano',
+  hasTokenDetection: true,
   requiredConfirmations: 10,
 
   // Explorers:

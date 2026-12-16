@@ -43,6 +43,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'Axelar',
   pluginId: 'axelar',
   walletType: 'wallet:axelar',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://www.mintscan.io/axelar/address/%s',

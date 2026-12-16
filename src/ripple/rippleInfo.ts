@@ -20,6 +20,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'XRPL',
   pluginId: 'ripple',
   walletType: 'wallet:ripple',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://xrpscan.com/account/%s',

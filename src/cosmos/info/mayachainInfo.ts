@@ -47,6 +47,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'MAYAChain',
   pluginId: 'mayachain',
   walletType: 'wallet:mayachain',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://mayascan.org/address/%s',

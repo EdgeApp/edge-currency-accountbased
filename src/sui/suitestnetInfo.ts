@@ -32,6 +32,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'Sui Testnet',
   pluginId: 'suitestnet',
   walletType: 'wallet:suitestnet',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://testnet.suivision.xyz/account/%s',

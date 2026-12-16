@@ -13,6 +13,7 @@ import {
   evmCustomFeeTemplate,
   evmCustomTokenTemplate,
   evmMemoOptions,
+  hasEvmTokenDetection,
   makeEvmDefaultSettings
 } from './ethereumCommonInfo'
 
@@ -127,6 +128,7 @@ export const amoy = makeOuterPlugin<
   asInfoPayload: asEthereumInfoPayload,
   createTokenId: createEvmTokenId,
   networkInfo,
+  detectsTokens: hasEvmTokenDetection,
 
   async getInnerPlugin() {
     return await import(

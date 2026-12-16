@@ -86,8 +86,8 @@ export interface OuterPlugin<
   /**
    * Sets `EdgeCurrencyInfo.hasTokenDetection` when the network info decides
    * it, given the info payload the plugin starts with. The core copies
-   * `currencyInfo` once, so a payload that arrives later changes the engine
-   * right away but this flag only on the next launch.
+   * `currencyInfo` once, so a payload that arrives later reaches the engines
+   * created after it, but this flag only on the next launch.
    */
   detectsTokens?: (
     networkInfo: NetworkInfo,
