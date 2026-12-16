@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 4.111.0 (2026-12-16)
+
 - added: (Zcash) Custom lightwalletd server setting for wallet sync; when enabled, wallets sync through the first custom server
 - changed: (Zcash) Upgrade `zcash-native` to 0.2.0, which supports the NU8 network upgrade (mainnet block 3,685,000)
 - changed: (Zcash) Stop offering a Sapling receive address, since NU8 (ZIP 219) closes the Sapling pool to deposits from other pools
