@@ -53,3 +53,18 @@ export function makeEvmDefaultSettings(
     ...asEthereumUserSettings({})
   }
 }
+
+/**
+ * True when one of the network's adapters reports balances for every known
+ * token: Alchemy, or an RPC adapter with a balance-checker contract.
+ * The engine then enables tokens it finds without user action.
+ */
+export function hasEvmTokenDetection(
+  networkInfo: EthereumNetworkInfo
+): boolean {
+  return networkInfo.networkAdapterConfigs.some(
+    config =>
+      config.type === 'alchemy' ||
+      (config.type === 'rpc' && config.ethBalCheckerContract != null)
+  )
+}
