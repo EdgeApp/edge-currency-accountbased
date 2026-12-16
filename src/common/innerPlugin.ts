@@ -83,6 +83,17 @@ export interface OuterPlugin<
   networkInfo: NetworkInfo
   otherMethodNames?: ReadonlyArray<string & keyof Tools>
 
+  /**
+   * Sets `EdgeCurrencyInfo.hasTokenDetection` when the network info decides
+   * it, given the info payload the plugin starts with. The core copies
+   * `currencyInfo` once, so a payload that arrives later changes the engine
+   * right away but this flag only on the next launch.
+   */
+  detectsTokens?: (
+    networkInfo: NetworkInfo,
+    infoPayload?: InfoPayload
+  ) => boolean
+
   checkEnvironment?: () => void
   getInnerPlugin: () => Promise<InnerPlugin<NetworkInfo, Tools, InfoPayload>>
 }
@@ -113,15 +124,23 @@ export function makeOuterPlugin<
   return (env: EdgeCorePluginOptions): EdgeCurrencyPlugin => {
     const {
       builtinTokens = {},
-      currencyInfo,
       networkInfo: defaultNetworkInfo,
       asInfoPayload,
+      detectsTokens,
       createTokenId,
       otherMethodNames = [],
       checkEnvironment = () => {}
     } = template
 
     updateBuiltinTokens(env.infoPayload)
+
+    const currencyInfo: EdgeCurrencyInfo = { ...template.currencyInfo }
+    if (detectsTokens != null) {
+      currencyInfo.hasTokenDetection = detectsTokens(
+        defaultNetworkInfo,
+        asMaybe(asInfoPayload)(env.infoPayload)
+      )
+    }
 
     const innerEnv: PluginEnvironment<NetworkInfo> = {
       ...env,

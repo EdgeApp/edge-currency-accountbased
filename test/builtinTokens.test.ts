@@ -1,31 +1,9 @@
 import { expect } from 'chai'
-import { EdgeCorePluginOptions, makeFakeIo } from 'edge-core-js'
 import { describe, it } from 'mocha'
 
 import { makeMetaTokens } from '../src/common/tokenHelpers'
 import plugins from '../src/index'
-import { fakeLog } from './fake/fakeLog'
-
-const fakeIo = makeFakeIo()
-const fakePluginOptions: EdgeCorePluginOptions = {
-  infoPayload: {},
-  initOptions: {},
-  io: fakeIo,
-  log: fakeLog,
-  nativeIo: {
-    'edge-currency-accountbased': {
-      piratechain: {},
-      zcash: {}
-    },
-    monero: {},
-    // Mirrors a healthy native module: react-native-zano >=0.5.0 fails
-    // closed at construction when the iOS side reports no document
-    // directory, since that means the wallet directory could not be
-    // created or excluded from device backups.
-    zano: { documentDirectory: '/fake/documents' }
-  },
-  pluginDisklet: fakeIo.disklet
-}
+import { fakePluginOptions } from './fake/fakePluginOptions'
 
 const pluginIds = Object.keys(plugins) as Array<keyof typeof plugins>
 const pluginsWithoutMetatokens: Record<string, boolean> = {

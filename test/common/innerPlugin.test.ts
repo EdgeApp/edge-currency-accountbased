@@ -1,32 +1,21 @@
 import { expect } from 'chai'
 import { asObject } from 'cleaners'
 import type {
-  EdgeCorePluginOptions,
   EdgeCurrencyInfo,
   EdgeCurrencyPlugin,
   EdgeCurrencyTools,
   EdgeLog,
   JsonObject
 } from 'edge-core-js'
-import { makeFakeIo } from 'edge-core-js'
 import { describe, it } from 'mocha'
 
 import type { InnerPlugin } from '../../src/common/innerPlugin'
 import { makeOuterPlugin } from '../../src/common/innerPlugin'
 import { expectRejection } from '../expectRejection'
 import { fakeLog } from '../fake/fakeLog'
+import { fakePluginOptions } from '../fake/fakePluginOptions'
 
 type FakeInnerPlugin = InnerPlugin<{}, EdgeCurrencyTools, {}>
-
-const fakeIo = makeFakeIo()
-const fakePluginOptions: EdgeCorePluginOptions = {
-  infoPayload: {},
-  initOptions: {},
-  io: fakeIo,
-  log: fakeLog,
-  nativeIo: {},
-  pluginDisklet: fakeIo.disklet
-}
 
 const fakeCurrencyInfo: EdgeCurrencyInfo = {
   addressExplorer: '',

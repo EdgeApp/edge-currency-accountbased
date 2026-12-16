@@ -17,6 +17,7 @@ import { BroadcastResults, EthereumNetworkUpdate } from '../EthereumNetwork'
 import { asEtherscanGetBlockHeight } from '../ethereumSchema'
 import { asRpcResultString, RpcResultString } from '../ethereumTypes'
 import { resolveServerApiKey } from './apiKeyTemplate'
+import { hasBalanceChecker } from './balanceChecker'
 import { NetworkAdapter } from './networkAdapterTypes'
 
 export interface RpcAdapterConfig {
@@ -344,87 +345,86 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
    * Check the eth-balance-checker contract for balances
    */
   // fetchTokenBalances is defined on this adapter only if ethBalCheckerContract is defined
-  fetchTokenBalances =
-    this.config.ethBalCheckerContract == null
-      ? null
-      : async (): Promise<EthereumNetworkUpdate> => {
-          const { allTokensMap, networkInfo, walletLocalData } = this.ethEngine
-          const { chainParams } = networkInfo
+  fetchTokenBalances = !hasBalanceChecker(this.config)
+    ? null
+    : async (): Promise<EthereumNetworkUpdate> => {
+        const { allTokensMap, networkInfo, walletLocalData } = this.ethEngine
+        const { chainParams } = networkInfo
 
-          const tokenBal: EthereumNetworkUpdate['tokenBal'] = new Map()
-          const detectedTokenIds: string[] = []
-          const ethBalCheckerContract = this.config.ethBalCheckerContract
-          if (ethBalCheckerContract == null) return {}
+        const tokenBal: EthereumNetworkUpdate['tokenBal'] = new Map()
+        const detectedTokenIds: string[] = []
+        const ethBalCheckerContract = this.config.ethBalCheckerContract
+        if (ethBalCheckerContract == null) return {}
 
-          // Address for querying ETH balance on ETH network, POL on POL, etc.
-          const mainnetAssetAddr = '0x0000000000000000000000000000000000000000'
-          const balanceQueryAddrs = [mainnetAssetAddr]
-          for (const rawToken of Object.values(this.ethEngine.allTokensMap)) {
-            const token = asMaybeContractLocation(rawToken.networkLocation)
-            if (token != null) balanceQueryAddrs.unshift(token.contractAddress)
-          }
-
-          const balances = await this.serialServers(async baseUrl => {
-            const ethProvider = new ethers.providers.JsonRpcProvider(
-              baseUrl,
-              chainParams.chainId
-            )
-
-            const contract = new ethers.Contract(
-              ethBalCheckerContract,
-              ETH_BAL_CHECKER_ABI,
-              ethProvider
-            )
-
-            const contractCallRes = await contract.balances(
-              [walletLocalData.publicKey],
-              balanceQueryAddrs
-            )
-            if (contractCallRes.length !== balanceQueryAddrs.length) {
-              throw new Error('checkEthBalChecker balances length mismatch')
-            }
-            return contractCallRes
-          }).catch((e: unknown) => {
-            // ethers quotes the keyed server URL in its errors:
-            throw new Error(
-              `All rpc servers failed eth balance checks: ${String(
-                redactUrls(e, this.config.servers)
-              )}`
-            )
-          })
-
-          // Parse data from smart contract call
-          for (let i = 0; i < balances.length; i++) {
-            const tokenAddr = balanceQueryAddrs[i].toLowerCase()
-            const balanceBn = ethers.BigNumber.from(balances[i])
-
-            let tokenId: EdgeTokenId
-            if (tokenAddr === mainnetAssetAddr) {
-              tokenId = null
-            } else {
-              tokenId = tokenAddr.replace('0x', '')
-
-              // Notify the core that activity was detected on this token
-              if (balanceBn.gt(ethers.constants.Zero))
-                detectedTokenIds.push(tokenId)
-
-              const token = allTokensMap[tokenId]
-              if (token == null) {
-                this.logError(
-                  'checkEthBalChecker',
-                  new Error(
-                    `checkEthBalChecker missing builtinToken: ${tokenAddr}`
-                  )
-                )
-                continue
-              }
-            }
-
-            tokenBal.set(tokenId, balanceBn.toString())
-          }
-
-          return { tokenBal, detectedTokenIds, server: 'ethBalChecker' }
+        // Address for querying ETH balance on ETH network, POL on POL, etc.
+        const mainnetAssetAddr = '0x0000000000000000000000000000000000000000'
+        const balanceQueryAddrs = [mainnetAssetAddr]
+        for (const rawToken of Object.values(this.ethEngine.allTokensMap)) {
+          const token = asMaybeContractLocation(rawToken.networkLocation)
+          if (token != null) balanceQueryAddrs.unshift(token.contractAddress)
         }
+
+        const balances = await this.serialServers(async baseUrl => {
+          const ethProvider = new ethers.providers.JsonRpcProvider(
+            baseUrl,
+            chainParams.chainId
+          )
+
+          const contract = new ethers.Contract(
+            ethBalCheckerContract,
+            ETH_BAL_CHECKER_ABI,
+            ethProvider
+          )
+
+          const contractCallRes = await contract.balances(
+            [walletLocalData.publicKey],
+            balanceQueryAddrs
+          )
+          if (contractCallRes.length !== balanceQueryAddrs.length) {
+            throw new Error('checkEthBalChecker balances length mismatch')
+          }
+          return contractCallRes
+        }).catch((e: unknown) => {
+          // ethers quotes the keyed server URL in its errors:
+          throw new Error(
+            `All rpc servers failed eth balance checks: ${String(
+              redactUrls(e, this.config.servers)
+            )}`
+          )
+        })
+
+        // Parse data from smart contract call
+        for (let i = 0; i < balances.length; i++) {
+          const tokenAddr = balanceQueryAddrs[i].toLowerCase()
+          const balanceBn = ethers.BigNumber.from(balances[i])
+
+          let tokenId: EdgeTokenId
+          if (tokenAddr === mainnetAssetAddr) {
+            tokenId = null
+          } else {
+            tokenId = tokenAddr.replace('0x', '')
+
+            // Notify the core that activity was detected on this token
+            if (balanceBn.gt(ethers.constants.Zero))
+              detectedTokenIds.push(tokenId)
+
+            const token = allTokensMap[tokenId]
+            if (token == null) {
+              this.logError(
+                'checkEthBalChecker',
+                new Error(
+                  `checkEthBalChecker missing builtinToken: ${tokenAddr}`
+                )
+              )
+              continue
+            }
+          }
+
+          tokenBal.set(tokenId, balanceBn.toString())
+        }
+
+        return { tokenBal, detectedTokenIds, server: 'ethBalChecker' }
+      }
 
   private addRpcApiKey(url: string): string {
     return resolveServerApiKey(url, this.ethEngine)
