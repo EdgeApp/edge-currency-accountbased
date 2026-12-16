@@ -43,6 +43,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'Nyx',
   pluginId: 'nym',
   walletType: 'wallet:nym',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://nym.explorers.guru/account/%s',

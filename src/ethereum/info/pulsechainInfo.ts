@@ -13,6 +13,7 @@ import {
   evmCustomFeeTemplate,
   evmCustomTokenTemplate,
   evmMemoOptions,
+  hasEvmTokenDetection,
   makeEvmDefaultSettings
 } from './ethereumCommonInfo'
 
@@ -103,6 +104,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   memoOptions: evmMemoOptions,
   pluginId: 'pulsechain',
   walletType: 'wallet:pulsechain',
+  hasTokenDetection: hasEvmTokenDetection(networkInfo),
 
   // Explorers:
   addressExplorer: 'https://scan.pulsechainfoundation.org/#/address/%s',

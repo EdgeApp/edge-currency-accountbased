@@ -13,6 +13,7 @@ import {
   evmCustomFeeTemplate,
   evmCustomTokenTemplate,
   evmMemoOptions,
+  hasEvmTokenDetection,
   makeEvmDefaultSettings
 } from './ethereumCommonInfo'
 
@@ -165,6 +166,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   memoOptions: evmMemoOptions,
   pluginId: 'hyperevm',
   walletType: 'wallet:hyperevm',
+  hasTokenDetection: hasEvmTokenDetection(networkInfo),
 
   // Explorers:
   addressExplorer: 'https://hyperevmscan.io/address/%s',

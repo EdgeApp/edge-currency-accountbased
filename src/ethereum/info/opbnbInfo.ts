@@ -13,6 +13,7 @@ import {
   evmCustomFeeTemplate,
   evmCustomTokenTemplate,
   evmMemoOptions,
+  hasEvmTokenDetection,
   makeEvmDefaultSettings
 } from './ethereumCommonInfo'
 
@@ -103,6 +104,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   memoOptions: evmMemoOptions,
   pluginId: 'opbnb',
   walletType: 'wallet:opbnb',
+  hasTokenDetection: hasEvmTokenDetection(networkInfo),
 
   // Explorers:
   addressExplorer: 'https://opbnbscan.com/address/%s',

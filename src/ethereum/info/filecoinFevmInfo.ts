@@ -12,6 +12,7 @@ import {
 import {
   evmCustomFeeTemplate,
   evmMemoOptions,
+  hasEvmTokenDetection,
   makeEvmDefaultSettings
 } from './ethereumCommonInfo'
 
@@ -104,6 +105,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   pluginId: 'filecoinfevm',
   requiredConfirmations: 900,
   walletType: 'wallet:filecoinfevm',
+  hasTokenDetection: hasEvmTokenDetection(networkInfo),
 
   // Explorers:
   addressExplorer: 'https://filfox.info/en/address/%s',

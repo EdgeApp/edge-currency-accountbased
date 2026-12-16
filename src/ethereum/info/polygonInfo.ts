@@ -13,6 +13,7 @@ import {
   evmCustomFeeTemplate,
   evmCustomTokenTemplate,
   evmMemoOptions,
+  hasEvmTokenDetection,
   makeEvmDefaultSettings
 } from './ethereumCommonInfo'
 
@@ -232,6 +233,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   memoOptions: evmMemoOptions,
   pluginId: 'polygon', // matching mnemonic here
   walletType: 'wallet:polygon',
+  hasTokenDetection: hasEvmTokenDetection(networkInfo),
 
   // Explorers:
   addressExplorer: 'https://polygonscan.com/address/%s',

@@ -13,6 +13,7 @@ import {
   evmCustomFeeTemplate,
   evmCustomTokenTemplate,
   evmMemoOptions,
+  hasEvmTokenDetection,
   makeEvmDefaultSettings
 } from './ethereumCommonInfo'
 
@@ -108,6 +109,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   memoOptions: evmMemoOptions,
   pluginId: 'sepolia',
   walletType: 'wallet:sepolia',
+  hasTokenDetection: hasEvmTokenDetection(networkInfo),
 
   // Explorers:
   addressExplorer: 'https://sepolia.etherscan.io/address/%s',

@@ -35,6 +35,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'Algorand Testnet',
   pluginId: 'algorandtestnet',
   walletType: 'wallet:algorandtestnet',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://testnet.algoexplorer.io/address/%s',

@@ -9,7 +9,11 @@ import {
   EthereumInfoPayload,
   EthereumNetworkInfo
 } from '../ethereumTypes'
-import { evmCustomFeeTemplate, evmMemoOptions } from './ethereumCommonInfo'
+import {
+  evmCustomFeeTemplate,
+  evmMemoOptions,
+  hasEvmTokenDetection
+} from './ethereumCommonInfo'
 
 const builtinTokens: EdgeTokenMap = {
   '8c97f94b2cdbf7dc0098057334d9908c4dc0a885': {
@@ -98,6 +102,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   pluginId: 'filecoinfevmcalibration',
   requiredConfirmations: 900,
   walletType: 'wallet:filecoinfevmcalibration',
+  hasTokenDetection: hasEvmTokenDetection(networkInfo),
 
   // Explorers:
   addressExplorer: 'https://calibration.filfox.info/en/address/%s',

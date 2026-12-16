@@ -237,6 +237,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'Solana',
   pluginId: 'solana',
   walletType: 'wallet:solana',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://explorer.solana.com/address/%s',

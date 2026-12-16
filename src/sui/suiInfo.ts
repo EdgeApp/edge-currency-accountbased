@@ -33,6 +33,7 @@ export const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'Sui',
   pluginId: 'sui',
   walletType: 'wallet:sui',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://suivision.xyz/account/%s',

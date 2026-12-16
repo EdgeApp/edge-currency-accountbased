@@ -42,6 +42,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'Algorand',
   pluginId: 'algorand',
   walletType: 'wallet:algorand',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://allo.info/account/%s',

@@ -67,6 +67,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   chainDisplayName: 'Osmosis',
   pluginId: 'osmosis',
   walletType: 'wallet:osmosis',
+  hasTokenDetection: true,
 
   // Explorers:
   addressExplorer: 'https://www.mintscan.io/osmosis/address/%s',
