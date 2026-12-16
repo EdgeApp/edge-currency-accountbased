@@ -692,16 +692,14 @@ export class ZcashEngine extends CurrencyEngine<
   async getAddresses(): Promise<EdgeAddress[]> {
     const getSynchronizerAddresses = async (): Promise<EdgeAddress[]> => {
       const synchronizer = await this.synchronizerPromise
-      const { saplingAddress, transparentAddress, unifiedAddress } =
+      const { transparentAddress, unifiedAddress } =
         await synchronizer.deriveUnifiedAddress()
+      // No Sapling address: from NU8, ZIP 219 lets value into Sapling only
+      // from Sapling, so most senders could not pay one.
       const addresses: EdgeAddress[] = [
         {
           addressType: 'unifiedAddress',
           publicAddress: unifiedAddress
-        },
-        {
-          addressType: 'saplingAddress',
-          publicAddress: saplingAddress
         },
         {
           addressType: 'transparentAddress',
@@ -719,7 +717,7 @@ export class ZcashEngine extends CurrencyEngine<
       return await getSynchronizerAddresses()
     } else {
       getSynchronizerAddresses().catch(e => {
-        throw e
+        this.warn('getAddresses: refreshing cached addresses failed: ', e)
       })
       return this.otherData.cachedAddresses
     }
