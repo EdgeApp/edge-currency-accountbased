@@ -73,6 +73,8 @@ export class ZcashTools implements EdgeCurrencyTools {
   }
 
   async getNewWalletBirthdayBlockheight(): Promise<number> {
+    // Always the default server: tools never see the user's settings. The
+    // custom lightwalletd server setting applies to engine sync only.
     return await this.nativeTools.getBirthdayHeight(
       this.networkInfo.rpcNode.defaultHost,
       this.networkInfo.rpcNode.defaultPort

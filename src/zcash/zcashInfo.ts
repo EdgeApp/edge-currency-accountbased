@@ -28,6 +28,11 @@ export const currencyInfo: EdgeCurrencyInfo = {
   unsafeSyncNetwork: true,
   walletType: 'wallet:zcash',
 
+  defaultSettings: {
+    enableCustomServers: false,
+    customServers: []
+  },
+
   // Explorers:
   addressExplorer: 'https://blockchair.com/zcash/address/%s?from=edgeapp',
   transactionExplorer:
