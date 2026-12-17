@@ -586,8 +586,7 @@ export class PolkadotEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
-    await this.tools.connectApi(this.walletId)
-    this.api = this.tools.polkadotApi
+    this.api = await this.tools.connectApi(this)
     this.minimumAddressBalance =
       this.api.consts.balances.existentialDeposit.toString()
     this.addToLoop('queryBlockheight', BLOCKCHAIN_POLL_MILLISECONDS)
@@ -614,7 +613,7 @@ export class PolkadotEngine extends CurrencyEngine<
 
   async killEngine(): Promise<void> {
     await super.killEngine()
-    await this.tools.disconnectApi(this.walletId)
+    await this.tools.disconnectApi(this)
   }
 
   async resyncBlockchain(): Promise<void> {
