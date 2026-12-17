@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- fixed: (Polkadot) Report a `NetworkError` instead of crashing when a spend starts before the node connects
+- fixed: (Polkadot) Reconnect to the node after an outage instead of staying offline until restart
+
 ## 4.111.0 (2026-12-16)
 
 - added: (Zcash) Custom lightwalletd server setting for wallet sync; when enabled, wallets sync through the first custom server
