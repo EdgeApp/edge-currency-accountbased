@@ -19,6 +19,7 @@ import {
   EdgeWalletInfo,
   InsufficientFundsError,
   JsonObject,
+  NetworkError,
   NoAmountSpecifiedError
 } from 'edge-core-js/types'
 import { base16 } from 'rfc4648'
@@ -67,6 +68,19 @@ const TRANSACTION_POLL_MILLISECONDS = getRandomDelayMs(20000)
 const SUBSCAN_RETRY_LIMIT = 3
 const SUBSCAN_RETRY_MILLISECONDS = 1000
 
+/**
+ * How long a spend waits for the node connection before it reports the
+ * network as unreachable.
+ */
+const API_CONNECT_WAIT_MILLISECONDS = 10000
+
+/** Resolves with the node API once `startEngine` connects. */
+interface ApiReady {
+  promise: Promise<ApiPromise>
+  resolve: (api: ApiPromise) => void
+  resolved: boolean
+}
+
 export class PolkadotEngine extends CurrencyEngine<
   PolkadotTools,
   SafePolkadotWalletInfo,
@@ -76,11 +90,30 @@ export class PolkadotEngine extends CurrencyEngine<
   initOptions: PolkadotInitOptions
   networkInfo: PolkadotNetworkInfo
   otherData!: PolkadotWalletOtherData
-  api!: ApiPromise
   keypair!: Keyring
   lightMode: boolean
   nonce: number
   private readonly queryTxMutex = makeMutex()
+
+  /** How long `getApi` waits for the node connection. */
+  apiConnectWaitMs: number = API_CONNECT_WAIT_MILLISECONDS
+
+  /** The node API, while the engine runs and its connection is up. */
+  private api: ApiPromise | undefined
+  private apiReady: ApiReady = makeApiReady()
+  /**
+   * Wakes calls waiting on a dropped socket when `killEngine` drops its
+   * API, or `renewApi` replaces it.
+   */
+  private readonly apiReplacedListeners = new Set<() => void>()
+  /** Set while `renewApi` opens a new connection. */
+  private renewingApi = false
+
+  /** Counts `startEngine` and `killEngine` calls, to spot a superseded start. */
+  private connectGeneration = 0
+  private started = false
+  /** Holds this start's place on the shared node connection. */
+  private apiSubscriber: object = {}
 
   constructor(
     env: PluginEnvironment<PolkadotNetworkInfo>,
@@ -100,13 +133,111 @@ export class PolkadotEngine extends CurrencyEngine<
     this.otherData = asPolkadotWalletOtherData(raw)
   }
 
-  getRecipientBalance = async (recipient: string): Promise<string> => {
+  async getRecipientBalance(
+    api: ApiPromise,
+    recipient: string
+  ): Promise<string> {
     try {
-      const account = await this.api.query.system.account(recipient)
+      const account = await api.query.system.account(recipient)
       return account.data.free.toString()
     } catch (e: any) {
       // API returns valid response for empty accounts. For other errors just assume the recipient's account is sufficient.
       return this.minimumAddressBalance
+    }
+  }
+
+  /**
+   * Returns the node API once it is connected. The connection opens in
+   * `startEngine`, so a spend can arrive before it exists, and its socket
+   * can drop and reconnect while the engine runs. Waits a bounded time for
+   * either, following a restart's API if `killEngine` replaces the one it
+   * waits on, then reports the network as unreachable.
+   */
+  private async getApi(): Promise<ApiPromise> {
+    const deadline = Date.now() + this.apiConnectWaitMs
+    let api: ApiPromise | undefined
+    while (true) {
+      api = this.api
+      if (api?.isConnected === true) return api
+      const out = await this.waitForApi(api, deadline - Date.now())
+      if (out === 'timeout') break
+      if (out !== 'replaced') return out
+    }
+    if (api != null && !api.isConnected) this.renewApi(api)
+    throw new NetworkError(
+      `Unable to connect to the ${this.currencyInfo.chainDisplayName} network. Wait for the wallet to connect, then try again.`
+    )
+  }
+
+  /**
+   * Swaps a socket that stayed down through a whole `getApi` wait for a
+   * new connection, which opens once the node answers. The provider
+   * retries a dropped socket by itself, but its socket can also stay down
+   * after the node returns, which left the wallet offline until the app
+   * restarted. Calls waiting on the stale API get the new one.
+   */
+  private renewApi(stale: ApiPromise): void {
+    if (this.renewingApi || !this.started) return
+    this.renewingApi = true
+    const generation = this.connectGeneration
+    this.log.warn('Node connection is down, opening a new one')
+    this.tools
+      .renewApi(stale, this.apiSubscriber)
+      .then(api => {
+        // A kill released this start's place on the connection:
+        if (generation !== this.connectGeneration) return
+        this.log.warn('Opened a new node connection')
+        this.api = api
+        for (const onReplaced of [...this.apiReplacedListeners]) onReplaced()
+      })
+      .catch((error: unknown) => {
+        if (generation !== this.connectGeneration) return
+        this.log.warn(`Opening a new node connection failed: ${String(error)}`)
+      })
+      .finally(() => {
+        this.renewingApi = false
+      })
+  }
+
+  /**
+   * Waits up to `waitMs` for the engine's API to connect. Reports
+   * `replaced` when `killEngine` drops the disconnected API being waited on.
+   */
+  private async waitForApi(
+    api: ApiPromise | undefined,
+    waitMs: number
+  ): Promise<ApiPromise | 'replaced' | 'timeout'> {
+    if (waitMs <= 0) return 'timeout'
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let onConnected: (() => void) | undefined
+    let onReplaced: (() => void) | undefined
+    const timeout = new Promise<'timeout'>(resolve => {
+      timer = setTimeout(() => resolve('timeout'), waitMs)
+    })
+    const waits: Array<Promise<ApiPromise | 'replaced' | 'timeout'>> = [timeout]
+    if (api == null) {
+      waits.push(this.apiReady.promise)
+    } else {
+      waits.push(
+        new Promise<ApiPromise>(resolve => {
+          // Attached in the same tick as the `isConnected` check in
+          // `getApi`, so that a reconnect cannot fall between them:
+          onConnected = () => resolve(api)
+          api.once('connected', onConnected)
+        }),
+        new Promise<'replaced'>(resolve => {
+          onReplaced = () => resolve('replaced')
+          this.apiReplacedListeners.add(onReplaced)
+        })
+      )
+    }
+
+    try {
+      return await Promise.race(waits)
+    } finally {
+      clearTimeout(timer)
+      if (api != null && onConnected != null) api.off('connected', onConnected)
+      if (onReplaced != null) this.apiReplacedListeners.delete(onReplaced)
     }
   }
 
@@ -165,7 +296,8 @@ export class PolkadotEngine extends CurrencyEngine<
   }
 
   async queryBalance(): Promise<void> {
-    const accountBalanceRes = await this.api.query.system.account(
+    const api = await this.getApi()
+    const accountBalanceRes = await api.query.system.account(
       this.walletInfo.keys.publicKey
     )
     this.nonce = accountBalanceRes.nonce.toNumber()
@@ -177,7 +309,7 @@ export class PolkadotEngine extends CurrencyEngine<
       const networkLocation = asMaybeContractLocation(token.networkLocation)
       if (networkLocation == null) continue
 
-      const tokenBalanceRes = await this.api.query.assets.account<
+      const tokenBalanceRes = await api.query.assets.account<
         Option<PalletAssetsAssetAccount>
       >(networkLocation.contractAddress, this.walletInfo.keys.publicKey)
 
@@ -191,7 +323,8 @@ export class PolkadotEngine extends CurrencyEngine<
 
   async queryBlockheight(): Promise<void> {
     try {
-      const response = await this.api.rpc.chain.getBlock()
+      const api = await this.getApi()
+      const response = await api.rpc.chain.getBlock()
       const height = response.block.header.number.toNumber()
       this.updateBlockHeight(height)
     } catch (e: any) {
@@ -586,10 +719,24 @@ export class PolkadotEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
-    await this.tools.connectApi(this.walletId)
-    this.api = this.tools.polkadotApi
+    this.started = true
+    const generation = ++this.connectGeneration
+    const subscriber = {}
+    this.apiSubscriber = subscriber
+    let api: ApiPromise
+    try {
+      api = await this.tools.connectApi(subscriber)
+    } catch (error: unknown) {
+      // A kill released this start's place and stopped the connection:
+      if (generation !== this.connectGeneration) return
+      throw error
+    }
+    // A kill released this start's place on the connection:
+    if (generation !== this.connectGeneration) return
+    this.api = api
+    this.apiReady.resolve(api)
     this.minimumAddressBalance =
-      this.api.consts.balances.existentialDeposit.toString()
+      api.consts.balances.existentialDeposit.toString()
     this.addToLoop('queryBlockheight', BLOCKCHAIN_POLL_MILLISECONDS)
     this.addToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
     // A light-mode wallet, such as the one a sweep creates, only needs a
@@ -613,8 +760,15 @@ export class PolkadotEngine extends CurrencyEngine<
   }
 
   async killEngine(): Promise<void> {
+    const subscriber = this.apiSubscriber
+    this.started = false
+    ++this.connectGeneration
+    this.api = undefined
+    // A spend already waiting on a pending signal gets the restart's API:
+    if (this.apiReady.resolved) this.apiReady = makeApiReady()
+    for (const onReplaced of [...this.apiReplacedListeners]) onReplaced()
     await super.killEngine()
-    await this.tools.disconnectApi(this.walletId)
+    await this.tools.disconnectApi(subscriber)
   }
 
   async resyncBlockchain(): Promise<void> {
@@ -630,6 +784,7 @@ export class PolkadotEngine extends CurrencyEngine<
     )
       throw new Error('Missing public address')
 
+    const api = await this.getApi()
     const { tokenId } = spendInfo
     const publicAddress = spendInfo.spendTargets[0].publicAddress // Safe after validation
 
@@ -651,7 +806,7 @@ export class PolkadotEngine extends CurrencyEngine<
 
     const spendableBalance = sub(
       balance,
-      this.api.consts.balances.existentialDeposit.toString()
+      api.consts.balances.existentialDeposit.toString()
     )
 
     const tempSpendTarget = [
@@ -672,7 +827,7 @@ export class PolkadotEngine extends CurrencyEngine<
       const mid = add(min, div(diff, '2'))
 
       // Use actual paymentInfo fee calculation to match makeSpend
-      const transfer = await this.api.tx.balances.transferKeepAlive(
+      const transfer = await api.tx.balances.transferKeepAlive(
         publicAddress,
         mid
       )
@@ -712,6 +867,7 @@ export class PolkadotEngine extends CurrencyEngine<
       throw new Error('makeSpend Missing publicAddress')
     if (nativeAmount == null) throw new NoAmountSpecifiedError()
 
+    const api = await this.getApi()
     const balance = this.getBalance({
       tokenId
     })
@@ -724,14 +880,14 @@ export class PolkadotEngine extends CurrencyEngine<
     if (edgeSpendInfo.tokenId == null) {
       const spendableBalance = sub(
         balance,
-        this.api.consts.balances.existentialDeposit.toString()
+        api.consts.balances.existentialDeposit.toString()
       )
 
       if (gt(nativeAmount, spendableBalance)) {
         throw new InsufficientFundsError({ tokenId })
       }
 
-      const transfer = await this.api.tx.balances.transferKeepAlive(
+      const transfer = await api.tx.balances.transferKeepAlive(
         publicAddress,
         nativeAmount
       )
@@ -763,7 +919,7 @@ export class PolkadotEngine extends CurrencyEngine<
         throw new InsufficientFundsError({ tokenId })
       }
       totalTxAmount = nativeAmount
-      const transfer = await this.api.tx.assets.transfer(
+      const transfer = await api.tx.assets.transfer(
         parseInt(edgeSpendInfo.tokenId),
         publicAddress,
         nativeAmount
@@ -792,7 +948,7 @@ export class PolkadotEngine extends CurrencyEngine<
       })
       const spendableFeeBalance = sub(
         feeBalance,
-        this.api.consts.balances.existentialDeposit.toString()
+        api.consts.balances.existentialDeposit.toString()
       )
       if (gt(parentNetworkFee, spendableFeeBalance)) {
         throw new InsufficientFundsError({
@@ -833,6 +989,7 @@ export class PolkadotEngine extends CurrencyEngine<
     edgeTransaction: EdgeTransaction,
     privateKeys: JsonObject
   ): Promise<EdgeTransaction> {
+    const api = await this.getApi()
     const polkadotPrivateKeys = asPolkapolkadotPrivateKeys(
       this.currencyInfo.pluginId
     )(privateKeys)
@@ -846,36 +1003,36 @@ export class PolkadotEngine extends CurrencyEngine<
         add(edgeTransaction.nativeAmount, edgeTransaction.networkFee)
       )
       await this.checkRecipientMinimumBalance(
-        this.getRecipientBalance,
+        async recipient => await this.getRecipientBalance(api, recipient),
         nativeAmount,
         publicAddress
       )
-      transfer = await this.api.tx.balances.transferKeepAlive(
+      transfer = await api.tx.balances.transferKeepAlive(
         publicAddress,
         nativeAmount
       )
     } else {
       const nativeAmount = abs(edgeTransaction.nativeAmount)
-      transfer = await this.api.tx.assets.transfer(
+      transfer = await api.tx.assets.transfer(
         parseInt(edgeTransaction.tokenId),
         publicAddress,
         nativeAmount
       )
     }
 
-    const signer = this.api.createType('SignerPayload', {
+    const signer = api.createType('SignerPayload', {
       method: transfer,
       nonce: this.nonce,
-      genesisHash: this.api.genesisHash,
-      blockHash: this.api.genesisHash,
-      runtimeVersion: this.api.runtimeVersion,
-      version: this.api.extrinsicVersion
+      genesisHash: api.genesisHash,
+      blockHash: api.genesisHash,
+      runtimeVersion: api.runtimeVersion,
+      version: api.extrinsicVersion
     })
 
-    const extrinsicPayload = this.api.createType(
+    const extrinsicPayload = api.createType(
       'ExtrinsicPayload',
       signer.toPayload(),
-      { version: this.api.extrinsicVersion }
+      { version: api.extrinsicVersion }
     )
 
     if (this.keypair == null) {
@@ -908,7 +1065,8 @@ export class PolkadotEngine extends CurrencyEngine<
     edgeTransaction: EdgeTransaction
   ): Promise<EdgeTransaction> {
     try {
-      const txid = await this.api.rpc.author.submitExtrinsic(
+      const api = await this.getApi()
+      const txid = await api.rpc.author.submitExtrinsic(
         edgeTransaction.signedTx
       )
 
@@ -936,6 +1094,22 @@ export class PolkadotEngine extends CurrencyEngine<
       publicAddress: encodedAddress
     }
   }
+}
+
+function makeApiReady(): ApiReady {
+  let resolvePromise: (api: ApiPromise) => void = () => {}
+  const promise = new Promise<ApiPromise>(resolve => {
+    resolvePromise = resolve
+  })
+  const out: ApiReady = {
+    promise,
+    resolved: false,
+    resolve: api => {
+      out.resolved = true
+      resolvePromise(api)
+    }
+  }
+  return out
 }
 
 export async function makeCurrencyEngine(

@@ -38,6 +38,9 @@ const EMPTY = {
 
 /** Answers the node queries `startEngine` makes, for an empty account. */
 const fakeApi = {
+  isConnected: true,
+  once: () => {},
+  off: () => {},
   consts: {
     balances: { existentialDeposit: { toString: () => '10000000000' } }
   },
