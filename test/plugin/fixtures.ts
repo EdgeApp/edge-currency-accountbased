@@ -1,4 +1,5 @@
 import type edgeCorePlugins from '../../src/index'
+import { fakeNativeAddresses } from '../fake/fakeNativeIo'
 
 export default [
   {
@@ -1536,3 +1537,274 @@ export const explorerFixtures: ExplorerFixture[] = [
     transactionUrl: 'https://tzstats.com/sampleTxid'
   }
 ]
+
+export interface AddressFixture {
+  pluginId: keyof typeof edgeCorePlugins
+
+  /** TestRail ids of the cases this chain's addresses cover. */
+  invalidAddressCaseId: string
+  insufficientFundsCaseId: string
+  singleAddressCaseId?: string
+
+  /** The wallet's receive address, derived from the fixed key or faked. */
+  address: string
+
+  /** A second receive address that the plugin returns beside `address`. */
+  transparentAddress?: string
+
+  /** Strings that `parseUri` must reject. */
+  invalidAddresses: string[]
+
+  /** What `parseUri` throws, if not `InvalidPublicAddressError`. */
+  invalidAddressError?: string
+}
+
+/**
+ * The Polkadot wallet's receive address. Its network prefix is not
+ * Liberland's, so the Liberland plugin must reject it.
+ */
+export const polkadotAddress =
+  '16fPR5rCVq2XmDXaWaEfZpg35zZnVSZpPYDdWnVa4cNYeoWY'
+
+/** The Ethereum wallet's receive address. */
+export const ethereumAddress = '0x382Ec050225E00c45CB3531cd649F9E14c694dF8'
+
+/** The XRP Ledger wallet's receive address. */
+export const rippleAddress = 'rsiRQVdT7r7GjeaTE3dSHidT96L7QYPBir'
+
+export const addressFixtures: AddressFixture[] = [
+  {
+    pluginId: 'algorand',
+    invalidAddressCaseId: '736998',
+    insufficientFundsCaseId: '736999',
+    singleAddressCaseId: '737005',
+    address: 'TSXYPAWU5CE3T3WSIZW6NUH5DFE4DCZ2R2R4RR7U6NADSV5XD6SNQW2DDM',
+    invalidAddresses: ['ALGO12345notvalid']
+  },
+  // The case also names a `cosmos1…` address, which the plugin accepts for
+  // IBC sends:
+  {
+    pluginId: 'axelar',
+    invalidAddressCaseId: '737024',
+    insufficientFundsCaseId: '737025',
+    singleAddressCaseId: '737031',
+    address: 'axelar1t4tjzdf6dsmcqdzrvg4uwj66clp62f7uhparht',
+    invalidAddresses: ['axelar1zzzznotvalid']
+  },
+  {
+    pluginId: 'cardano',
+    invalidAddressCaseId: '737091',
+    insufficientFundsCaseId: '737092',
+    singleAddressCaseId: '737098',
+    address:
+      'addr1q8vn9eud7zh48qfehfz9lkalknkf7h7wve520nwjmkcrl6yacly6h3lxez4lkkw2camgr7z037hv9r3dvmus7umfj3uq076j9k',
+    invalidAddresses: ['addr1notavalidcardanoaddress']
+  },
+  {
+    pluginId: 'coreum',
+    invalidAddressCaseId: '737128',
+    insufficientFundsCaseId: '737129',
+    singleAddressCaseId: '737135',
+    address: 'core1yh4cd9z7zmrf84h48dx7dt0m5fw6rqksgt2a6j',
+    invalidAddresses: ['core1zzzznotvalid999']
+  },
+  {
+    pluginId: 'cosmoshub',
+    invalidAddressCaseId: '737152',
+    insufficientFundsCaseId: '737153',
+    singleAddressCaseId: '737159',
+    address: 'cosmos1t4tjzdf6dsmcqdzrvg4uwj66clp62f7un0ttu2',
+    invalidAddresses: ['cosmos1zzzznotvalid999']
+  },
+  {
+    pluginId: 'ethereum',
+    invalidAddressCaseId: '738398',
+    insufficientFundsCaseId: '738399',
+    address: ethereumAddress,
+    // The second one is the valid address with a broken checksum: the case of
+    // one letter differs.
+    invalidAddresses: ['0x123', '0x382Ec050225E00c45CB3531cd649F9E14c694df8']
+  },
+  {
+    pluginId: 'filecoin',
+    invalidAddressCaseId: '737299',
+    insufficientFundsCaseId: '737300',
+    singleAddressCaseId: '737306',
+    address: 'f1vdz3qtbreopcxgznphftse52ajwbeyanhytxxhi',
+    invalidAddresses: ['f1notarealaddress123']
+  },
+  {
+    pluginId: 'filecoinfevm',
+    invalidAddressCaseId: '737328',
+    insufficientFundsCaseId: '737329',
+    singleAddressCaseId: '737335',
+    address: '0xc4D1B93717e5cDAF764a28ec1f2469C7a036162c',
+    invalidAddresses: ['0x1234']
+  },
+  {
+    pluginId: 'hedera',
+    invalidAddressCaseId: '737394',
+    insufficientFundsCaseId: '737395',
+    singleAddressCaseId: '737401',
+    address: '0.0.12345',
+    invalidAddresses: ['0.0.notvalid', 'abc123']
+  },
+  {
+    pluginId: 'liberland',
+    invalidAddressCaseId: '737421',
+    insufficientFundsCaseId: '737422',
+    singleAddressCaseId: '737428',
+    address: '5Hj6Gkb8e3m4KgX4YwBfRfqtENa8o91gK3V9MVWDWXM2UbzQ',
+    invalidAddresses: ['notanaddress']
+  },
+  {
+    pluginId: 'mayachain',
+    invalidAddressCaseId: '737465',
+    insufficientFundsCaseId: '737466',
+    singleAddressCaseId: '737472',
+    address: 'maya17hjcdpq4z7jfjvgrj34sa4ayx9raqvanuls273',
+    invalidAddresses: ['maya1notavalidaddressxxxxxxx']
+  },
+  {
+    pluginId: 'monero',
+    invalidAddressCaseId: '737489',
+    insufficientFundsCaseId: '737490',
+    singleAddressCaseId: '737496',
+    address: fakeNativeAddresses.monero,
+    invalidAddresses: ['4abc123notarealmoneroaddress']
+  },
+  // The case also names a `cosmos1…` address, which the plugin accepts for
+  // IBC sends:
+  {
+    pluginId: 'nym',
+    invalidAddressCaseId: '737509',
+    insufficientFundsCaseId: '737510',
+    singleAddressCaseId: '737516',
+    address: 'n1t4tjzdf6dsmcqdzrvg4uwj66clp62f7uptufr0',
+    invalidAddresses: ['n1zzzznotvalid']
+  },
+  {
+    pluginId: 'osmosis',
+    invalidAddressCaseId: '737530',
+    insufficientFundsCaseId: '737531',
+    singleAddressCaseId: '737537',
+    address: 'osmo1t4tjzdf6dsmcqdzrvg4uwj66clp62f7um5cm2c',
+    invalidAddresses: ['osmo1zzzznotvalid999']
+  },
+  {
+    pluginId: 'piratechain',
+    invalidAddressCaseId: '737577',
+    insufficientFundsCaseId: '737578',
+    singleAddressCaseId: '737584',
+    address: fakeNativeAddresses.piratechain,
+    invalidAddresses: ['zs0000notarealaddress']
+  },
+  {
+    pluginId: 'polkadot',
+    invalidAddressCaseId: '737600',
+    insufficientFundsCaseId: '737601',
+    singleAddressCaseId: '737607',
+    address: polkadotAddress,
+    invalidAddresses: [
+      '16fPR5rCVq2XmDXaWaEfZpg35zZnVSZpPYDdWnVa4cNYeoXX',
+      'notanaddress'
+    ]
+  },
+  {
+    pluginId: 'solana',
+    invalidAddressCaseId: '737666',
+    insufficientFundsCaseId: '737667',
+    singleAddressCaseId: '737673',
+    address: '7yL7WByYA1JTACsaqUA3eX3kH5JgrX4wgoD7iA6P83ox',
+    invalidAddresses: ['SOL0Ol1notvalid']
+  },
+  {
+    pluginId: 'stellar',
+    invalidAddressCaseId: '737702',
+    insufficientFundsCaseId: '737703',
+    singleAddressCaseId: '737709',
+    address: 'GAJREUXMERIYAGPAPPICMR2HP6MNVEKDCE5F4WVFROJPOEHQSGO4ISTG',
+    invalidAddresses: ['GZZZnotvalid123']
+  },
+  {
+    pluginId: 'sui',
+    invalidAddressCaseId: '737727',
+    insufficientFundsCaseId: '737728',
+    singleAddressCaseId: '737734',
+    address:
+      '0x84ac578c5d2e6f7064b12c4831b9cca88dcce706dfa77f4974e345b415377fdb',
+    invalidAddresses: [ethereumAddress, '0x84ac57']
+  },
+  {
+    pluginId: 'thorchainrune',
+    invalidAddressCaseId: '737749',
+    insufficientFundsCaseId: '737750',
+    singleAddressCaseId: '737756',
+    address: 'thor17hjcdpq4z7jfjvgrj34sa4ayx9raqvanugwxgp',
+    invalidAddresses: ['thor1notavalidaddressxxxxxxx']
+  },
+  {
+    pluginId: 'ton',
+    invalidAddressCaseId: '737783',
+    insufficientFundsCaseId: '737784',
+    singleAddressCaseId: '737790',
+    address: 'UQAEXZz_P9TFcYDqbflwSbRPVQvPK1cerYOnCfl_q7tnncyc',
+    invalidAddresses: ['EQzzz123notanaddress']
+  },
+  {
+    pluginId: 'tezos',
+    invalidAddressCaseId: '737803',
+    insufficientFundsCaseId: '737804',
+    singleAddressCaseId: '737810',
+    address: 'tz1QJabWdrGAfBmz9xMkFn2YLhfp8ffpYfwd',
+    invalidAddresses: ['tz1notarealtezosaddress123'],
+    invalidAddressError: 'InvalidUriError'
+  },
+  {
+    pluginId: 'tron',
+    invalidAddressCaseId: '737824',
+    insufficientFundsCaseId: '737825',
+    singleAddressCaseId: '737831',
+    address: 'TVp4UJJBVbEcNkUiBGhetyBKAkA9ZQijkS',
+    invalidAddresses: ['TVp4UJJBVbEcNkUiBGhetyBKAkA9ZQijkX', 'notanaddress']
+  },
+  {
+    pluginId: 'ripple',
+    invalidAddressCaseId: '737903',
+    insufficientFundsCaseId: '737904',
+    singleAddressCaseId: '737910',
+    address: rippleAddress,
+    invalidAddresses: ['rZZZnotvalid123']
+  },
+  {
+    pluginId: 'zano',
+    invalidAddressCaseId: '737990',
+    insufficientFundsCaseId: '737991',
+    singleAddressCaseId: '737997',
+    address: fakeNativeAddresses.zano,
+    invalidAddresses: ['Zx0000notarealaddress']
+  },
+  {
+    pluginId: 'zcash',
+    invalidAddressCaseId: '738032',
+    insufficientFundsCaseId: '738033',
+    singleAddressCaseId: '738039',
+    address: fakeNativeAddresses.zcashUnified,
+    transparentAddress: fakeNativeAddresses.zcashTransparent,
+    invalidAddresses: ['zs1notavalidzcashaddress']
+  }
+]
+
+/** An Ethereum address, which Zano and Polkadot must reject. */
+export const ethereumRecipient = '0xCc17229B3f6D1D361a53551a76714922C6323113'
+
+/**
+ * The case's example has `?value=`, but the plugin writes the amount, in ETH,
+ * as `?amount=`.
+ */
+export const paymentUriFixture = {
+  caseId: '738537',
+  publicAddress: ethereumAddress,
+  nativeAmount: '2000000000000000000',
+  uri: `ethereum:${ethereumAddress}?amount=2`
+}
