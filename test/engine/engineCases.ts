@@ -45,16 +45,20 @@ export interface ExpectedGain {
 export interface SendCase {
   /**
    * Reads a signed transaction without the engine's help. If the chain's SDK
-   * signs inside `broadcastTx`, it reads what that would hand to the SDK.
+   * signs inside `broadcastTx`, it reads what that would hand to the SDK, or
+   * calls it on an engine whose SDK is a fake.
    */
-  decode: (transaction: EdgeTransaction) => unknown
+  decode: (
+    transaction: EdgeTransaction,
+    engine: CurrencyEngine<any, any, any>
+  ) => unknown
   expected: {
     /** What `decode` returns. */
     signed: unknown
     nativeAmount: string
     networkFee: string
     parentNetworkFee?: string
-    /** The `sdkCalls` of `makeSpend` and `signTx`. */
+    /** The `sdkCalls` of `makeSpend`, `signTx` and `decode`. */
     sdkCalls?: string[]
   }
   spendInfo: EdgeSpendInfo
@@ -198,7 +202,7 @@ export async function checkSend(
   assert.equal(signed.nativeAmount, expected.nativeAmount)
   assert.equal(signed.networkFee, expected.networkFee)
   assert.equal(signed.parentNetworkFee, expected.parentNetworkFee)
-  assert.deepEqual(await decode(signed), expected.signed)
+  assert.deepEqual(await decode(signed, engine), expected.signed)
   assert.deepEqual(session.sdkCalls, expected.sdkCalls)
   assertNoUnexpectedRequests(session)
 }
