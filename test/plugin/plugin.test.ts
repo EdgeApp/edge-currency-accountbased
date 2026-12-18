@@ -1,5 +1,7 @@
+import { mul, sub } from 'biggystring'
 import { assert } from 'chai'
 import {
+  asMaybeInsufficientFundsError,
   EdgeCorePluginOptions,
   EdgeCurrencyEngine,
   EdgeCurrencyPlugin,
@@ -7,13 +9,18 @@ import {
   EdgeEncodeUri,
   EdgeFetchFunction,
   EdgeParsedUri,
+  EdgeSpendInfo,
   makeFakeIo
 } from 'edge-core-js'
 import { before, describe, it } from 'mocha'
 import fetch from 'node-fetch'
 
+import { CurrencyEngine } from '../../src/common/CurrencyEngine'
 import { HederaEngine } from '../../src/hedera/HederaEngine'
 import edgeCorePlugins from '../../src/index'
+import { PiratechainEngine } from '../../src/piratechain/PiratechainEngine'
+import { ZanoEngine } from '../../src/zano/ZanoEngine'
+import { ZcashEngine } from '../../src/zcash/ZcashEngine'
 import { expectRejection } from '../expectRejection'
 import { fakeLog } from '../fake/fakeLog'
 import { FixtureEngine, makeFixtureEngine } from '../fake/makeFixtureEngine'
@@ -474,6 +481,22 @@ const moneroFetch: EdgeFetchFunction = async (uri, opts) => {
   return new Response(JSON.stringify({ result: { count: 3000000 } }))
 }
 
+/**
+ * What an EVM chain reads when it prices a spend: the base fee, here 1 gwei,
+ * and the recipient's code, which is empty because it is not a contract.
+ */
+const ethereumFetch: EdgeFetchFunction = async (uri, opts) => {
+  const { method } = JSON.parse(String(opts?.body))
+  const results: { [method: string]: unknown } = {
+    eth_getBlockByNumber: { baseFeePerGas: '0x3b9aca00' },
+    eth_getCode: '0x'
+  }
+  if (results[method] == null) throw new Error(`Unexpected ${method}`)
+  return new Response(
+    JSON.stringify({ id: 1, jsonrpc: '2.0', result: results[method] })
+  )
+}
+
 async function makeAddressEngine(
   pluginId: AddressFixture['pluginId']
 ): Promise<FixtureEngine> {
@@ -607,6 +630,137 @@ async function getReceiveAddresses(
     (address): address is string => address != null
   )
 }
+
+/** Asserts that the wallet lacks the funds, in its own coin, for a spend. */
+async function expectInsufficientFunds(
+  engine: EdgeCurrencyEngine,
+  spendInfo: EdgeSpendInfo
+): Promise<void> {
+  const error: unknown = await engine.makeSpend(spendInfo).then(
+    () => assert.fail('Expecting makeSpend to reject'),
+    error => error
+  )
+  const fundsError = asMaybeInsufficientFundsError(error)
+  if (fundsError == null) throw error
+  assert.isNull(fundsError.tokenId)
+}
+
+/**
+ * Asserts that a balance covers a spend. `fundedSpend` says how much of that an
+ * offline engine can show.
+ */
+async function expectSufficientFunds(
+  engine: CurrencyEngine<any, any, any>,
+  spendInfo: EdgeSpendInfo,
+  fundedSpend: AddressFixture['fundedSpend']
+): Promise<void> {
+  // The check that every engine shares:
+  engine.makeSpendCheck(spendInfo)
+
+  if (fundedSpend === 'notRun') return
+  if (fundedSpend === 'resolves') {
+    await engine.makeSpend(spendInfo)
+    return
+  }
+  const error: unknown = await engine.makeSpend(spendInfo).then(
+    () => assert.fail('Expecting makeSpend to reject'),
+    error => error
+  )
+  if (!String(error).includes(fundedSpend.stopsAt)) throw error
+}
+
+/** Gives the wallet this much of its own coin, all of it spendable. */
+function setBalance(
+  engine: CurrencyEngine<any, any, any>,
+  nativeBalance: string
+): void {
+  engine.updateBalance(null, nativeBalance)
+
+  // A sync tells these engines how much of the balance they can spend:
+  const { pluginId } = engine.currencyInfo
+  if (pluginId === 'piratechain' || pluginId === 'zcash') {
+    const zcashEngine = engine as PiratechainEngine | ZcashEngine
+    zcashEngine.availableZatoshi = nativeBalance
+  } else if (pluginId === 'zano') {
+    const zanoEngine = engine as ZanoEngine
+    zanoEngine.unlockedBalanceMap.set(null, nativeBalance)
+  }
+}
+
+describe('Insufficient funds', function () {
+  this.timeout(30000)
+
+  for (const fixture of addressFixtures) {
+    const {
+      address,
+      fundedSpend,
+      insufficientFundsCaseId,
+      pluginId,
+      recipientAddress,
+      sendsToOwnAddress = false
+    } = fixture
+    const title =
+      pluginId === 'ethereum'
+        ? 'refuses to spend more than its balance, gas fee included'
+        : 'refuses to spend more than its balance'
+
+    it(`#${insufficientFundsCaseId} ${pluginId} ${title}`, async function () {
+      const { engine, plugin, tools } =
+        pluginId === 'ethereum' || pluginId === 'filecoinfevm'
+          ? await makeFixtureEngine(pluginId, { fetch: ethereumFetch })
+          : await makeAddressEngine(pluginId)
+
+      if (pluginId === 'piratechain') {
+        // This engine refuses every spend until it has synced:
+        const piratechainEngine = engine as PiratechainEngine
+        piratechainEngine.synchronizerStatus = 'SYNCED'
+      } else if (pluginId === 'hedera') {
+        // Without an account ID, this engine refuses every spend:
+        const hederaEngine = engine as HederaEngine
+        hederaEngine.otherData.hederaAccount = address
+      }
+
+      // `makeSpend` checks the balance first, so check the recipient here:
+      await expectAccepted(tools, recipientAddress)
+
+      const oneCoin = plugin.currencyInfo.denominations[0].multiplier
+      const commonEngine = engine as CurrencyEngine<any, any, any>
+      setBalance(commonEngine, oneCoin)
+      assert.equal(engine.getBalance({ tokenId: null }), oneCoin)
+      const makeTenCoinSpend = (publicAddress?: string): EdgeSpendInfo => ({
+        tokenId: null,
+        spendTargets: [{ nativeAmount: mul(oneCoin, '10'), publicAddress }]
+      })
+      const tenCoins = makeTenCoinSpend(recipientAddress)
+      await expectInsufficientFunds(engine, tenCoins)
+
+      if (sendsToOwnAddress) {
+        // The app spends to what `parseUri` returns, not to the typed text:
+        const { publicAddress } = await tools.parseUri(address)
+        await expectInsufficientFunds(engine, makeTenCoinSpend(publicAddress))
+      }
+
+      if (pluginId === 'ethereum') {
+        const makeCustomFeeSpend = (nativeAmount: string): EdgeSpendInfo => ({
+          tokenId: null,
+          spendTargets: [{ nativeAmount, publicAddress: recipientAddress }],
+          networkFeeOption: 'custom',
+          customNetworkFee: { gasLimit: '21000', gasPrice: '10' }
+        })
+        const networkFee = mul('21000', '10000000000')
+
+        // The balance covers this amount, but not the gas fee on top:
+        await expectInsufficientFunds(engine, makeCustomFeeSpend(oneCoin))
+        // It covers this amount and the fee exactly:
+        await engine.makeSpend(makeCustomFeeSpend(sub(oneCoin, networkFee)))
+      }
+
+      // The balance is what refused that spend, so a larger one covers it:
+      setBalance(commonEngine, mul(oneCoin, '100'))
+      await expectSufficientFunds(commonEngine, tenCoins, fundedSpend)
+    })
+  }
+})
 
 describe('Payment URI', function () {
   this.timeout(30000)
