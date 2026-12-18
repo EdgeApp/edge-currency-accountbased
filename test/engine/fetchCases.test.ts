@@ -559,7 +559,8 @@ function makeCoinScript(fixture: FetchFixture): FetchScript {
 
 /**
  * A Solana wallet that has received 30000000000 lamports, and that has
- * received 25 USDC and sent 10.
+ * received 25 USDC and sent 10. It has sent no SOL, because the engine counts
+ * the fee of a SOL send twice. See the skipped test below.
  */
 function makeSolanaTokenScript(): FetchScript {
   const { walletAddress } = getFetchCaseAddresses('solana')
@@ -731,7 +732,7 @@ describe('Fetch engines', function () {
     }
   }
 
-  it('#780156 solana rebuilds its history and balances of SOL and a token on a resync', async function () {
+  it('#780156 solana rebuilds its history and balances of SOL and a token on a resync, without a SOL send', async function () {
     await checkResync(
       makeFetchDriver(findFixture('solana'), makeSolanaTokenScript())
     )
