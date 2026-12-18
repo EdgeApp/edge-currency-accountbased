@@ -43,7 +43,10 @@ export interface ExpectedGain {
 }
 
 export interface SendCase {
-  /** Reads a signed transaction without the engine's help. */
+  /**
+   * Reads a signed transaction without the engine's help. If the chain's SDK
+   * signs inside `broadcastTx`, it reads what that would hand to the SDK.
+   */
   decode: (transaction: EdgeTransaction) => unknown
   expected: {
     /** What `decode` returns. */
@@ -51,6 +54,8 @@ export interface SendCase {
     nativeAmount: string
     networkFee: string
     parentNetworkFee?: string
+    /** The `sdkCalls` of `makeSpend` and `signTx`. */
+    sdkCalls?: string[]
   }
   spendInfo: EdgeSpendInfo
 }
@@ -65,6 +70,11 @@ export interface ChainSession {
   privateKeys: JsonObject
   /** The pass that finds a gain, if that is not `sync`. */
   push?: () => Promise<void>
+  /**
+   * The calls to the chain's native SDK that act on its wallet, oldest first.
+   * Missing on a chain with no SDK.
+   */
+  sdkCalls?: string[]
   /** Runs one full pass, and ends when the engine has all of its results. */
   sync: () => Promise<void>
   /** Every request that the script has no answer for. */
@@ -75,6 +85,8 @@ export interface ChainDriver<Session extends ChainSession = ChainSession> {
   /** What the engine holds after its first sync. */
   expected: ExpectedAsset[]
   expectedGain: ExpectedGain
+  /** The `sdkCalls` of a resync and the sync after it. */
+  expectedRescan?: string[]
   /**
    * Builds an engine that is not started, and a server that already has the
    * expected transactions and balances.
@@ -153,8 +165,10 @@ export async function checkResync(driver: ChainDriver): Promise<void> {
   }
 
   clearReports(reports)
+  session.sdkCalls?.splice(0)
   await engine.resyncBlockchain()
   await session.sync()
+  assert.deepEqual(session.sdkCalls, driver.expectedRescan)
   assert.deepEqual(await readAssets(session, driver), driver.expected)
   assert.equal(reports.syncRatios.pop(), 1)
   assertNoUnexpectedRequests(session)
@@ -170,12 +184,22 @@ export async function checkSend(
   const { engine, privateKeys } = session
   await syncAndCheck(session, driver, reports)
 
+  session.sdkCalls?.splice(0)
   const unsigned = await engine.makeSpend(spendInfo)
+  // The core adds the targets, and some engines read them in `broadcastTx`:
+  unsigned.spendTargets = spendInfo.spendTargets.map(target => ({
+    currencyCode: unsigned.currencyCode,
+    memo: undefined,
+    nativeAmount: target.nativeAmount ?? '0',
+    publicAddress: target.publicAddress ?? '',
+    uniqueIdentifier: undefined
+  }))
   const signed = await engine.signTx(unsigned, privateKeys)
   assert.equal(signed.nativeAmount, expected.nativeAmount)
   assert.equal(signed.networkFee, expected.networkFee)
   assert.equal(signed.parentNetworkFee, expected.parentNetworkFee)
   assert.deepEqual(await decode(signed), expected.signed)
+  assert.deepEqual(session.sdkCalls, expected.sdkCalls)
   assertNoUnexpectedRequests(session)
 }
 
