@@ -1,17 +1,29 @@
 import { assert } from 'chai'
 import {
   EdgeCorePluginOptions,
+  EdgeCurrencyEngine,
   EdgeCurrencyPlugin,
   EdgeCurrencyTools,
+  EdgeFetchFunction,
   makeFakeIo
 } from 'edge-core-js'
 import { before, describe, it } from 'mocha'
 import fetch from 'node-fetch'
 
+import { HederaEngine } from '../../src/hedera/HederaEngine'
 import edgeCorePlugins from '../../src/index'
 import { expectRejection } from '../expectRejection'
 import { fakeLog } from '../fake/fakeLog'
-import fixtures, { explorerFixtures, explorerSamples } from './fixtures'
+import { FixtureEngine, makeFixtureEngine } from '../fake/makeFixtureEngine'
+import fixtures, {
+  AddressFixture,
+  addressFixtures,
+  ethereumRecipient,
+  explorerFixtures,
+  explorerSamples,
+  paymentUriFixture,
+  polkadotRecipient
+} from './fixtures'
 
 for (const fixture of fixtures) {
   // @ts-expect-error
@@ -435,4 +447,149 @@ describe('Explorer links', function () {
       )
     })
   }
+})
+
+/** Monero reads the chain height when it creates a key. */
+const moneroFetch: EdgeFetchFunction = async (uri, opts) => {
+  assert.include(String(opts?.body), 'get_block_count')
+  return new Response(JSON.stringify({ result: { count: 3000000 } }))
+}
+
+async function makeAddressEngine(
+  pluginId: AddressFixture['pluginId']
+): Promise<FixtureEngine> {
+  return await makeFixtureEngine(
+    pluginId,
+    pluginId === 'monero' ? { fetch: moneroFetch } : {}
+  )
+}
+
+/** Asserts that `parseUri` finds this address. EVM chains lower the case. */
+async function expectAccepted(
+  tools: EdgeCurrencyTools,
+  address: string
+): Promise<void> {
+  const { publicAddress } = await tools.parseUri(address)
+  const expected = address.startsWith('0x') ? address.toLowerCase() : address
+  assert.equal(publicAddress, expected)
+}
+
+describe('Address validation', function () {
+  this.timeout(30000)
+
+  for (const fixture of addressFixtures) {
+    const {
+      address,
+      invalidAddressCaseId,
+      invalidAddresses,
+      invalidAddressError = 'InvalidPublicAddressError',
+      pluginId
+    } = fixture
+
+    it(`#${invalidAddressCaseId} ${pluginId} rejects a malformed address`, async function () {
+      const { tools } = await makeAddressEngine(pluginId)
+
+      // A validator that rejects everything must not pass:
+      await expectAccepted(tools, address)
+      for (const invalidAddress of invalidAddresses) {
+        await expectRejection(
+          tools.parseUri(invalidAddress),
+          `Error: ${invalidAddressError}`
+        )
+      }
+    })
+  }
+
+  // https://github.com/EdgeApp/edge-currency-accountbased/issues/1173
+  it.skip('#737421 liberland rejects an address with the prefix of another network', async function () {
+    const { tools } = await makeAddressEngine('liberland')
+    await expectRejection(
+      tools.parseUri(polkadotRecipient),
+      'Error: InvalidPublicAddressError'
+    )
+  })
+
+  it('#780028 zano rejects an Ethereum address', async function () {
+    const { addressChecks, tools } = await makeAddressEngine('zano')
+    await expectRejection(
+      tools.parseUri(ethereumRecipient),
+      'Error: InvalidPublicAddressError'
+    )
+
+    // The SDK calls the address valid, so the plugin is what refuses it:
+    assert.deepInclude(addressChecks, {
+      address: ethereumRecipient,
+      network: undefined,
+      valid: true
+    })
+  })
+
+  it('#779590 polkadot rejects an Ethereum address', async function () {
+    const { tools } = await makeAddressEngine('polkadot')
+    await expectRejection(
+      tools.parseUri(ethereumRecipient),
+      'Error: InvalidPublicAddressError'
+    )
+  })
+})
+
+describe('Receive addresses', function () {
+  this.timeout(30000)
+
+  for (const fixture of addressFixtures) {
+    const { address, pluginId, singleAddressCaseId, transparentAddress } =
+      fixture
+    if (singleAddressCaseId == null) continue
+    const title =
+      transparentAddress == null
+        ? 'has one receive address'
+        : 'has one shielded and one transparent receive address'
+
+    it(`#${singleAddressCaseId} ${pluginId} ${title}`, async function () {
+      const { engine, tools } = await makeAddressEngine(pluginId)
+
+      if (pluginId === 'hedera') {
+        // The account ID that the mirror node lookup stores:
+        const hederaEngine = engine as HederaEngine
+        hederaEngine.otherData.hederaAccount = address
+      }
+
+      const expected = [address]
+      if (transparentAddress != null) expected.push(transparentAddress)
+      assert.deepEqual(await getReceiveAddresses(engine), expected)
+      if (pluginId === 'piratechain') {
+        // Ironwood, not the Sapling address that older builds showed:
+        assert.isFalse(address.startsWith('zs'))
+      }
+      for (const receiveAddress of expected) {
+        await expectAccepted(tools, receiveAddress)
+      }
+    })
+  }
+})
+
+/** Every address the Receive scene can show, in every format. */
+async function getReceiveAddresses(
+  engine: EdgeCurrencyEngine
+): Promise<string[]> {
+  if (engine.getAddresses != null) {
+    const addresses = await engine.getAddresses({ tokenId: null })
+    return addresses.map(row => row.publicAddress)
+  }
+  const { legacyAddress, publicAddress, segwitAddress } =
+    await engine.getFreshAddress({ tokenId: null })
+  return [publicAddress, segwitAddress, legacyAddress].filter(
+    (address): address is string => address != null
+  )
+}
+
+describe('Payment URI', function () {
+  this.timeout(30000)
+
+  const { caseId, nativeAmount, publicAddress, uri } = paymentUriFixture
+
+  it(`#${caseId} ethereum puts the address and amount in its payment URI`, async function () {
+    const { tools } = await makeFixtureEngine('ethereum')
+    assert.equal(await tools.encodeUri({ nativeAmount, publicAddress }), uri)
+  })
 })
