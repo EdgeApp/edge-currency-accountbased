@@ -41,7 +41,7 @@ export interface FakeNativeTransfer {
 export interface FakeNativeWallet {
   balance: string
   blockHeight: number
-  /** The calls that open, close, delete or rescan the wallet, or prepare a send. */
+  /** The calls that open, close, delete or rescan the wallet, or that send. */
   sdkCalls: string[]
   /** Oldest first. */
   transfers: FakeNativeTransfer[]
@@ -61,6 +61,9 @@ export interface FakeNativeSync {
 const BIRTHDAY_HEIGHT = 3000000
 
 const ZANO_WALLET_ID = 1
+
+/** What the fake Pirate Chain SDK calls a transaction that it was asked to send. */
+export const FAKE_SEND_TXID = '4'.repeat(64)
 
 export function makeFakeNativeWallet(
   state: Pick<FakeNativeWallet, 'balance' | 'blockHeight' | 'transfers'>
@@ -221,7 +224,12 @@ export function connectFakePiratechain(
     async rescan(fromHeight) {
       wallet.sdkCalls.push(`rescan from ${String(fromHeight)}`)
     },
-    send: async () => refuse(wallet, 'send'),
+    async send(outputs, fee) {
+      wallet.sdkCalls.push(
+        `send ${JSON.stringify(outputs)} with a fee of ${String(fee)}`
+      )
+      return FAKE_SEND_TXID
+    },
     async start() {
       started.resolve()
     },

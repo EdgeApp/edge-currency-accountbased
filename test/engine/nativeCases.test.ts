@@ -8,6 +8,7 @@ import {
   connectFakePiratechain,
   connectFakeZano,
   connectFakeZcash,
+  FAKE_SEND_TXID,
   FakeNativeSync,
   FakeNativeTransfer,
   FakeNativeWallet,
@@ -245,40 +246,29 @@ describe('Native engines', function () {
     })
   }
 
-  // The SDKs of Pirate Chain and Zano sign inside `broadcastTx`, so these tests
-  // stop at what the engine would hand over.
+  // The SDKs of Pirate Chain and Zano sign inside `broadcastTx`. Pirate Chain's
+  // engine builds the SDK's request there too, so its test calls it, and the fake
+  // SDK notes the request. Zano's has it ready before, so its tests read that.
 
-  it('#780997 piratechain prepares a send', async function () {
+  it('#780997 piratechain hands a send to its SDK', async function () {
+    const { piratechainRecipient } = fakeNativeAddresses
     await checkSend(makeNativeDriver(piratechainFixture), {
-      decode: ({ memos, signedTx, spendTargets = [] }) => ({
-        memos,
-        recipients: spendTargets.map(({ nativeAmount, publicAddress }) => ({
-          nativeAmount,
-          publicAddress
-        })),
-        signedTx
-      }),
+      async decode(transaction, engine) {
+        const { signedTx, txid } = await engine.broadcastTx(transaction)
+        return { signedTx, txid }
+      },
       expected: {
         nativeAmount: '-500010000',
         networkFee: '10000',
-        sdkCalls: ['prepareSpend'],
-        signed: {
-          memos: [],
-          recipients: [
-            {
-              nativeAmount: '500000000',
-              publicAddress: fakeNativeAddresses.piratechainRecipient
-            }
-          ],
-          signedTx: ''
-        }
+        sdkCalls: [
+          'prepareSpend',
+          `send [{"addr":"${piratechainRecipient}","amount":"500000000"}] with a fee of 10000`
+        ],
+        signed: { signedTx: '', txid: FAKE_SEND_TXID }
       },
       spendInfo: {
         spendTargets: [
-          {
-            nativeAmount: '500000000',
-            publicAddress: fakeNativeAddresses.piratechainRecipient
-          }
+          { nativeAmount: '500000000', publicAddress: piratechainRecipient }
         ],
         tokenId: null
       }
