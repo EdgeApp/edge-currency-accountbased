@@ -583,11 +583,9 @@ describe('Cosmos engines', function () {
     const { history, pluginId, receive, resync, send, token } = fixture
     const driver = makeCosmosDriver(fixture)
 
-    const historyTitle =
-      fixture.outgoing == null
-        ? 'lists its history, with a send that paid no fee'
-        : 'lists its history'
-    it(`#${history} ${pluginId} ${historyTitle}`, async function () {
+    const condition =
+      fixture.outgoing == null ? ', with a send that paid no fee' : ''
+    it(`#${history} ${pluginId} lists its history${condition}`, async function () {
       await checkHistory(driver)
     })
 
@@ -602,7 +600,7 @@ describe('Cosmos engines', function () {
       })
     }
 
-    it(`#${resync} ${pluginId} rebuilds its history and balance on a resync`, async function () {
+    it(`#${resync} ${pluginId} rebuilds its history and balance on a resync${condition}`, async function () {
       await checkResync(driver)
     })
 
