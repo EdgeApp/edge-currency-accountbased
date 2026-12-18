@@ -1556,6 +1556,12 @@ export interface AddressFixture {
   /** A second receive address that the plugin returns beside `address`. */
   transparentAddress?: string
 
+  /**
+   * Who the spend tests send to, in the format the chain's cases name. This is
+   * another wallet, except on TON: there it is this wallet's `EQ` form.
+   */
+  recipientAddress: string
+
   /** Strings that `parseUri` must reject. */
   invalidAddresses: string[]
 
@@ -1570,6 +1576,8 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '736999',
     singleAddressCaseId: '737005',
     address: 'TSXYPAWU5CE3T3WSIZW6NUH5DFE4DCZ2R2R4RR7U6NADSV5XD6SNQW2DDM',
+    recipientAddress:
+      '25URJMEYWQBLZAXGLCYS72HW22BXXYZWHH4PI4NR4S356JDCNPOCLV6OOA',
     invalidAddresses: ['ALGO12345notvalid']
   },
   {
@@ -1578,6 +1586,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737025',
     singleAddressCaseId: '737031',
     address: 'axelar1t4tjzdf6dsmcqdzrvg4uwj66clp62f7uhparht',
+    recipientAddress: 'axelar1mp39ktvfkpej0nptfvvaprkhz2p5sj36vpw50h',
     invalidAddresses: ['axelar1zzzznotvalid']
   },
   {
@@ -1587,6 +1596,8 @@ export const addressFixtures: AddressFixture[] = [
     singleAddressCaseId: '737098',
     address:
       'addr1q8vn9eud7zh48qfehfz9lkalknkf7h7wve520nwjmkcrl6yacly6h3lxez4lkkw2camgr7z037hv9r3dvmus7umfj3uq076j9k',
+    recipientAddress:
+      'addr1qxp63cd55xy4zl2fs6fr03mtthnlvv745a4zxxltaldg5m63acxd0dqtdrsthxn3tlyqph7jx342xr9qh97thn78pjpq32gvh6',
     invalidAddresses: ['addr1notavalidcardanoaddress']
   },
   {
@@ -1595,6 +1606,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737129',
     singleAddressCaseId: '737135',
     address: 'core1yh4cd9z7zmrf84h48dx7dt0m5fw6rqksgt2a6j',
+    recipientAddress: 'core1352jzcpvx30dp57f6usxfxzrnckul8unea6km3',
     invalidAddresses: ['core1zzzznotvalid999']
   },
   {
@@ -1603,6 +1615,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737153',
     singleAddressCaseId: '737159',
     address: 'cosmos1t4tjzdf6dsmcqdzrvg4uwj66clp62f7un0ttu2',
+    recipientAddress: 'cosmos1mp39ktvfkpej0nptfvvaprkhz2p5sj36g0cuyk',
     invalidAddresses: ['cosmos1zzzznotvalid999']
   },
   {
@@ -1610,6 +1623,7 @@ export const addressFixtures: AddressFixture[] = [
     invalidAddressCaseId: '738398',
     insufficientFundsCaseId: '738399',
     address: '0x382Ec050225E00c45CB3531cd649F9E14c694dF8',
+    recipientAddress: '0x569D2734b88fcDF6821bacc79b66390E70aD5710',
     invalidAddresses: ['0x123', '0x382Ec050225E00c45CB3531cd649F9E14c694df8']
   },
   {
@@ -1618,6 +1632,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737300',
     singleAddressCaseId: '737306',
     address: 'f1vdz3qtbreopcxgznphftse52ajwbeyanhytxxhi',
+    recipientAddress: 'f1hj3abyrvvmxccq5oki7so3dk6ocotngfp2kqgta',
     invalidAddresses: ['f1notarealaddress123']
   },
   {
@@ -1626,6 +1641,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737329',
     singleAddressCaseId: '737335',
     address: '0xc4D1B93717e5cDAF764a28ec1f2469C7a036162c',
+    recipientAddress: '0x10D6B62586d52c8d9A2769Eb6bf08f3d4dA817Da',
     invalidAddresses: ['0x1234']
   },
   {
@@ -1634,6 +1650,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737395',
     singleAddressCaseId: '737401',
     address: '0.0.12345',
+    recipientAddress: '0.0.67890',
     invalidAddresses: ['0.0.notvalid', 'abc123']
   },
   {
@@ -1642,6 +1659,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737422',
     singleAddressCaseId: '737428',
     address: '5Hj6Gkb8e3m4KgX4YwBfRfqtENa8o91gK3V9MVWDWXM2UbzQ',
+    recipientAddress: '5Er6xarVHEKEXdHhWPm8ZvhvNcsMfUp2MDqLzfwc1xYDnxvh',
     invalidAddresses: ['notanaddress']
   },
   {
@@ -1650,6 +1668,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737466',
     singleAddressCaseId: '737472',
     address: 'maya17hjcdpq4z7jfjvgrj34sa4ayx9raqvanuls273',
+    recipientAddress: 'maya1w0m44v0lf23cyhednzltcftth0kfyd4f5jed3t',
     invalidAddresses: ['maya1notavalidaddressxxxxxxx']
   },
   {
@@ -1658,6 +1677,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737490',
     singleAddressCaseId: '737496',
     address: fakeNativeAddresses.monero,
+    recipientAddress: fakeNativeAddresses.moneroRecipient,
     invalidAddresses: ['4abc123notarealmoneroaddress']
   },
   {
@@ -1666,6 +1686,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737510',
     singleAddressCaseId: '737516',
     address: 'n1t4tjzdf6dsmcqdzrvg4uwj66clp62f7uptufr0',
+    recipientAddress: 'n1mp39ktvfkpej0nptfvvaprkhz2p5sj366t07mn',
     invalidAddresses: ['n1zzzznotvalid']
   },
   {
@@ -1674,6 +1695,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737531',
     singleAddressCaseId: '737537',
     address: 'osmo1t4tjzdf6dsmcqdzrvg4uwj66clp62f7um5cm2c',
+    recipientAddress: 'osmo1mp39ktvfkpej0nptfvvaprkhz2p5sj36q5tvjy',
     invalidAddresses: ['osmo1zzzznotvalid999']
   },
   {
@@ -1682,6 +1704,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737578',
     singleAddressCaseId: '737584',
     address: fakeNativeAddresses.piratechain,
+    recipientAddress: fakeNativeAddresses.piratechainRecipient,
     invalidAddresses: ['zs0000notarealaddress']
   },
   {
@@ -1690,6 +1713,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737601',
     singleAddressCaseId: '737607',
     address: '16fPR5rCVq2XmDXaWaEfZpg35zZnVSZpPYDdWnVa4cNYeoWY',
+    recipientAddress: '13nQ6v7Z91ahyAJDU2p8i5Y5EEs1MnNARiZq9xvxa3ZjyKKc',
     invalidAddresses: [
       '16fPR5rCVq2XmDXaWaEfZpg35zZnVSZpPYDdWnVa4cNYeoXX',
       'notanaddress'
@@ -1701,6 +1725,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737667',
     singleAddressCaseId: '737673',
     address: '7yL7WByYA1JTACsaqUA3eX3kH5JgrX4wgoD7iA6P83ox',
+    recipientAddress: 'CYtKYB51op4nQ1fXqy7AhLGTZ9VHM5aCzxjD2wzhjApQ',
     invalidAddresses: ['SOL0Ol1notvalid']
   },
   {
@@ -1709,6 +1734,8 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737703',
     singleAddressCaseId: '737709',
     address: 'GAJREUXMERIYAGPAPPICMR2HP6MNVEKDCE5F4WVFROJPOEHQSGO4ISTG',
+    recipientAddress:
+      'GCEKAFNKPULSINBPEW7ENQGH2LXRV3LF4PQUJQU7OACCXTSZ7SLCF452',
     invalidAddresses: ['GZZZnotvalid123']
   },
   {
@@ -1718,6 +1745,8 @@ export const addressFixtures: AddressFixture[] = [
     singleAddressCaseId: '737734',
     address:
       '0x84ac578c5d2e6f7064b12c4831b9cca88dcce706dfa77f4974e345b415377fdb',
+    recipientAddress:
+      '0xe63df5c6abb390b787278fe64160eb5102cd92e73e552147a7a1b4b4478402fe',
     invalidAddresses: ['0x382Ec050225E00c45CB3531cd649F9E14c694dF8', '0x84ac57']
   },
   {
@@ -1726,6 +1755,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737750',
     singleAddressCaseId: '737756',
     address: 'thor17hjcdpq4z7jfjvgrj34sa4ayx9raqvanugwxgp',
+    recipientAddress: 'thor1w0m44v0lf23cyhednzltcftth0kfyd4f598p8m',
     invalidAddresses: ['thor1notavalidaddressxxxxxxx']
   },
   {
@@ -1734,6 +1764,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737784',
     singleAddressCaseId: '737790',
     address: 'UQAEXZz_P9TFcYDqbflwSbRPVQvPK1cerYOnCfl_q7tnncyc',
+    recipientAddress: 'EQAEXZz_P9TFcYDqbflwSbRPVQvPK1cerYOnCfl_q7tnnZFZ',
     invalidAddresses: ['EQzzz123notanaddress']
   },
   {
@@ -1742,6 +1773,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737804',
     singleAddressCaseId: '737810',
     address: 'tz1QJabWdrGAfBmz9xMkFn2YLhfp8ffpYfwd',
+    recipientAddress: 'tz1QLnhb6wzg4DNGXhhDqQ33scRYnkf8MVjY',
     invalidAddresses: ['tz1notarealtezosaddress123'],
     invalidAddressError: 'InvalidUriError'
   },
@@ -1751,6 +1783,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737825',
     singleAddressCaseId: '737831',
     address: 'TVp4UJJBVbEcNkUiBGhetyBKAkA9ZQijkS',
+    recipientAddress: 'TEBce6V8HyMyvmHjg3fWEGNtxexL62az6a',
     invalidAddresses: ['TVp4UJJBVbEcNkUiBGhetyBKAkA9ZQijkX']
   },
   {
@@ -1759,6 +1792,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737904',
     singleAddressCaseId: '737910',
     address: 'rsiRQVdT7r7GjeaTE3dSHidT96L7QYPBir',
+    recipientAddress: 'rLSF6Hg9WepjeZXCZf7gbnEbi2LSxPTcrU',
     invalidAddresses: ['rZZZnotvalid123']
   },
   {
@@ -1767,6 +1801,7 @@ export const addressFixtures: AddressFixture[] = [
     insufficientFundsCaseId: '737991',
     singleAddressCaseId: '737997',
     address: fakeNativeAddresses.zano,
+    recipientAddress: fakeNativeAddresses.zanoRecipient,
     invalidAddresses: ['Zx0000notarealaddress']
   },
   {
@@ -1776,6 +1811,7 @@ export const addressFixtures: AddressFixture[] = [
     singleAddressCaseId: '738039',
     address: fakeNativeAddresses.zcashUnified,
     transparentAddress: fakeNativeAddresses.zcashTransparent,
+    recipientAddress: fakeNativeAddresses.zcashRecipient,
     invalidAddresses: ['zs1notavalidzcashaddress']
   }
 ]
