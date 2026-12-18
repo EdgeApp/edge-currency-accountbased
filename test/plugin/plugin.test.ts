@@ -1,17 +1,22 @@
+import { mul } from 'biggystring'
 import { assert } from 'chai'
 import {
+  asMaybeInsufficientFundsError,
   EdgeCorePluginOptions,
   EdgeCurrencyEngine,
   EdgeCurrencyPlugin,
   EdgeCurrencyTools,
   EdgeFetchFunction,
+  EdgeSpendInfo,
   makeFakeIo
 } from 'edge-core-js'
 import { before, describe, it } from 'mocha'
 import fetch from 'node-fetch'
 
+import { CurrencyEngine } from '../../src/common/CurrencyEngine'
 import { HederaEngine } from '../../src/hedera/HederaEngine'
 import edgeCorePlugins from '../../src/index'
+import { PiratechainEngine } from '../../src/piratechain/PiratechainEngine'
 import { expectRejection } from '../expectRejection'
 import { fakeLog } from '../fake/fakeLog'
 import { FixtureEngine, makeFixtureEngine } from '../fake/makeFixtureEngine'
@@ -455,6 +460,10 @@ const moneroFetch: EdgeFetchFunction = async (uri, opts) => {
   return new Response(JSON.stringify({ result: { count: 3000000 } }))
 }
 
+/** Answers every JSON-RPC request with 21000, the gas of a plain transfer. */
+const ethereumFetch: EdgeFetchFunction = async () =>
+  new Response(JSON.stringify({ id: 1, jsonrpc: '2.0', result: '0x5208' }))
+
 async function makeAddressEngine(
   pluginId: AddressFixture['pluginId']
 ): Promise<FixtureEngine> {
@@ -582,6 +591,70 @@ async function getReceiveAddresses(
     (address): address is string => address != null
   )
 }
+
+/** Asserts that the wallet lacks the funds, in its own coin, for a spend. */
+async function expectInsufficientFunds(
+  engine: EdgeCurrencyEngine,
+  spendInfo: EdgeSpendInfo
+): Promise<void> {
+  const error: unknown = await engine.makeSpend(spendInfo).then(
+    () => assert.fail('Expecting makeSpend to reject'),
+    error => error
+  )
+  const fundsError = asMaybeInsufficientFundsError(error)
+  if (fundsError == null) throw error
+  assert.isNull(fundsError.tokenId)
+}
+
+describe('Insufficient funds', function () {
+  this.timeout(30000)
+
+  for (const fixture of addressFixtures) {
+    const { insufficientFundsCaseId, pluginId, recipientAddress } = fixture
+    const title =
+      pluginId === 'ethereum'
+        ? 'refuses to spend more than its balance, gas fee included'
+        : 'refuses to spend more than its balance'
+
+    it(`#${insufficientFundsCaseId} ${pluginId} ${title}`, async function () {
+      const { engine, plugin, tools } =
+        pluginId === 'ethereum'
+          ? await makeFixtureEngine(pluginId, { fetch: ethereumFetch })
+          : await makeAddressEngine(pluginId)
+
+      if (pluginId === 'piratechain') {
+        // This engine refuses every spend until it has synced:
+        const piratechainEngine = engine as PiratechainEngine
+        piratechainEngine.synchronizerStatus = 'SYNCED'
+      }
+
+      // `makeSpend` checks the balance first, so check the recipient here:
+      await expectAccepted(tools, recipientAddress)
+
+      const oneCoin = plugin.currencyInfo.denominations[0].multiplier
+      const commonEngine = engine as CurrencyEngine<any, any, any>
+      commonEngine.updateBalance(null, oneCoin)
+      await expectInsufficientFunds(engine, {
+        tokenId: null,
+        spendTargets: [
+          { nativeAmount: mul(oneCoin, '10'), publicAddress: recipientAddress }
+        ]
+      })
+
+      if (pluginId === 'ethereum') {
+        // The balance covers this amount, but not the gas fee on top:
+        await expectInsufficientFunds(engine, {
+          tokenId: null,
+          spendTargets: [
+            { nativeAmount: oneCoin, publicAddress: recipientAddress }
+          ],
+          networkFeeOption: 'custom',
+          customNetworkFee: { gasLimit: '21000', gasPrice: '10' }
+        })
+      }
+    })
+  }
+})
 
 describe('Payment URI', function () {
   this.timeout(30000)

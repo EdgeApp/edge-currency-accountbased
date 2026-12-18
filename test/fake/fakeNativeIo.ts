@@ -12,10 +12,15 @@ import { ZcashIo, ZcashSynchronizer } from '../../src/zcash/zcashIo'
 export const fakeNativeAddresses = {
   monero:
     '44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A',
+  moneroRecipient: '4fakeMoneroRecipient',
   /** An Ironwood address. A Sapling one starts with `zs`. */
   piratechain: 'pirate1fakeironwoodaddress',
+  piratechainRecipient: 'zs1fakesaplingrecipient',
   /** What `ZanoTools` derives from the fixed key in `makeFixtureEngine`. */
   zano: 'ZxBrHYZvcPUfd8p9EbCbZ9csCwwTAc3bkBm7vAF2Ba8p28xYjygtfvELbFQtF1iyDMZJMWwkj2ujuT9ai43akGLW19N7gig23',
+  zanoRecipient:
+    'ZxDgHwaagBpZRGEvdneBDY48ry2UeiEJb18ucvnw7pJRUWua9HaEX9sMaNz3rZEEfq83bpVFkWpXAe28kmXk48ck25DgV1ttB',
+  zcashRecipient: 'u1fakerecipient',
   zcashTransparent: 't1fakeTransparent',
   zcashUnified: 'u1fakeunified'
 }
@@ -80,7 +85,11 @@ export function makeFakeNativeIo(): FakeNativeIo {
         case 'isValidAddress': {
           const [address, network] = args
           return String(
-            checkAddress([fakeNativeAddresses.monero], address, network)
+            checkAddress(
+              [fakeNativeAddresses.monero, fakeNativeAddresses.moneroRecipient],
+              address,
+              network
+            )
           )
         }
       }
@@ -98,7 +107,9 @@ export function makeFakeNativeIo(): FakeNativeIo {
       // The SDK calls an Ethereum address valid, and flags it as wrapped:
       const [address] = args
       const wrap = address.startsWith('0x')
-      const accepted = wrap ? [address] : [fakeNativeAddresses.zano]
+      const accepted = wrap
+        ? [address]
+        : [fakeNativeAddresses.zano, fakeNativeAddresses.zanoRecipient]
       const info: AddressInfo = {
         auditable: false,
         payment_id: false,
@@ -113,7 +124,13 @@ export function makeFakeNativeIo(): FakeNativeIo {
     deriveViewingKey: async () => 'fakeViewingKey',
     getLatestNetworkHeight: async () => BIRTHDAY_HEIGHT,
     isValidAddress: async address =>
-      checkAddress([fakeNativeAddresses.piratechain], address),
+      checkAddress(
+        [
+          fakeNativeAddresses.piratechain,
+          fakeNativeAddresses.piratechainRecipient
+        ],
+        address
+      ),
     makeSynchronizer: rejectSynchronizer
   }
 
@@ -125,6 +142,7 @@ export function makeFakeNativeIo(): FakeNativeIo {
       isValidAddress: async (address, network) =>
         checkAddress(
           [
+            fakeNativeAddresses.zcashRecipient,
             fakeNativeAddresses.zcashTransparent,
             fakeNativeAddresses.zcashUnified
           ],
