@@ -1,5 +1,4 @@
 import { assert } from 'chai'
-import { EdgeTransaction } from 'edge-core-js/types'
 import { describe, it } from 'mocha'
 
 import type { EthereumEngine } from '../../../src/ethereum/EthereumEngine'
@@ -9,27 +8,9 @@ import {
   BroadcastRejection,
   findBroadcastRejections
 } from '../../../src/ethereum/networkAdapters/networkAdapterTypes'
+import { fakeEthereumTransaction } from '../../fake/fakeEthereumTransaction'
 
 type EngineFetch = EthereumEngine['engineFetch']
-
-const TXID =
-  '0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789'
-
-const TX: EdgeTransaction = {
-  blockHeight: 0,
-  currencyCode: 'ETH',
-  date: 1,
-  isSend: true,
-  memos: [],
-  nativeAmount: '-1000',
-  networkFee: '21000',
-  networkFees: [],
-  ourReceiveAddresses: [],
-  signedTx: '0x02f8',
-  tokenId: null,
-  txid: TXID,
-  walletId: 'test-wallet'
-}
 
 describe('EthereumNetwork broadcastTx failures', function () {
   it('shows the node message when every route refuses', async function () {
@@ -39,9 +20,11 @@ describe('EthereumNetwork broadcastTx failures', function () {
     ])
 
     let message = ''
-    await network.broadcastTx(TX).catch((error: unknown) => {
-      message = String(error)
-    })
+    await network
+      .broadcastTx(fakeEthereumTransaction)
+      .catch((error: unknown) => {
+        message = String(error)
+      })
 
     assert.include(message.split('\n')[0], 'intrinsic gas too low')
     assert.notInclude(message, '[object Object]')
@@ -61,9 +44,11 @@ describe('EthereumNetwork broadcastTx failures', function () {
     ])
 
     let message = ''
-    await network.broadcastTx(TX).catch((error: unknown) => {
-      message = String(error)
-    })
+    await network
+      .broadcastTx(fakeEthereumTransaction)
+      .catch((error: unknown) => {
+        message = String(error)
+      })
 
     const [firstLine] = message.split('\n')
     assert.include(firstLine, 'intrinsic gas too low')
@@ -77,9 +62,11 @@ describe('EthereumNetwork broadcastTx failures', function () {
     ])
 
     let message = ''
-    await network.broadcastTx(TX).catch((error: unknown) => {
-      message = String(error)
-    })
+    await network
+      .broadcastTx(fakeEthereumTransaction)
+      .catch((error: unknown) => {
+        message = String(error)
+      })
 
     assert.include(message.split('\n')[0], 'nonce too low')
     assert.notInclude(message, '"nonce too low"')
@@ -88,10 +75,10 @@ describe('EthereumNetwork broadcastTx failures', function () {
   it('logs no failure when another route delivers the transaction', async function () {
     const { network, errors } = makeNetwork([
       rpcError('already known'),
-      { id: 1, jsonrpc: '2.0', result: TXID }
+      { id: 1, jsonrpc: '2.0', result: fakeEthereumTransaction.txid }
     ])
 
-    await network.broadcastTx(TX)
+    await network.broadcastTx(fakeEthereumTransaction)
     assert.deepEqual(errors, [])
   })
 })
