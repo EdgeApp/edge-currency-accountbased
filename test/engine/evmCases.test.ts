@@ -34,8 +34,8 @@ interface SendFixture {
   /** The amount and the fee together, or a token's amount alone. */
   nativeAmount: string
   /**
-   * The fee that the app shows, with any OP-stack L1 fee, but without the gas
-   * that Arbitrum adds for L1. A token send has it as its parent fee.
+   * The fee that the app shows, with any OP-stack L1 fee. A token send has it
+   * as its parent fee.
    */
   networkFee: string
   /** Type 2 only. */
@@ -159,6 +159,8 @@ const evmFixtures: EvmFixture[] = [
       // Arbitrum adds 700 gas for the L1 data:
       gasLimit: '21700',
       gasPrice: '1350000000',
+      // Wrong, as for the token: the fee leaves out those 700 gas. See the
+      // skipped test below.
       nativeAmount: '-50028350000000000',
       networkFee: '28350000000000',
       priorityFee: '350000000'
@@ -836,5 +838,21 @@ describe('EVM engines', function () {
       engine.walletLocalData.highestTxBlockHeight = checkpoint
       await push
     }
+  })
+
+  // https://github.com/EdgeApp/edge-currency-accountbased/issues/1193
+  it.skip('arbitrum counts the L1 gas in the fee of a send', async function () {
+    const fixture = findFixture('arbitrum')
+    const { send } = fixture
+    if (send == null) throw new Error('No send fixture for arbitrum')
+    await checkSend(
+      makeEvmDriver(fixture),
+      makeSendCase(fixture, {
+        ...send,
+        // All of the gas limit of 21700, at 1350000000:
+        nativeAmount: '-50029295000000000',
+        networkFee: '29295000000000'
+      })
+    )
   })
 })
