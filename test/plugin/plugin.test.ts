@@ -11,7 +11,7 @@ import fetch from 'node-fetch'
 import edgeCorePlugins from '../../src/index'
 import { expectRejection } from '../expectRejection'
 import { fakeLog } from '../fake/fakeLog'
-import fixtures from './fixtures'
+import fixtures, { explorerFixtures, explorerSamples } from './fixtures'
 
 for (const fixture of fixtures) {
   // @ts-expect-error
@@ -387,3 +387,52 @@ for (const fixture of fixtures) {
     })
   })
 }
+
+describe('Explorer links', function () {
+  this.timeout(30000)
+
+  const fakeIo = makeFakeIo()
+  const offlineFetch = async (): Promise<never> => {
+    throw new Error('Explorer link tests are offline')
+  }
+  const opts: EdgeCorePluginOptions = {
+    infoPayload: {},
+    initOptions: {},
+    io: { ...fakeIo, fetch: offlineFetch, fetchCors: offlineFetch },
+    log: fakeLog,
+    nativeIo: {},
+    pluginDisklet: fakeIo.disklet
+  }
+
+  function fillTemplate(template: string, value: string): string {
+    const parts = template.split('%s')
+    assert.equal(parts.length, 2, `"${template}" needs exactly one %s`)
+    return parts.join(value)
+  }
+
+  for (const fixture of explorerFixtures) {
+    const { caseId, pluginId, addressUrl, transactionUrl } = fixture
+    const title =
+      addressUrl == null
+        ? 'links transactions to its explorer and hides the address link'
+        : 'links addresses and transactions to its explorer'
+
+    it(`#${caseId} ${pluginId} ${title}`, function () {
+      const { currencyInfo } = edgeCorePlugins[pluginId](opts)
+
+      if (addressUrl == null) {
+        // An empty template is what hides the link:
+        assert.equal(currencyInfo.addressExplorer, '')
+      } else {
+        assert.equal(
+          fillTemplate(currencyInfo.addressExplorer, explorerSamples.address),
+          addressUrl
+        )
+      }
+      assert.equal(
+        fillTemplate(currencyInfo.transactionExplorer, explorerSamples.txid),
+        transactionUrl
+      )
+    })
+  }
+})
