@@ -1,10 +1,12 @@
 import { ChainRegistryFetcher } from '@chain-registry/client'
 import {
   EdgeCurrencyEngine,
+  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyPlugin,
   EdgeCurrencyTools,
   EdgeFetchFunction,
-  EdgeWalletInfo
+  EdgeWalletInfo,
+  JsonObject
 } from 'edge-core-js'
 import { base16, base64 } from 'rfc4648'
 
@@ -31,6 +33,8 @@ export interface FixtureEngine {
   addressChecks: FakeAddressCheck[]
   engine: EdgeCurrencyEngine
   plugin: EdgeCurrencyPlugin
+  /** The wallet's keys, as the core passes them to `signTx`. */
+  privateKeys: JsonObject
   tools: EdgeCurrencyTools
 }
 
@@ -41,19 +45,38 @@ export interface FixtureEngine {
 export async function makeFixtureEngine(
   pluginId: keyof typeof edgeCorePlugins,
   opts: {
+    /** What the engine reports to. The default ignores everything. */
+    callbacks?: EdgeCurrencyEngineCallbacks
+    enabledTokenIds?: string[]
+    /**
+     * Leaves the synchronizer of Pirate Chain and Zcash unresolved, for a test
+     * that starts their sync with a synchronizer of its own.
+     */
+    fakeSync?: boolean
     /**
      * Replies to the plugin's requests through `io`, which otherwise all fail.
      * Filecoin's `makeSpend` and `broadcastTx` bypass `io` and still go online.
      */
     fetch?: EdgeFetchFunction
+    /** The plugin's API keys. */
+    initOptions?: JsonObject
   } = {}
 ): Promise<FixtureEngine> {
-  const { fetch } = opts
+  const {
+    callbacks = fakeEngineCallbacks,
+    enabledTokenIds = [],
+    fakeSync = false,
+    fetch,
+    initOptions = {}
+  } = opts
   const { addressChecks, nativeIo } = makeFakeNativeIo()
-  const pluginOptions = makeOfflinePluginOptions(nativeIo, {
-    ...(fetch == null ? {} : { fetch, fetchCors: fetch }),
-    random: size => FIXED_KEY.slice(0, size)
-  })
+  const pluginOptions = {
+    ...makeOfflinePluginOptions(nativeIo, {
+      ...(fetch == null ? {} : { fetch, fetchCors: fetch }),
+      random: size => FIXED_KEY.slice(0, size)
+    }),
+    initOptions
+  }
   const { pluginDisklet } = pluginOptions
   const plugin = edgeCorePlugins[pluginId](pluginOptions)
   const tools = await makeOfflineTools(plugin)
@@ -74,9 +97,9 @@ export async function makeFixtureEngine(
       keys: await tools.derivePublicKey(privateWalletInfo)
     },
     {
-      callbacks: fakeEngineCallbacks,
+      callbacks,
       customTokens: {},
-      enabledTokenIds: [],
+      enabledTokenIds,
       log: fakeLog,
       seenTxCheckpoint: undefined,
       userSettings: {},
@@ -87,7 +110,9 @@ export async function makeFixtureEngine(
   )
 
   // Only a started sync resolves these engines' synchronizer:
-  if (pluginId === 'piratechain') {
+  if (fakeSync) {
+    // The test provides the synchronizer.
+  } else if (pluginId === 'piratechain') {
     const piratechainEngine = engine as PiratechainEngine
     piratechainEngine.synchronizerResolver(fakeSynchronizers.piratechain)
   } else if (pluginId === 'zcash') {
@@ -95,7 +120,13 @@ export async function makeFixtureEngine(
     zcashEngine.synchronizerResolver(fakeSynchronizers.zcash)
   }
 
-  return { addressChecks, engine, plugin, tools }
+  return {
+    addressChecks,
+    engine,
+    plugin,
+    privateKeys: privateWalletInfo.keys,
+    tools
+  }
 }
 
 /** Keeps overlapping calls from saving each other's stub as the original. */
