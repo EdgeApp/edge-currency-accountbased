@@ -1,3 +1,5 @@
+import type edgeCorePlugins from '../../src/index'
+
 export default [
   {
     pluginId: 'binance',
@@ -1245,5 +1247,292 @@ export default [
         'tron:TMPp445UqCUpr27D4Z343xWKZQW5cnbp6j?amount=0.00123&label=Johnny%20Ripple&message=Hello%20World,%20I%20miss%20you%20!'
       ]
     }
+  }
+]
+
+export interface ExplorerFixture {
+  caseId: string
+  pluginId: keyof typeof edgeCorePlugins
+
+  /** The link for `explorerSamples.address`, or undefined if hidden. */
+  addressUrl: string | undefined
+
+  /**
+   * What the app puts in the transaction link instead of the txid, for a chain
+   * whose transactions carry an `otherParams.explorerPath`.
+   */
+  explorerPath?: string
+
+  /** The link for `explorerPath`, or else for `explorerSamples.txid`. */
+  transactionUrl: string
+}
+
+export const explorerSamples = {
+  address: 'sampleAddress',
+  txid: 'sampleTxid'
+}
+
+export const explorerFixtures: ExplorerFixture[] = [
+  {
+    caseId: '780984',
+    pluginId: 'abstract',
+    addressUrl: 'https://abscan.org/address/sampleAddress',
+    transactionUrl: 'https://abscan.org/tx/sampleTxid'
+  },
+  {
+    caseId: '781022',
+    pluginId: 'arbitrum',
+    addressUrl: 'https://arbiscan.io/address/sampleAddress',
+    transactionUrl: 'https://arbiscan.io/tx/sampleTxid'
+  },
+  {
+    caseId: '780043',
+    pluginId: 'avalanche',
+    addressUrl: 'https://avascan.info/blockchain/c/address/sampleAddress',
+    transactionUrl: 'https://avascan.info/blockchain/c/tx/sampleTxid'
+  },
+  {
+    caseId: '781029',
+    pluginId: 'base',
+    addressUrl: 'https://basescan.org/address/sampleAddress',
+    transactionUrl: 'https://basescan.org/tx/sampleTxid'
+  },
+  {
+    caseId: '781032',
+    pluginId: 'binancesmartchain',
+    addressUrl: 'https://bscscan.com/address/sampleAddress',
+    transactionUrl: 'https://bscscan.com/tx/sampleTxid'
+  },
+  {
+    caseId: '781036',
+    pluginId: 'bobevm',
+    addressUrl: 'https://explorer.gobob.xyz/address/sampleAddress',
+    transactionUrl: 'https://explorer.gobob.xyz/tx/sampleTxid'
+  },
+  {
+    caseId: '781043',
+    pluginId: 'celo',
+    addressUrl: 'https://explorer.celo.org/address/sampleAddress',
+    transactionUrl: 'https://explorer.celo.org/tx/sampleTxid'
+  },
+  {
+    caseId: '781053',
+    pluginId: 'ethereum',
+    addressUrl: 'https://etherscan.io/address/sampleAddress',
+    transactionUrl: 'https://etherscan.io/tx/sampleTxid'
+  },
+  {
+    caseId: '781056',
+    pluginId: 'ethereumclassic',
+    addressUrl: 'https://blockscout.com/etc/mainnet/address/sampleAddress',
+    transactionUrl: 'https://blockscout.com/etc/mainnet/tx/sampleTxid'
+  },
+  {
+    caseId: '781058',
+    pluginId: 'ethereumpow',
+    addressUrl: 'https://www.oklink.com/en/ethw/address/sampleAddress',
+    transactionUrl: 'https://www.oklink.com/en/ethw/tx/sampleTxid'
+  },
+  {
+    caseId: '779973',
+    pluginId: 'filecoinfevm',
+    addressUrl: 'https://filfox.info/en/address/sampleAddress',
+    transactionUrl: 'https://filfox.info/en/message/sampleTxid'
+  },
+  {
+    caseId: '781069',
+    pluginId: 'hyperevm',
+    addressUrl: 'https://hyperevmscan.io/address/sampleAddress',
+    transactionUrl: 'https://hyperevmscan.io/tx/sampleTxid'
+  },
+  {
+    caseId: '780988',
+    pluginId: 'monad',
+    addressUrl: 'https://monadvision.com/address/sampleAddress',
+    transactionUrl: 'https://monadvision.com/tx/sampleTxid'
+  },
+  {
+    caseId: '780992',
+    pluginId: 'opbnb',
+    addressUrl: 'https://opbnbscan.com/address/sampleAddress',
+    transactionUrl: 'https://opbnbscan.com/tx/sampleTxid'
+  },
+  {
+    caseId: '781081',
+    pluginId: 'optimism',
+    addressUrl: 'https://optimistic.etherscan.io/address/sampleAddress',
+    transactionUrl: 'https://optimistic.etherscan.io/tx/sampleTxid'
+  },
+  {
+    caseId: '781086',
+    pluginId: 'polygon',
+    addressUrl: 'https://polygonscan.com/address/sampleAddress',
+    transactionUrl: 'https://polygonscan.com/tx/sampleTxid'
+  },
+  {
+    caseId: '780996',
+    pluginId: 'rsk',
+    addressUrl: 'https://explorer.rsk.co/address/sampleAddress',
+    transactionUrl: 'https://explorer.rsk.co/tx/sampleTxid'
+  },
+  {
+    caseId: '781094',
+    pluginId: 'sonic',
+    addressUrl: 'https://sonicscan.org/address/sampleAddress',
+    transactionUrl: 'https://sonicscan.org/tx/sampleTxid'
+  },
+  {
+    caseId: '781119',
+    pluginId: 'zksync',
+    addressUrl: 'https://explorer.zksync.io/address/sampleAddress',
+    transactionUrl: 'https://explorer.zksync.io/tx/sampleTxid'
+  },
+  {
+    caseId: '781023',
+    pluginId: 'cosmoshub',
+    addressUrl: 'https://www.mintscan.io/cosmos/address/sampleAddress',
+    transactionUrl: 'https://www.mintscan.io/cosmos/tx/sampleTxid'
+  },
+  {
+    caseId: '781027',
+    pluginId: 'axelar',
+    addressUrl: 'https://www.mintscan.io/axelar/address/sampleAddress',
+    transactionUrl: 'https://www.mintscan.io/axelar/tx/sampleTxid'
+  },
+  {
+    caseId: '781077',
+    pluginId: 'mayachain',
+    addressUrl: 'https://mayascan.org/address/sampleAddress',
+    transactionUrl: 'https://mayascan.org/tx/sampleTxid'
+  },
+  {
+    caseId: '781008',
+    pluginId: 'nym',
+    addressUrl: 'https://nym.explorers.guru/account/sampleAddress',
+    transactionUrl: 'https://nym.explorers.guru/transaction/sampleTxid'
+  },
+  {
+    caseId: '780046',
+    pluginId: 'osmosis',
+    addressUrl: 'https://www.mintscan.io/osmosis/address/sampleAddress',
+    transactionUrl: 'https://www.mintscan.io/osmosis/tx/sampleTxid'
+  },
+  {
+    caseId: '781102',
+    pluginId: 'thorchainrune',
+    addressUrl: 'https://viewblock.io/thorchain/address/sampleAddress',
+    transactionUrl: 'https://viewblock.io/thorchain/tx/sampleTxid'
+  },
+  {
+    caseId: '781000',
+    pluginId: 'piratechain',
+    addressUrl: undefined,
+    transactionUrl: 'https://explorer.pirate.black/tx/sampleTxid'
+  },
+  {
+    caseId: '781112',
+    pluginId: 'monero',
+    addressUrl: 'https://xmrchain.net/search?value=sampleAddress',
+    transactionUrl: 'https://monerospace.org/tx/sampleTxid'
+  },
+  {
+    caseId: '781116',
+    pluginId: 'zano',
+    addressUrl: undefined,
+    transactionUrl: 'https://explorer.zano.org/transaction/sampleTxid'
+  },
+  {
+    caseId: '779948',
+    pluginId: 'zcash',
+    addressUrl:
+      'https://blockchair.com/zcash/address/sampleAddress?from=edgeapp',
+    transactionUrl:
+      'https://blockchair.com/zcash/transaction/sampleTxid?from=edgeapp'
+  },
+  {
+    caseId: '781020',
+    pluginId: 'cardano',
+    addressUrl: 'https://cardanoscan.io/address/sampleAddress',
+    transactionUrl: 'https://cardanoscan.io/transaction/sampleTxid'
+  },
+  {
+    caseId: '781004',
+    pluginId: 'algorand',
+    addressUrl: 'https://allo.info/account/sampleAddress',
+    transactionUrl: 'https://allo.info/tx/sampleTxid'
+  },
+  {
+    caseId: '781050',
+    pluginId: 'polkadot',
+    addressUrl: 'https://assethub-polkadot.subscan.io/account/sampleAddress',
+    transactionUrl: 'https://assethub-polkadot.subscan.io/extrinsic/sampleTxid'
+  },
+  {
+    caseId: '779968',
+    pluginId: 'filecoin',
+    addressUrl: 'https://filfox.info/en/address/sampleAddress',
+    transactionUrl: 'https://filfox.info/en/message/sampleTxid'
+  },
+  {
+    caseId: '781064',
+    pluginId: 'fio',
+    addressUrl: 'https://fio.bloks.io/key/sampleAddress',
+    transactionUrl: 'https://fio.bloks.io/transaction/sampleTxid'
+  },
+  {
+    caseId: '779558',
+    pluginId: 'hedera',
+    addressUrl: 'https://hashscan.io/mainnet/account/sampleAddress',
+    transactionUrl: 'https://hashscan.io/mainnet/transaction/sampleTxid'
+  },
+  {
+    caseId: '781011',
+    pluginId: 'liberland',
+    addressUrl: 'https://chainscan.mainnet.liberland.org/account/sampleAddress',
+    explorerPath: 'transfer/sampleExtrinsicId',
+    transactionUrl:
+      'https://chainscan.mainnet.liberland.org/transfer/sampleExtrinsicId'
+  },
+  {
+    caseId: '780011',
+    pluginId: 'solana',
+    addressUrl: 'https://explorer.solana.com/address/sampleAddress',
+    transactionUrl: 'https://explorer.solana.com/tx/sampleTxid'
+  },
+  {
+    caseId: '781098',
+    pluginId: 'sui',
+    addressUrl: 'https://suivision.xyz/account/sampleAddress',
+    transactionUrl: 'https://suivision.xyz/txblock/sampleTxid'
+  },
+  {
+    caseId: '781106',
+    pluginId: 'ton',
+    addressUrl: 'https://tonscan.org/address/sampleAddress',
+    transactionUrl: 'https://tonscan.org/tx/sampleTxid'
+  },
+  {
+    caseId: '781108',
+    pluginId: 'tron',
+    addressUrl: 'https://tronscan.org/#/address/sampleAddress',
+    transactionUrl: 'https://tronscan.org/#/transaction/sampleTxid'
+  },
+  {
+    caseId: '781014',
+    pluginId: 'stellar',
+    addressUrl: 'https://stellarchain.io/address/sampleAddress',
+    transactionUrl: 'https://stellarchain.io/tx/sampleTxid'
+  },
+  {
+    caseId: '781018',
+    pluginId: 'ripple',
+    addressUrl: 'https://xrpscan.com/account/sampleAddress',
+    transactionUrl: 'https://xrpscan.com/tx/sampleTxid'
+  },
+  {
+    caseId: '781115',
+    pluginId: 'tezos',
+    addressUrl: 'https://tzstats.com/sampleAddress',
+    transactionUrl: 'https://tzstats.com/sampleTxid'
   }
 ]
