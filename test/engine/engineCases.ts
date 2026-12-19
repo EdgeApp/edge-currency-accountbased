@@ -111,6 +111,8 @@ export interface ChainDriver<Session extends ChainSession = ChainSession> {
 /** What an engine reported to the core. */
 interface EngineReports {
   balances: Array<{ balance: string; tokenId: EdgeTokenId }>
+  /** Every `seenTxCheckpoint`, also from before `clearReports`. */
+  checkpoints: string[]
   syncRatios: number[]
   transactions: Array<{
     isNew: boolean
@@ -123,10 +125,12 @@ const FALSE_BALANCE = '1'
 const FALSE_TXID = `0x${'f'.repeat(64)}`
 
 /**
- * How many turns of the event loop an engine may take between a reply and its
- * next request.
+ * How long an engine may take between a reply and its next request, in turns of
+ * the event loop and in milliseconds. `ethers` waits for a timer before some of
+ * its requests, so the turns alone can pass too soon.
  */
 const IDLE_TURNS = 10
+const IDLE_MS = 5
 
 const openSessions: ChainSession[] = []
 
@@ -226,6 +230,7 @@ export async function checkReceive(driver: ChainDriver): Promise<void> {
   const balances = reports.balances.filter(row => row.tokenId === tokenId)
   assert.deepEqual(balances.pop(), { balance, tokenId })
   assert.equal(session.engine.getBalance({ tokenId }), balance)
+  checkCheckpoint(reports, session)
 
   // The next pass finds the same transactions:
   await runPass(session, session.push)
@@ -303,11 +308,15 @@ export async function openSession<Session extends ChainSession>(
 ): Promise<{ reports: EngineReports; session: Session }> {
   const reports: EngineReports = {
     balances: [],
+    checkpoints: [],
     syncRatios: [],
     transactions: []
   }
   const session = await driver.make({
     ...fakeEngineCallbacks,
+    onSeenTxCheckpoint(checkpoint) {
+      reports.checkpoints.push(checkpoint)
+    },
     onSyncStatusChanged({ totalRatio }) {
       reports.syncRatios.push(totalRatio)
     },
@@ -339,6 +348,7 @@ async function syncAndCheck(
   assert.deepEqual(await readAssets(session, driver), driver.expected)
   assert.equal(reports.syncRatios[reports.syncRatios.length - 1], 1)
   checkReported(reports, driver)
+  checkCheckpoint(reports, session)
   if (driver.reportsOldAsNew !== true) checkNothingNew(reports)
 }
 
@@ -362,6 +372,20 @@ function checkReported(reports: EngineReports, driver: ChainDriver): void {
       transactions
     )
   }
+}
+
+/**
+ * The core saves the last checkpoint and gives it to the engine at the next
+ * login. Without it, the engine would not announce what the wallet received in
+ * the meantime.
+ */
+function checkCheckpoint(reports: EngineReports, session: ChainSession): void {
+  const { checkpoints } = reports
+  assert.isNotEmpty(checkpoints)
+  assert.equal(
+    checkpoints[checkpoints.length - 1],
+    session.engine.seenTxCheckpoint
+  )
 }
 
 /** The app announces a transaction that is new, so an old one must not be. */
@@ -440,6 +464,7 @@ function makeFalseTransaction(
   }
 }
 
+/** Forgets all but the checkpoints, whose last one stays valid. */
 function clearReports(reports: EngineReports): void {
   reports.balances = []
   reports.syncRatios = []
@@ -467,8 +492,14 @@ export async function waitForRequests({
   requests
 }: Pick<ChainSession, 'requests'>): Promise<void> {
   let idleTurns = 0
+  let idleStart = Date.now()
   await waitUntil(() => {
-    idleTurns = requests.open === 0 ? idleTurns + 1 : 0
-    return idleTurns > IDLE_TURNS
+    if (requests.open > 0) {
+      idleTurns = 0
+      idleStart = Date.now()
+      return false
+    }
+    ++idleTurns
+    return idleTurns > IDLE_TURNS && Date.now() - idleStart > IDLE_MS
   }, 'the engine has a reply to every request')
 }
