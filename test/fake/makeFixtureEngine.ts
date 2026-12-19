@@ -1,10 +1,12 @@
 import { ChainRegistryFetcher } from '@chain-registry/client'
 import {
   EdgeCurrencyEngine,
+  EdgeCurrencyEngineCallbacks,
   EdgeCurrencyPlugin,
   EdgeCurrencyTools,
   EdgeFetchFunction,
-  EdgeWalletInfo
+  EdgeWalletInfo,
+  JsonObject
 } from 'edge-core-js'
 import { base16, base64 } from 'rfc4648'
 
@@ -31,29 +33,49 @@ export interface FixtureEngine {
   addressChecks: FakeAddressCheck[]
   engine: EdgeCurrencyEngine
   plugin: EdgeCurrencyPlugin
+  /** The wallet's keys, as the core passes them to `signTx`. */
+  privateKeys: JsonObject
   tools: EdgeCurrencyTools
 }
 
 /**
  * Builds a plugin, its tools and an engine through the public plugin factory,
- * with no network. The engine is loaded but never started.
+ * with no network. The engine is loaded but not started. A test that starts it
+ * has to script its servers, and to kill it afterwards.
  */
 export async function makeFixtureEngine(
   pluginId: keyof typeof edgeCorePlugins,
   opts: {
+    /** What the engine reports to. The default ignores everything. */
+    callbacks?: EdgeCurrencyEngineCallbacks
+    enabledTokenIds?: string[]
     /**
      * Replies to the plugin's requests through `io`, which otherwise all fail.
-     * Filecoin's `makeSpend` and `broadcastTx` bypass `io` and still go online.
+     * Some requests bypass `io` and still go online:
+     *
+     * - Filecoin's `makeSpend` and `broadcastTx`, and Hedera's `broadcastTx`.
+     * - Once started, EVM engines, through `ethers`. `interceptEthers` in
+     *   `fakeEvmServer.ts` replaces that.
      */
     fetch?: EdgeFetchFunction
+    /** The plugin's API keys. */
+    initOptions?: JsonObject
   } = {}
 ): Promise<FixtureEngine> {
-  const { fetch } = opts
+  const {
+    callbacks = fakeEngineCallbacks,
+    enabledTokenIds = [],
+    fetch,
+    initOptions = {}
+  } = opts
   const { addressChecks, nativeIo } = makeFakeNativeIo()
-  const pluginOptions = makeOfflinePluginOptions(nativeIo, {
-    ...(fetch == null ? {} : { fetch, fetchCors: fetch }),
-    random: size => FIXED_KEY.slice(0, size)
-  })
+  const pluginOptions = {
+    ...makeOfflinePluginOptions(nativeIo, {
+      ...(fetch == null ? {} : { fetch, fetchCors: fetch }),
+      random: size => FIXED_KEY.slice(0, size)
+    }),
+    initOptions
+  }
   const { pluginDisklet } = pluginOptions
   const plugin = edgeCorePlugins[pluginId](pluginOptions)
   const tools = await makeOfflineTools(plugin)
@@ -74,9 +96,9 @@ export async function makeFixtureEngine(
       keys: await tools.derivePublicKey(privateWalletInfo)
     },
     {
-      callbacks: fakeEngineCallbacks,
+      callbacks,
       customTokens: {},
-      enabledTokenIds: [],
+      enabledTokenIds,
       log: fakeLog,
       seenTxCheckpoint: undefined,
       userSettings: {},
@@ -95,7 +117,13 @@ export async function makeFixtureEngine(
     zcashEngine.synchronizerResolver(fakeSynchronizers.zcash)
   }
 
-  return { addressChecks, engine, plugin, tools }
+  return {
+    addressChecks,
+    engine,
+    plugin,
+    privateKeys: privateWalletInfo.keys,
+    tools
+  }
 }
 
 /** Keeps overlapping calls from saving each other's stub as the original. */
