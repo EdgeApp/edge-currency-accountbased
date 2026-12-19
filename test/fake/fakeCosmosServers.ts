@@ -7,6 +7,7 @@ import { CosmosClients } from '../../src/cosmos/cosmosTypes'
 import {
   answerRequest,
   FakeRequests,
+  isEndlessRepeat,
   jsonResponse,
   makeFakeRequests,
   trackRequest
@@ -79,11 +80,13 @@ export function makeFakeCosmosServer(opts: {
         throw new Error('The fake Midgard server is down')
       }
       const { body, method } = opts ?? {}
-      const request = `${uri} ${String(body ?? '')}`
-      const reply = await answerRequest(server.requests, request, () =>
-        method === 'POST' && typeof body === 'string'
-          ? answerArchiveNode(body)
-          : answerGet(url)
+      const reply = await answerRequest(
+        server.requests,
+        `${uri} ${String(body ?? '')}`,
+        () =>
+          method === 'POST' && typeof body === 'string'
+            ? answerArchiveNode(body)
+            : answerGet(url)
       )
       return jsonResponse(reply)
     }
@@ -264,16 +267,17 @@ export function makeFakeCosmosServer(opts: {
   /**
    * Gives the actions newest first, then an empty page. The engine repeats a
    * failed request with no pause and no end, so an unexpected one gets the empty
-   * page too.
+   * page too, and so does one that it repeats too often.
    * https://github.com/EdgeApp/edge-currency-accountbased/issues/1187
    */
-  function answerMidgard(url: URL, asset: string): unknown {
+  async function answerMidgard(url: URL, asset: string): Promise<unknown> {
     const query = url.searchParams
     const lastPage = { actions: [], meta: { nextPageToken: '' } }
     if (query.get('address') !== server.address) {
-      server.requests.unexpected.push(url.href)
+      server.requests.unexpected.push(`${url.href}: Not the wallet's address`)
       return lastPage
     }
+    if (await isEndlessRepeat(server.requests, url.href)) return lastPage
     if (query.get('nextPageToken') != null) return lastPage
 
     const fromHeight = Number(query.get('fromHeight'))

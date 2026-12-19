@@ -40,7 +40,7 @@ import {
   checkReceive,
   checkResync,
   checkSend,
-  closeSessions,
+  closeSessionsAfterTest,
   ExpectedAsset,
   ExpectedGain,
   ExpectedTransaction,
@@ -408,7 +408,7 @@ function findFixture(pluginId: string): CosmosFixture {
 
 describe('Cosmos engines', function () {
   this.timeout(30000)
-  afterEach(closeSessions)
+  afterEach(closeSessionsAfterTest)
 
   for (const fixture of cosmosFixtures) {
     const { history, pluginId, receive, resync, send, token } = fixture
