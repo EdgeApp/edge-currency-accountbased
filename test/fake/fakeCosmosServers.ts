@@ -1,8 +1,16 @@
 import { fromHex } from '@cosmjs/encoding'
 import { AuthInfo, TxBody, TxRaw } from 'cosmjs-types/cosmos/tx/v1beta1/tx'
 import { EdgeFetchFunction } from 'edge-core-js/types'
+import { inspect } from 'util'
 
 import { CosmosClients } from '../../src/cosmos/cosmosTypes'
+import {
+  answerRequest,
+  FakeRequests,
+  jsonResponse,
+  makeFakeRequests,
+  trackRequest
+} from './fakeRequests'
 
 /** A bank transfer, in the units of its denom. */
 export interface FakeCosmosTransfer {
@@ -31,12 +39,9 @@ export interface FakeCosmosServer {
   /** Answers the archive nodes, Midgard and the fee endpoints. */
   fetch: EdgeFetchFunction
   /** Midgard's next history requests, this many, fail. */
-  midgardFailures: number
-  /** The history requests that Midgard has received. */
-  midgardRequests: number
+  historyFailures: number
+  requests: FakeRequests
   transfers: FakeCosmosTransfer[]
-  /** Every request that the server has no answer for. */
-  unexpectedRequests: string[]
 }
 
 export const ACCOUNT_NUMBER = 12
@@ -63,61 +68,74 @@ export function makeFakeCosmosServer(opts: {
     balances: {},
     blockHeight: 0,
     clients: makeClients(),
-    midgardFailures: 0,
-    midgardRequests: 0,
+    historyFailures: 0,
+    requests: makeFakeRequests(),
     transfers: [],
-    unexpectedRequests: [],
 
     async fetch(uri, opts) {
-      if (opts?.method === 'POST' && typeof opts.body === 'string') {
-        const { id, method } = JSON.parse(opts.body)
-        const result = answerArchiveNode(method, `${uri} ${opts.body}`)
-        return jsonResponse({ id, jsonrpc: '2.0', result })
-      }
       const url = new URL(uri)
-      if (midgardAsset != null) {
-        if (url.pathname.endsWith('/v2/actions')) {
-          return jsonResponse(answerMidgard(url, midgardAsset))
-        }
-        if (url.pathname.endsWith('/status')) {
-          return jsonResponse({ result: { node_info: { network: chainId } } })
-        }
-        if (url.pathname.endsWith('/thorchain/network')) {
-          return jsonResponse({
-            native_outbound_fee_rune: '3000000',
-            native_tx_fee_rune: '2000000'
-          })
-        }
-        if (url.pathname.endsWith('/mayachain/constants')) {
-          return jsonResponse({
-            int_64_values: {
-              NativeTransactionFee: 2000000000,
-              OutboundTransactionFee: 3000000000
-            }
-          })
-        }
+      if (isMidgard(url) && server.historyFailures > 0) {
+        --server.historyFailures
+        throw new Error('The fake Midgard server is down')
       }
-      return refuse(uri)
+      const { body, method } = opts ?? {}
+      const request = `${uri} ${String(body ?? '')}`
+      const reply = await answerRequest(server.requests, request, () =>
+        method === 'POST' && typeof body === 'string'
+          ? answerArchiveNode(body)
+          : answerGet(url)
+      )
+      return jsonResponse(reply)
     }
   }
 
-  function refuse(request: string): never {
-    server.unexpectedRequests.push(request)
-    throw new Error(`The fake Cosmos server has no answer for ${request}`)
+  function isMidgard(url: URL): boolean {
+    return midgardAsset != null && url.pathname.endsWith('/v2/actions')
   }
 
-  function checkWallet(address: string, request: string): void {
-    if (address !== server.address) refuse(`${request} ${address}`)
+  function answerGet(url: URL): unknown {
+    if (midgardAsset == null) return
+    if (isMidgard(url)) return answerMidgard(url, midgardAsset)
+    if (url.pathname.endsWith('/status')) {
+      return { result: { node_info: { network: chainId } } }
+    }
+    if (url.pathname.endsWith('/thorchain/network')) {
+      return {
+        native_outbound_fee_rune: '3000000',
+        native_tx_fee_rune: '2000000'
+      }
+    }
+    if (url.pathname.endsWith('/mayachain/constants')) {
+      return {
+        int_64_values: {
+          NativeTransactionFee: 2000000000,
+          OutboundTransactionFee: 3000000000
+        }
+      }
+    }
   }
 
-  /** Refuses the methods that a fake client does not have. */
+  /** Ends the script's answer. `trackRequest` then records the request. */
+  function refuse(): never {
+    throw new Error('Not in the script')
+  }
+
+  function checkWallet(address: string): void {
+    if (address !== server.address) refuse()
+  }
+
+  /** Counts the calls, and refuses the methods that a fake client lacks. */
   function makeClient(name: string, methods: object): any {
     return new Proxy(methods, {
       get(target, key) {
-        if (typeof key === 'symbol' || key in target) {
-          return Reflect.get(target, key)
-        }
-        return () => refuse(`${name}.${key}`)
+        const value = Reflect.get(target, key)
+        if (typeof key === 'symbol' || typeof value === 'object') return value
+        return async (...args: unknown[]) =>
+          await trackRequest(
+            server.requests,
+            `${name}.${key} ${inspect(args)}`,
+            () => (typeof value === 'function' ? value(...args) : refuse())
+          )
       }
     })
   }
@@ -132,8 +150,8 @@ export function makeFakeCosmosServer(opts: {
         }) {
           const { page, per_page: perPage, query } = params
           const [, type, role, address] =
-            query.match(/^(\w+)\.(\w+)='(\w+)'$/) ?? refuse(`txSearch ${query}`)
-          checkWallet(address, 'txSearch')
+            query.match(/^(\w+)\.(\w+)='(\w+)'$/) ?? refuse()
+          checkWallet(address)
           const rows = server.transfers
             .map(makeSearchRow)
             .filter(({ result }) =>
@@ -166,7 +184,7 @@ export function makeFakeCosmosServer(opts: {
         disconnect() {},
 
         async getAllBalances(address: string) {
-          checkWallet(address, 'getAllBalances')
+          checkWallet(address)
           return Object.entries(server.balances).map(([denom, amount]) => ({
             amount,
             denom
@@ -174,14 +192,13 @@ export function makeFakeCosmosServer(opts: {
         },
 
         async getBalanceStaked(address: string) {
-          checkWallet(address, 'getBalanceStaked')
+          checkWallet(address)
           return null
         },
 
         async getBlock(height: number) {
           const transfer =
-            server.transfers.find(row => row.blockHeight === height) ??
-            refuse(`getBlock ${height}`)
+            server.transfers.find(row => row.blockHeight === height) ?? refuse()
           const time = new Date(transfer.date * 1000).toISOString()
           return { header: { time } }
         },
@@ -191,7 +208,7 @@ export function makeFakeCosmosServer(opts: {
         },
 
         async getSequence(address: string) {
-          checkWallet(address, 'getSequence')
+          checkWallet(address)
           return {
             accountNumber: ACCOUNT_NUMBER,
             sequence: server.transfers.filter(({ from }) => from === address)
@@ -233,32 +250,28 @@ export function makeFakeCosmosServer(opts: {
   }
 
   /** The archive nodes have nothing that the main node does not. */
-  function answerArchiveNode(method: string, request: string): unknown {
+  function answerArchiveNode(body: string): unknown {
+    const { id, method } = JSON.parse(body)
+    const reply = (result: unknown): unknown => ({ id, jsonrpc: '2.0', result })
     switch (method) {
       case 'status':
-        return { node_info: { version: '0.38.17' } }
+        return reply({ node_info: { version: '0.38.17' } })
       case 'tx_search':
-        return { total_count: '0', txs: [] }
+        return reply({ total_count: '0', txs: [] })
     }
-    return refuse(request)
   }
 
   /**
    * Gives the actions newest first, then an empty page. The engine repeats a
-   * request that throws at once and forever, so an unexpected one gets the
-   * empty page too.
+   * failed request with no pause and no end, so an unexpected one gets the empty
+   * page too.
+   * https://github.com/EdgeApp/edge-currency-accountbased/issues/1187
    */
   function answerMidgard(url: URL, asset: string): unknown {
-    ++server.midgardRequests
-    if (server.midgardFailures > 0) {
-      --server.midgardFailures
-      throw new Error('The fake Midgard server is down')
-    }
-
     const query = url.searchParams
     const lastPage = { actions: [], meta: { nextPageToken: '' } }
     if (query.get('address') !== server.address) {
-      server.unexpectedRequests.push(url.href)
+      server.requests.unexpected.push(url.href)
       return lastPage
     }
     if (query.get('nextPageToken') != null) return lastPage
@@ -309,8 +322,4 @@ function makeCoinEvents(from: string, to: string, amount: string): FakeEvent[] {
       type: 'coin_received'
     }
   ]
-}
-
-function jsonResponse(body: unknown): Response {
-  return new Response(JSON.stringify(body))
 }

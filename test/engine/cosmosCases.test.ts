@@ -3,7 +3,9 @@ import { Secp256k1, Secp256k1Signature, sha256 } from '@cosmjs/crypto'
 import { fromHex, toBech32 } from '@cosmjs/encoding'
 import { decodePubkey } from '@cosmjs/proto-signing'
 import { assert } from 'chai'
+import { BinaryReader } from 'cosmjs-types/binary'
 import { MsgSend } from 'cosmjs-types/cosmos/bank/v1beta1/tx'
+import { Coin } from 'cosmjs-types/cosmos/base/v1beta1/coin'
 import {
   AuthInfo,
   SignDoc,
@@ -11,8 +13,8 @@ import {
   TxRaw
 } from 'cosmjs-types/cosmos/tx/v1beta1/tx'
 import { afterEach, describe, it } from 'mocha'
+import { base64 } from 'rfc4648'
 
-import { upgradeRegistryAndCreateMethods } from '../../src/cosmos/cosmosRegistry'
 import { CosmosTools } from '../../src/cosmos/CosmosTools'
 import { CosmosEngine } from '../../src/cosmos/engine/CosmosEngine'
 import { MidgardEngine } from '../../src/cosmos/engine/MidgardEngine'
@@ -24,6 +26,7 @@ import {
   makeFakeCosmosServer
 } from '../fake/fakeCosmosServers'
 import { makeFixtureEngine } from '../fake/makeFixtureEngine'
+import { getFixtureAddress } from '../plugin/fixtures'
 import {
   ChainDriver,
   ChainSession,
@@ -59,7 +62,6 @@ interface OutgoingFixture {
 }
 
 interface CosmosFixture {
-  address: string
   addressPrefix: string
   chainId: string
   /** Midgard's name for the coin, on a chain with a Midgard server. */
@@ -94,7 +96,6 @@ const FREE_OUTGOING: OutgoingFixture = {
 const cosmosFixtures: CosmosFixture[] = [
   {
     pluginId: 'axelar',
-    address: 'axelar1t4tjzdf6dsmcqdzrvg4uwj66clp62f7uhparht',
     addressPrefix: 'axelar',
     chainId: 'axelar-dojo-1',
     nativeDenom: 'uaxl',
@@ -112,7 +113,6 @@ const cosmosFixtures: CosmosFixture[] = [
   },
   {
     pluginId: 'coreum',
-    address: 'core1yh4cd9z7zmrf84h48dx7dt0m5fw6rqksgt2a6j',
     addressPrefix: 'core',
     chainId: 'coreum-mainnet-1',
     nativeDenom: 'ucore',
@@ -136,7 +136,6 @@ const cosmosFixtures: CosmosFixture[] = [
   },
   {
     pluginId: 'cosmoshub',
-    address: 'cosmos1t4tjzdf6dsmcqdzrvg4uwj66clp62f7un0ttu2',
     addressPrefix: 'cosmos',
     chainId: 'cosmoshub-4',
     nativeDenom: 'uatom',
@@ -145,7 +144,6 @@ const cosmosFixtures: CosmosFixture[] = [
   },
   {
     pluginId: 'mayachain',
-    address: 'maya17hjcdpq4z7jfjvgrj34sa4ayx9raqvanuls273',
     addressPrefix: 'maya',
     chainId: 'mayachain-mainnet-v1',
     midgardAsset: 'MAYA.CACAO',
@@ -170,7 +168,6 @@ const cosmosFixtures: CosmosFixture[] = [
   },
   {
     pluginId: 'nym',
-    address: 'n1t4tjzdf6dsmcqdzrvg4uwj66clp62f7uptufr0',
     addressPrefix: 'n',
     chainId: 'nyx',
     nativeDenom: 'unym',
@@ -188,7 +185,6 @@ const cosmosFixtures: CosmosFixture[] = [
   },
   {
     pluginId: 'osmosis',
-    address: 'osmo1t4tjzdf6dsmcqdzrvg4uwj66clp62f7um5cm2c',
     addressPrefix: 'osmo',
     chainId: 'osmosis-1',
     nativeDenom: 'uosmo',
@@ -212,7 +208,6 @@ const cosmosFixtures: CosmosFixture[] = [
   },
   {
     pluginId: 'thorchainrune',
-    address: 'thor17hjcdpq4z7jfjvgrj34sa4ayx9raqvanugwxgp',
     addressPrefix: 'thor',
     chainId: 'thorchain-mainnet-v1',
     midgardAsset: 'THOR.RUNE',
@@ -273,14 +268,15 @@ function makeCosmosDriver(
   token?: CosmosFixture['token']
 ): ChainDriver<CosmosSession> {
   const {
-    address,
     chainId,
     midgardAsset,
     nativeDenom,
     outgoing = FREE_OUTGOING,
     pluginId
   } = fixture
+  const address = getFixtureAddress(pluginId)
   const otherAddress = getOtherAddress(fixture)
+  const { receive } = fixture
 
   // What the server has. The other wallet's fees are not this wallet's:
   const received: FakeCosmosTransfer = {
@@ -402,7 +398,7 @@ function makeCosmosDriver(
 
   return {
     expected: script.expected,
-    expectedGain: script.expectedGain,
+    expectedGain: receive == null ? undefined : script.expectedGain,
 
     async make(callbacks) {
       const server = makeFakeCosmosServer({
@@ -431,8 +427,8 @@ function makeCosmosDriver(
       return {
         engine,
         privateKeys: fixtureEngine.privateKeys,
+        requests: server.requests,
         server,
-        unexpectedRequests: server.unexpectedRequests,
 
         async close() {
           await engine.killEngine()
@@ -461,21 +457,38 @@ interface DecodedMessage {
   toAddress: string
 }
 
-/** Reads the bank module's message, or the one of THORChain and MAYAChain. */
+/**
+ * Reads the bank module's message, or the one of THORChain and MAYAChain, which
+ * has the addresses as bytes. That one is read field by field, because the only
+ * library for it is the plugin's own.
+ */
 function decodeMessage(
   fixture: CosmosFixture,
   message: { typeUrl: string; value: Uint8Array }
 ): DecodedMessage {
-  const { addressPrefix, midgardAsset, pluginId } = fixture
+  const { addressPrefix, midgardAsset } = fixture
   if (midgardAsset == null) return MsgSend.decode(message.value)
 
-  const { registry } = upgradeRegistryAndCreateMethods(pluginId)
-  const { amount, fromAddress, toAddress } = registry.decode(message)
-  return {
-    amount,
-    fromAddress: toBech32(addressPrefix, fromAddress),
-    toAddress: toBech32(addressPrefix, toAddress)
+  const out: DecodedMessage = { amount: [], fromAddress: '', toAddress: '' }
+  const reader = new BinaryReader(message.value)
+  while (reader.pos < reader.len) {
+    // Each tag is the field's number and 2, the type of a field with a length:
+    const tag = reader.uint32()
+    switch (tag) {
+      case (1 << 3) | 2:
+        out.fromAddress = toBech32(addressPrefix, reader.bytes())
+        break
+      case (2 << 3) | 2:
+        out.toAddress = toBech32(addressPrefix, reader.bytes())
+        break
+      case (3 << 3) | 2:
+        out.amount.push(Coin.decode(reader.bytes()))
+        break
+      default:
+        throw new Error(`Unexpected tag ${tag}`)
+    }
   }
+  return out
 }
 
 /** A send of 500000000 of the chain's coin, or of 2500000 tokens. */
@@ -484,8 +497,10 @@ function makeSendCase(
   send: SendFixture,
   token?: CosmosFixture['token']
 ): SendCase {
-  const { address, addressPrefix, chainId, midgardAsset, nativeDenom } = fixture
+  const { addressPrefix, chainId, midgardAsset, nativeDenom, pluginId } =
+    fixture
   const { gasFee, gasLimit, nativeAmount, networkFee } = send
+  const address = getFixtureAddress(pluginId)
   const amount = token == null ? '500000000' : '2500000'
   const otherAddress = getOtherAddress(fixture)
 
@@ -511,7 +526,7 @@ function makeSendCase(
       const isSigned = await Secp256k1.verifySignature(
         Secp256k1Signature.fromFixedLength(signatures[0]),
         sha256(signDoc),
-        Buffer.from(pubkey.value, 'base64')
+        base64.parse(pubkey.value)
       )
 
       return {
@@ -639,13 +654,13 @@ describe('Cosmos engines', function () {
     )
     const { engine, server } = session
 
-    server.midgardFailures = 10
+    server.historyFailures = 10
     const pass = engine.queryTransactions()
     try {
       await new Promise(resolve => setTimeout(resolve, 200))
-      assert.isBelow(server.midgardRequests, 10)
+      assert.isAbove(server.historyFailures, 0)
     } finally {
-      server.midgardFailures = 0
+      server.historyFailures = 0
       await pass
     }
   })
