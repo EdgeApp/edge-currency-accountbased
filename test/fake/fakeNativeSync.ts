@@ -21,7 +21,12 @@ import {
 import { ZanoEngine } from '../../src/zano/ZanoEngine'
 import { ZcashEngine } from '../../src/zcash/ZcashEngine'
 import { ZcashEvents, ZcashSynchronizer } from '../../src/zcash/zcashIo'
-import { fakeNativeAddresses, makeFakeNativeIo } from './fakeNativeIo'
+import {
+  BIRTHDAY_HEIGHT,
+  fakeNativeAddresses,
+  makeFakeNativeIo
+} from './fakeNativeIo'
+import { FakeRequests, jsonResponse, makeFakeRequests } from './fakeRequests'
 import { FixtureEngine } from './makeFixtureEngine'
 
 /** A transfer to or from the wallet, in the units of the chain's coin. */
@@ -41,12 +46,12 @@ export interface FakeNativeTransfer {
 export interface FakeNativeWallet {
   balance: string
   blockHeight: number
+  /** The calls to the SDK and the requests to its servers. */
+  requests: FakeRequests
   /** The calls that open, close, delete or rescan the wallet, or that send. */
   sdkCalls: string[]
   /** Oldest first. */
   transfers: FakeNativeTransfer[]
-  /** Every call or request that the fake has no answer for. */
-  unexpectedRequests: string[]
 }
 
 /** The sync of an engine whose SDK is a fake. */
@@ -57,9 +62,6 @@ export interface FakeNativeSync {
   sync: () => Promise<void>
 }
 
-/** The height that a new wallet scans from. */
-const BIRTHDAY_HEIGHT = 3000000
-
 const ZANO_WALLET_ID = 1
 
 /** What the fake Pirate Chain SDK calls a transaction that it was asked to send. */
@@ -68,12 +70,12 @@ export const FAKE_SEND_TXID = '4'.repeat(64)
 export function makeFakeNativeWallet(
   state: Pick<FakeNativeWallet, 'balance' | 'blockHeight' | 'transfers'>
 ): FakeNativeWallet {
-  return { ...state, sdkCalls: [], unexpectedRequests: [] }
+  return { ...state, requests: makeFakeRequests(), sdkCalls: [] }
 }
 
 /** Notes the request, since an engine can swallow the error. */
 function refuse(wallet: FakeNativeWallet, request: string): never {
-  wallet.unexpectedRequests.push(request)
+  wallet.requests.unexpected.push(request)
   throw new Error(`The fake SDK has no answer for ${request}`)
 }
 
@@ -562,7 +564,8 @@ function makeEmitter<Events extends {}>(): {
       const listener = { callback, name }
       listeners.push(listener)
       return () => {
-        listeners.splice(listeners.indexOf(listener), 1)
+        const index = listeners.indexOf(listener)
+        if (index !== -1) listeners.splice(index, 1)
       }
     }
   }
@@ -574,8 +577,4 @@ function makeSignal(): { promise: Promise<void>; resolve: () => void } {
     settle = resolve
   })
   return { promise, resolve: settle }
-}
-
-function jsonResponse(body: unknown): Response {
-  return new Response(JSON.stringify(body))
 }
