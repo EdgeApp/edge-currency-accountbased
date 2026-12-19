@@ -26,7 +26,12 @@ import {
   fakeNativeAddresses,
   makeFakeNativeIo
 } from './fakeNativeIo'
-import { FakeRequests, jsonResponse, makeFakeRequests } from './fakeRequests'
+import {
+  FakeRequests,
+  jsonResponse,
+  makeFakeRequests,
+  trackRequest
+} from './fakeRequests'
 import { FixtureEngine } from './makeFixtureEngine'
 
 /** A transfer to or from the wallet, in the units of the chain's coin. */
@@ -47,9 +52,9 @@ export interface FakeNativeWallet {
   balance: string
   blockHeight: number
   /**
-   * Records the SDK calls and the `io` requests that have no answer. The others
-   * are not counted as open, so `FakeNativeSync.sync` has to wait for all of its
-   * own work.
+   * Records the SDK calls and the `io` requests that have no answer, and an
+   * error in a script if the engine would swallow it. Most calls are not counted
+   * as open, so `FakeNativeSync.sync` has to wait for all of its own work.
    */
   requests: FakeRequests
   /** The calls that open, close, delete or rescan the wallet, or that send. */
@@ -143,7 +148,9 @@ export function connectFakeMonero(
         switch (name) {
           case 'getAllTransactions': {
             const [, page, pageSize, sort] = args
-            return getPage(Number(page), Number(pageSize), sort)
+            return await trackRequest(wallet.requests, name, () =>
+              getPage(Number(page), Number(pageSize), sort)
+            )
           }
           case 'getPendingTransactions':
             return JSON.stringify({ totalCount: 0, transactions: [] })
@@ -228,7 +235,10 @@ export function connectFakePiratechain(
       rescanRequired: false,
       spendable: true
     }),
-    getTransactions: async () => wallet.transfers.map(makeTransaction),
+    getTransactions: async () =>
+      await trackRequest(wallet.requests, 'getTransactions', () =>
+        wallet.transfers.map(makeTransaction)
+      ),
     async prepareSpend() {
       wallet.sdkCalls.push('prepareSpend')
     },
