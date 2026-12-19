@@ -40,13 +40,14 @@ export interface FakeNativeIo {
   nativeIo: EdgeCorePluginOptions['nativeIo']
 }
 
-const BIRTHDAY_HEIGHT = 3000000
+/** The height that a new wallet scans from. */
+export const BIRTHDAY_HEIGHT = 3000000
 
 /** How `react-native-monero` writes `MAINNET` in its native calls. */
 const MONERO_MAIN_NETWORK = '0'
 
 async function rejectSynchronizer(): Promise<never> {
-  throw new Error('Fixture tests never start a synchronizer')
+  throw new Error('This fake is only for an engine that is not started')
 }
 
 /**

@@ -202,9 +202,9 @@ function makeNativeDriver(fixture: NativeFixture): ChainDriver {
         close,
         engine: fixtureEngine.engine as CurrencyEngine<any, any, any>,
         privateKeys: fixtureEngine.privateKeys,
+        requests: wallet.requests,
         sdkCalls: wallet.sdkCalls,
         sync,
-        unexpectedRequests: wallet.unexpectedRequests,
 
         gain() {
           wallet.balance = '22499990000'
