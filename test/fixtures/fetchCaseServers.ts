@@ -10,6 +10,7 @@ import {
 } from '@ton/core'
 import { add, div, sub } from 'biggystring'
 import { EdgeFetchFunction } from 'edge-core-js/types'
+import { base16, base64 } from 'rfc4648'
 
 import {
   ADDRESS_TRANSACTIONS_QUERY,
@@ -19,10 +20,19 @@ import {
   SIMULATE_QUERY
 } from '../../src/sui/suiGraphql'
 import { base58ToHexAddress } from '../../src/tron/tronUtils'
+import {
+  answerRequest,
+  FakeRequests,
+  jsonResponse,
+  makeFakeRequests
+} from '../fake/fakeRequests'
+import { getFixtureAddress } from '../plugin/fixtures'
 
-// Scripted servers for the chains whose engines make every request of a sync
-// and a spend through `io.fetch`. Each answers in the format of the real one,
-// with only the fields that the plugin or its library reads.
+// Scripted servers for the chains whose engines sync through `io.fetch`, as do
+// the spends that the tests make. (Filecoin's `makeSpend` and Hedera's
+// `broadcastTx` use clients of their own, and no test calls them.) Each server
+// answers in the format of the real one, with only the fields that the plugin
+// or its library reads.
 
 /** A transfer to or from the wallet, in the units of its asset. */
 export interface FakeFetchTransfer {
@@ -47,11 +57,15 @@ export interface FetchCaseServer {
   fetch: EdgeFetchFunction
   /** The next history requests of Hedera or TON, this many, fail. */
   historyFailures: number
+  /**
+   * Hedera's engine asks once for the balance of an undefined account after a
+   * resync. True if the server has to expect that.
+   */
+  isResyncing: boolean
+  requests: FakeRequests
   tokenBalance: string
   /** Oldest first. */
   transfers: FakeFetchTransfer[]
-  /** Every request that the server has no answer for. */
-  unexpectedRequests: string[]
 }
 
 export type FetchCasePluginId = keyof typeof chains
@@ -70,8 +84,7 @@ interface FakeChain {
 // ---------------------------------------------------------------------
 
 const cardano: FakeChain = {
-  walletAddress:
-    'addr1q8vn9eud7zh48qfehfz9lkalknkf7h7wve520nwjmkcrl6yacly6h3lxez4lkkw2camgr7z037hv9r3dvmus7umfj3uq076j9k',
+  walletAddress: getFixtureAddress('cardano'),
   otherAddress: 'addr1fakeOtherWallet',
 
   answer(server, url, body) {
@@ -171,7 +184,7 @@ function replayCardano(transfers: FakeFetchTransfer[]): {
 // ---------------------------------------------------------------------
 
 const filecoin: FakeChain = {
-  walletAddress: 'f1vdz3qtbreopcxgznphftse52ajwbeyanhytxxhi',
+  walletAddress: getFixtureAddress('filecoin'),
   otherAddress: 'f1fakeotherwallet',
 
   answer(server, url, body) {
@@ -253,7 +266,7 @@ const filecoin: FakeChain = {
 // ---------------------------------------------------------------------
 
 /** The wallet's key, in the DER format that the plugin asks with. */
-const HEDERA_PUBLIC_KEY =
+export const HEDERA_PUBLIC_KEY =
   '302a300506032b65700321000d0fd2a29e48b145f4a3dbfd78e37b0dfa353045858f69bbb67e786c1422e72f'
 
 const hedera: FakeChain = {
@@ -273,10 +286,10 @@ const hedera: FakeChain = {
         return { accounts: [{ account: walletAddress, key: { key } }] }
       }
       case '/api/v1/balances':
-        // After a resync the engine asks before it knows its account, and the
-        // mirror node refuses that:
-        if (query.get('account.id') === 'undefined') {
-          return new Response('Invalid parameter', { status: 400 })
+        // After a resync, the engine asks once before it knows its account:
+        if (server.isResyncing && query.get('account.id') === 'undefined') {
+          server.isResyncing = false
+          return { balances: [] }
         }
         if (query.get('account.id') !== walletAddress) return
         return {
@@ -300,7 +313,7 @@ const hedera: FakeChain = {
             memo_base64: '',
             name: 'CRYPTOTRANSFER',
             result: 'SUCCESS',
-            transaction_hash: Buffer.from(txid, 'hex').toString('base64'),
+            transaction_hash: base64.stringify(base16.parse(txid)),
             transaction_id: `${walletAddress}-${date}-000000000`,
             transfers: [
               {
@@ -340,7 +353,7 @@ const SOLANA_OTHER_TOKEN_ACCOUNT =
 const SOLANA_OLD_BALANCE = 50000000000
 
 const solana: FakeChain = {
-  walletAddress: '7yL7WByYA1JTACsaqUA3eX3kH5JgrX4wgoD7iA6P83ox',
+  walletAddress: getFixtureAddress('solana'),
   otherAddress: 'kshrEkxuc7zPAvLxvabxoERKxK6BfariPcjBoiHvM7B',
 
   answer(server, url, body) {
@@ -488,7 +501,7 @@ function makeSolanaTransaction(transfer: FakeFetchTransfer): {
 // ---------------------------------------------------------------------
 
 const stellar: FakeChain = {
-  walletAddress: 'GAJREUXMERIYAGPAPPICMR2HP6MNVEKDCE5F4WVFROJPOEHQSGO4ISTG',
+  walletAddress: getFixtureAddress('stellar'),
   otherAddress: 'GAJZR5RMNUNEK7CRXJVEWXZ5XUXWT7FJGILCDDOITF7EC26RPWJ4UVOE',
 
   answer(server, url) {
@@ -563,8 +576,7 @@ export const SUI_COIN = {
 }
 
 const sui: FakeChain = {
-  walletAddress:
-    '0x84ac578c5d2e6f7064b12c4831b9cca88dcce706dfa77f4974e345b415377fdb',
+  walletAddress: getFixtureAddress('sui'),
   otherAddress:
     '0x7ba661f0e68dcfa31c8c20f21d42bc0b973920ee79904bd5683c9259a9925fdf',
 
@@ -679,7 +691,7 @@ export const TEZOS_PUBLIC_KEY =
 const TEZOS_PROTOCOL = 'PsQuebecnLByd3JwTiGadoG4nGWi3HYiLXUjkibeFV8dCFeVMUg'
 
 const tezos: FakeChain = {
-  walletAddress: 'tz1QJabWdrGAfBmz9xMkFn2YLhfp8ffpYfwd',
+  walletAddress: getFixtureAddress('tezos'),
   otherAddress: 'tz1TC6ETpRC1awG3Sq226TgMx4wHbJRTzod6',
 
   answer(server, url) {
@@ -740,7 +752,7 @@ const tezos: FakeChain = {
 // ---------------------------------------------------------------------
 
 const ton: FakeChain = {
-  walletAddress: 'UQAEXZz_P9TFcYDqbflwSbRPVQvPK1cerYOnCfl_q7tnncyc',
+  walletAddress: getFixtureAddress('ton'),
   otherAddress: 'EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N',
 
   answer(server, url, body) {
@@ -772,14 +784,16 @@ const ton: FakeChain = {
         return { ok: true, result: { exit_code: 0, stack } }
       }
       case '/api/v2/jsonRPC': {
-        // The engine repeats a request that throws at once and forever, so an
+        // The engine repeats a failed request with no pause and no end, so an
         // unexpected one gets an empty page too:
-        const { address, lt } = body.params
+        // https://github.com/EdgeApp/edge-currency-accountbased/issues/1187
+        const { address, lt } = body.params ?? {}
         if (
           body.method !== 'getTransactions' ||
-          !Address.parse(address).equals(wallet)
+          address !== wallet.toString()
         ) {
-          server.unexpectedRequests.push(`${url.href} ${JSON.stringify(body)}`)
+          const request = `${url.href} ${JSON.stringify(body)}`
+          server.requests.unexpected.push(request)
           return { ok: true, result: [] }
         }
         const failure = failHistory(server)
@@ -882,7 +896,7 @@ function makeTonTransaction(transfer: FakeFetchTransfer): TonTransaction {
 // ---------------------------------------------------------------------
 
 const tron: FakeChain = {
-  walletAddress: 'TVp4UJJBVbEcNkUiBGhetyBKAkA9ZQijkS',
+  walletAddress: getFixtureAddress('tron'),
   otherAddress: 'TN8RtFXeQZyFHGmH1iiSRm5r4CRz1yWkCf',
 
   answer(server, url, body) {
@@ -995,19 +1009,20 @@ export function makeFetchCaseServer(
   const server: FetchCaseServer = {
     ...state,
     historyFailures: 0,
-    unexpectedRequests: [],
+    isResyncing: false,
+    requests: makeFakeRequests(),
 
     async fetch(uri, opts) {
       const bodyText = readBody(opts?.body)
-      const body = bodyText === '' ? undefined : JSON.parse(bodyText)
-      const reply = chains[pluginId].answer(server, new URL(uri), body)
-      if (reply === undefined) {
-        server.unexpectedRequests.push(`${uri} ${bodyText}`)
-        throw new Error(`The fake ${pluginId} server has no answer for ${uri}`)
-      }
-      return reply instanceof Response
-        ? reply
-        : new Response(JSON.stringify(reply))
+      const reply = await answerRequest(
+        server.requests,
+        `${uri} ${bodyText}`,
+        () => {
+          const body = bodyText === '' ? undefined : JSON.parse(bodyText)
+          return chains[pluginId].answer(server, new URL(uri), body)
+        }
+      )
+      return reply instanceof Response ? reply : jsonResponse(reply)
     }
   }
   return server
