@@ -56,6 +56,8 @@ export async function makeFixtureEngine(
      * - Filecoin's `makeSpend` and `broadcastTx`, and Hedera's `broadcastTx`.
      * - Once started, EVM engines, through `ethers`. `interceptEthers` in
      *   `fakeEvmServer.ts` replaces that.
+     * - Once started, Cosmos engines, unless the test replaces
+     *   `CosmosTools.connectClient`, as `cosmosCases.test.ts` does.
      */
     fetch?: EdgeFetchFunction
     /** The plugin's API keys. */

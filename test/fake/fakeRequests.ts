@@ -4,12 +4,14 @@ import { EdgeFetchFunction } from 'edge-core-js/types'
 export interface FakeRequests {
   /** How many have no reply yet. */
   open: number
+  /** How often `isEndlessRepeat` has seen each request. */
+  repeats: Map<string, number>
   /** Every request that the server has no answer for, with the reason. */
   unexpected: string[]
 }
 
 export function makeFakeRequests(): FakeRequests {
-  return { open: 0, unexpected: [] }
+  return { open: 0, repeats: new Map(), unexpected: [] }
 }
 
 /**
@@ -47,6 +49,32 @@ export async function answerRequest<T>(
     if (reply == null) throw new Error('The script gives no reply')
     return reply
   })
+}
+
+/** More than any test needs. */
+const MAX_REPEATS = 50
+
+/**
+ * Some engines repeat a history request with no pause and no end if they cannot
+ * read its reply, so that not even Mocha's timeout would run:
+ * https://github.com/EdgeApp/edge-currency-accountbased/issues/1187
+ *
+ * The server awaits this before such a reply. It gives the timeout a turn. Once
+ * the engine has sent the same request too often, it also records the request
+ * and returns true, and the server ends the loop with an empty page.
+ */
+export async function isEndlessRepeat(
+  requests: FakeRequests,
+  request: string
+): Promise<boolean> {
+  await new Promise(resolve => setImmediate(resolve))
+  const count = (requests.repeats.get(request) ?? 0) + 1
+  requests.repeats.set(request, count)
+  if (count <= MAX_REPEATS) return false
+  requests.unexpected.push(
+    `${request}: Sent ${count} times, so the engine may not be able to read the reply`
+  )
+  return true
 }
 
 /**
