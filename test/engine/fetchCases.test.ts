@@ -1,5 +1,7 @@
+import { Transaction, TransferTransaction } from '@hashgraph/sdk'
 import { assert } from 'chai'
 import { afterEach, describe, it } from 'mocha'
+import { base16, base64 } from 'rfc4648'
 
 import { CurrencyEngine } from '../../src/common/CurrencyEngine'
 import { holdRequests } from '../fake/fakeRequests'
@@ -7,6 +9,7 @@ import { makeFixtureEngine } from '../fake/makeFixtureEngine'
 import {
   FetchFixture,
   fetchFixtures,
+  hederaSend,
   PAID_OUTGOING
 } from '../fixtures/fetchCaseFixtures'
 import {
@@ -24,7 +27,7 @@ import {
   checkReceive,
   checkResync,
   checkSend,
-  closeSessions,
+  closeSessionsAfterTest,
   ExpectedAsset,
   ExpectedGain,
   ExpectedTransaction,
@@ -274,7 +277,7 @@ function findFixture(pluginId: FetchCasePluginId): FetchFixture {
 
 describe('Fetch engines', function () {
   this.timeout(30000)
-  afterEach(closeSessions)
+  afterEach(closeSessionsAfterTest)
 
   for (const fixture of fetchFixtures) {
     const { history, outgoing, pluginId, receive, resync, send } = fixture
@@ -371,16 +374,69 @@ describe('Fetch engines', function () {
     // It ends after the wipe, and before the engine has found its account:
     const lookup = holdRequests(server, uri => uri.includes('/accounts?'))
     beforeResync?.()
-    await engine.resyncBlockchain()
-    pass.release()
-    await waitForRequests(session)
-    lookup.release()
+    try {
+      // A resync may wait for the pass, so it can end only after the release:
+      const resync = engine.resyncBlockchain()
+      await waitForRequests(session)
+      pass.release()
+      await resync
+      await waitForRequests(session)
+    } finally {
+      pass.release()
+      lookup.release()
+    }
 
     await runPass(session)
     const transactions = await engine.getTransactions({ tokenId: null })
     assert.deepEqual(
       transactions.map(({ txid }) => txid),
       [TXID_OUT, TXID_IN]
+    )
+  })
+
+  // https://github.com/EdgeApp/edge-currency-accountbased/issues/1197
+  it.skip('hedera lists a send once after its broadcast', async function () {
+    const { session } = await openSession(
+      makeFetchDriver(findFixture('hedera'))
+    )
+    const { engine, privateKeys, server } = session
+    await engine.startEngine()
+    await runPass(session)
+
+    const unsigned = await engine.makeSpend(hederaSend.spendInfo)
+    const signed = await engine.signTx(unsigned, privateKeys)
+    const transaction = Transaction.fromBytes(base64.parse(signed.signedTx))
+    const transactionHash = await transaction.getTransactionHash()
+    const { transactionId } = transaction
+    const validStart = transactionId?.validStart
+    if (validStart == null) throw new Error('No valid start')
+
+    // The SDK's own client would go online:
+    Object.assign(TransferTransaction.prototype, {
+      execute: async () => ({ transactionHash, transactionId })
+    })
+    try {
+      // As the core does:
+      await engine.saveTx(await engine.broadcastTx(signed))
+    } finally {
+      Reflect.deleteProperty(TransferTransaction.prototype, 'execute')
+    }
+
+    server.transfers = [
+      ...server.transfers,
+      {
+        ...sent,
+        amount: '500000000',
+        date: validStart.seconds.toNumber(),
+        txid: base16.stringify(transactionHash),
+        validStartNanos: validStart.nanos.toNumber()
+      }
+    ]
+    await runPass(session)
+    const transactions = await engine.getTransactions({ tokenId: null })
+    assert.deepEqual(
+      transactions.map(({ nativeAmount }) => nativeAmount),
+      ['-500010000', '-10000010000', '30000000000']
     )
   })
 

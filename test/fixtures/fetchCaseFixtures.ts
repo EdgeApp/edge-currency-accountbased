@@ -96,19 +96,22 @@ function makeSpendInfo(pluginId: FetchCasePluginId): SendCase['spendInfo'] {
   }
 }
 
-const hederaSend: SendCase = {
-  decode({ signedTx }) {
+export const hederaSend: SendCase = {
+  decode({ signedTx, txid }) {
     const transaction = Transaction.fromBytes(base64.parse(signedTx))
     if (!(transaction instanceof TransferTransaction)) {
       throw new Error('Not a transfer')
     }
     const { hbarTransfers, maxTransactionFee, transactionId } = transaction
+    const validStart = transactionId?.validStart?.toDate().valueOf() ?? 0
     return {
+      hasTransactionId: txid === transactionId?.toString(),
       isSigned:
         PublicKey.fromString(HEDERA_PUBLIC_KEY).verifyTransaction(transaction),
       maxFee: maxTransactionFee?.toTinybars().toString(),
       memo: transaction.transactionMemo,
       payer: transactionId?.accountId?.toString(),
+      startsNow: Math.abs(Date.now() - validStart) < 10000,
       transfers: [...(hbarTransfers ?? [])].map(([account, amount]) => [
         account.toString(),
         amount.toTinybars().toString()
@@ -120,10 +123,14 @@ const hederaSend: SendCase = {
     nativeAmount: '-600000000',
     networkFee: '100000000',
     signed: {
+      // Wrong: the history names the transaction by its hash.
+      // `fetchCases.test.ts` has a skipped test.
+      hasTransactionId: true,
       isSigned: true,
       maxFee: '100000000',
       memo: '',
       payer: '0.0.1234',
+      startsNow: true,
       transfers: [
         ['0.0.1234', '-500000000'],
         ['0.0.5678', '500000000']
@@ -134,10 +141,10 @@ const hederaSend: SendCase = {
 }
 
 const suiSend: SendCase = {
-  async decode({ signedTx }) {
+  async decode({ signedTx, txid }) {
     const { bytes, signature } = JSON.parse(signedTx)
-    const { commands, gasData, inputs, sender } =
-      SuiTransaction.from(bytes).getData()
+    const transaction = SuiTransaction.from(bytes)
+    const { commands, gasData, inputs, sender } = transaction.getData()
     return {
       commands: commands.map(({ $kind, SplitCoins, TransferObjects }) => ({
         $kind,
@@ -145,6 +152,7 @@ const suiSend: SendCase = {
         ...TransferObjects
       })),
       gasData,
+      hasRightTxid: txid === (await transaction.getDigest()),
       inputs: inputs.map(({ Pure }) => toHex(base64.parse(Pure?.bytes ?? ''))),
       isSigned: await new Ed25519PublicKey(SUI_PUBLIC_KEY).verifyTransaction(
         base64.parse(bytes),
@@ -177,6 +185,7 @@ const suiSend: SendCase = {
         payment: [SUI_COIN],
         price: '750'
       },
+      hasRightTxid: true,
       inputs: [
         // 500000000, as a little-endian number:
         '0065cd1d00000000',
@@ -221,6 +230,7 @@ const tezosSend: SendCase = {
           // The account's counter is 7:
           counter: '8',
           destination: 'tz1TC6ETpRC1awG3Sq226TgMx4wHbJRTzod6',
+          // The fee and the two limits are the constants of `tezosInfo.ts`:
           fee: '1350',
           gas_limit: '10600',
           kind: 'transaction',
@@ -249,7 +259,7 @@ const tonSend: SendCase = {
 
     const opcode = slice.loadUint(32).toString(16)
     const walletId = slice.loadInt(32)
-    slice.skip(32) // The time when it expires
+    const secondsLeft = slice.loadUint(32) - Date.now() / 1000
     const seqno = slice.loadUint(32)
 
     const actions = slice.loadRef().beginParse()
@@ -262,6 +272,8 @@ const tonSend: SendCase = {
     return {
       amount: info.value.coins.toString(),
       bounce: info.bounce,
+      // The library's default is a minute after signing:
+      expiresInAMinute: secondsLeft > 50 && secondsLeft <= 60,
       isSigned: signVerify(
         payload.hash(),
         signature,
@@ -281,6 +293,7 @@ const tonSend: SendCase = {
     signed: {
       amount: '500000000',
       bounce: false,
+      expiresInAMinute: true,
       isSigned: true,
       // "sign", for a signed message from outside the chain:
       opcode: '7369676e',

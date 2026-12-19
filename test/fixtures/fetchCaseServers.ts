@@ -23,6 +23,7 @@ import { base58ToHexAddress } from '../../src/tron/tronUtils'
 import {
   answerRequest,
   FakeRequests,
+  isEndlessRepeat,
   jsonResponse,
   makeFakeRequests
 } from '../fake/fakeRequests'
@@ -48,6 +49,8 @@ export interface FakeFetchTransfer {
   isToken?: boolean
   /** TON ignores it, since its ids are hashes of the transaction. */
   txid: string
+  /** Hedera only: the nanoseconds of `date`. Zero if missing. */
+  validStartNanos?: number
 }
 
 /** The state of a chain, as every server of one engine answers it. */
@@ -307,27 +310,29 @@ const hedera: FakeChain = {
           ({ date }) => date > after && date <= until
         )
         return {
-          transactions: rows.map(({ amount, date, fee, isSend, txid }) => ({
-            charged_tx_fee: Number(fee),
-            consensus_timestamp: `${date}.500000000`,
-            memo_base64: '',
-            name: 'CRYPTOTRANSFER',
-            result: 'SUCCESS',
-            transaction_hash: base64.stringify(base16.parse(txid)),
-            transaction_id: `${walletAddress}-${date}-000000000`,
-            transfers: [
-              {
-                account: isSend ? walletAddress : otherAddress,
-                amount: -Number(add(amount, fee))
-              },
-              {
-                account: isSend ? otherAddress : walletAddress,
-                amount: Number(amount)
-              },
-              { account: '0.0.98', amount: Number(fee) }
-            ],
-            valid_start_timestamp: `${date}.000000000`
-          }))
+          transactions: rows.map(row => {
+            const { amount, date, fee, isSend, txid, validStartNanos = 0 } = row
+            const nanos = String(validStartNanos).padStart(9, '0')
+            const sender = isSend ? walletAddress : otherAddress
+            return {
+              charged_tx_fee: Number(fee),
+              consensus_timestamp: `${date}.999999999`,
+              memo_base64: '',
+              name: 'CRYPTOTRANSFER',
+              result: 'SUCCESS',
+              transaction_hash: base64.stringify(base16.parse(txid)),
+              transaction_id: `${sender}-${date}-${nanos}`,
+              transfers: [
+                { account: sender, amount: -Number(add(amount, fee)) },
+                {
+                  account: isSend ? otherAddress : walletAddress,
+                  amount: Number(amount)
+                },
+                { account: '0.0.98', amount: Number(fee) }
+              ],
+              valid_start_timestamp: `${date}.${nanos}`
+            }
+          })
         }
       }
     }
@@ -755,7 +760,7 @@ const ton: FakeChain = {
   walletAddress: getFixtureAddress('ton'),
   otherAddress: 'EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N',
 
-  answer(server, url, body) {
+  async answer(server, url, body) {
     const { balance, transfers } = server
     const wallet = Address.parse(ton.walletAddress)
 
@@ -785,19 +790,23 @@ const ton: FakeChain = {
       }
       case '/api/v2/jsonRPC': {
         // The engine repeats a failed request with no pause and no end, so an
-        // unexpected one gets an empty page too:
+        // unexpected one gets an empty page too, and so does one that it repeats
+        // too often:
         // https://github.com/EdgeApp/edge-currency-accountbased/issues/1187
         const { address, lt } = body.params ?? {}
+        const request = `${url.href} ${JSON.stringify(body)}`
         if (
           body.method !== 'getTransactions' ||
           address !== wallet.toString()
         ) {
-          const request = `${url.href} ${JSON.stringify(body)}`
-          server.requests.unexpected.push(request)
+          server.requests.unexpected.push(`${request}: Not in the script`)
           return { ok: true, result: [] }
         }
         const failure = failHistory(server)
         if (failure != null) return failure
+        if (await isEndlessRepeat(server.requests, request)) {
+          return { ok: true, result: [] }
+        }
 
         const rows = transfers
           .map(makeTonTransaction)
@@ -808,13 +817,13 @@ const ton: FakeChain = {
           result: rows.map(row => {
             const cell = beginCell().store(storeTransaction(row)).endCell()
             return {
-              data: cell.toBoc().toString('base64'),
+              data: base64.stringify(cell.toBoc()),
               fee: '0',
               other_fee: '0',
               out_msgs: [],
               storage_fee: '0',
               transaction_id: {
-                hash: cell.hash().toString('base64'),
+                hash: base64.stringify(cell.hash()),
                 lt: row.lt.toString()
               },
               utime: row.now
@@ -862,7 +871,7 @@ function makeTonTransaction(transfer: FakeFetchTransfer): TonTransaction {
 
   const raw = beginCell().endCell()
   return {
-    address: BigInt(`0x${wallet.hash.toString('hex')}`),
+    address: BigInt(`0x${base16.stringify(wallet.hash)}`),
     description: {
       aborted: false,
       computePhase: { reason: 'no-gas', type: 'skipped' },
