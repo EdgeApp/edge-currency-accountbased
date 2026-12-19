@@ -46,7 +46,11 @@ export interface FakeNativeTransfer {
 export interface FakeNativeWallet {
   balance: string
   blockHeight: number
-  /** The calls to the SDK and the requests to its servers. */
+  /**
+   * Records the SDK calls and the `io` requests that have no answer. The others
+   * are not counted as open, so `FakeNativeSync.sync` has to wait for all of its
+   * own work.
+   */
   requests: FakeRequests
   /** The calls that open, close, delete or rescan the wallet, or that send. */
   sdkCalls: string[]
@@ -56,7 +60,7 @@ export interface FakeNativeWallet {
 
 /** The sync of an engine whose SDK is a fake. */
 export interface FakeNativeSync {
-  /** Kills the engine and waits for its sync to end. */
+  /** Kills the engine and waits for its sync to end. Throws if that failed. */
   close: () => Promise<void>
   /** Runs one pass, or delivers one round of the SDK's events. */
   sync: () => Promise<void>
@@ -77,6 +81,11 @@ export function makeFakeNativeWallet(
 function refuse(wallet: FakeNativeWallet, request: string): never {
   wallet.requests.unexpected.push(request)
   throw new Error(`The fake SDK has no answer for ${request}`)
+}
+
+/** The `fetch` of a chain whose plugin needs only its SDK. */
+export function makeRefusingFetch(wallet: FakeNativeWallet): EdgeFetchFunction {
+  return async uri => refuse(wallet, uri)
 }
 
 // ---------------------------------------------------------------------
@@ -531,13 +540,14 @@ function makeEventSync(
   return {
     async close() {
       await engine.killEngine()
-      // A failed start has already failed the test, in `sync`:
-      await running?.catch(() => {})
+      await running
     },
     async sync() {
       if (running == null) running = engine.syncNetwork({ privateKeys })
       await Promise.race([started, running])
       await emitAll()
+      // Throws if the engine's sync has failed since it started:
+      await Promise.race([running, Promise.resolve()])
     }
   }
 }

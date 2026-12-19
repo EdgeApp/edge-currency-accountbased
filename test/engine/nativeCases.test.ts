@@ -7,8 +7,10 @@ import {
   FAKE_SEND_TXID,
   FakeNativeTransfer,
   makeFakeMoneroFetch,
-  makeFakeNativeWallet
+  makeFakeNativeWallet,
+  makeRefusingFetch
 } from '../fake/fakeNativeSync'
+import { FAKE_NATIVE_ASSET_ID } from '../fake/fakeZanoEngine'
 import { makeFixtureEngine } from '../fake/makeFixtureEngine'
 import {
   NativeFixture,
@@ -22,7 +24,7 @@ import {
   checkReceive,
   checkResync,
   checkSend,
-  closeSessions,
+  closeSessionsAfterTest,
   ExpectedTransaction
 } from './engineCases'
 
@@ -124,7 +126,10 @@ function makeNativeDriver(fixture: NativeFixture): ChainDriver {
       const fixtureEngine = await makeFixtureEngine(pluginId, {
         callbacks,
         fakeSync: true,
-        ...(pluginId === 'monero' ? { fetch: makeFakeMoneroFetch(wallet) } : {})
+        fetch:
+          pluginId === 'monero'
+            ? makeFakeMoneroFetch(wallet)
+            : makeRefusingFetch(wallet)
       })
       const { close, sync } = connect(wallet, fixtureEngine)
 
@@ -151,13 +156,9 @@ function decodeZanoSend({ otherParams, signedTx }: EdgeTransaction): unknown {
   return { otherParams, signedTx }
 }
 
-/** Zano's main asset, by the id that its SDK uses. */
-const ZANO_ASSET_ID =
-  'd6329b5b1f7c0805b5c345f4957554002a2f557845f64d7645dae0e051a6498a'
-
 describe('Native engines', function () {
   this.timeout(30000)
-  afterEach(closeSessions)
+  afterEach(closeSessionsAfterTest)
 
   for (const fixture of nativeFixtures) {
     const { history, pluginId, receive, resync } = fixture
@@ -218,7 +219,7 @@ describe('Native engines', function () {
             fee: 10000000000,
             transfers: [
               {
-                assetId: ZANO_ASSET_ID,
+                assetId: FAKE_NATIVE_ASSET_ID,
                 nativeAmount: 500000000,
                 recipient: fakeNativeAddresses.zanoRecipient
               }
@@ -253,12 +254,12 @@ describe('Native engines', function () {
             fee: 10000000000,
             transfers: [
               {
-                assetId: ZANO_ASSET_ID,
+                assetId: FAKE_NATIVE_ASSET_ID,
                 nativeAmount: 500000000,
                 recipient: fakeNativeAddresses.zanoRecipient
               },
               {
-                assetId: ZANO_ASSET_ID,
+                assetId: FAKE_NATIVE_ASSET_ID,
                 nativeAmount: 250000000,
                 recipient: secondRecipient
               }
