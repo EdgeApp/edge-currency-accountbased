@@ -59,6 +59,7 @@ export async function makeFixtureEngine(
      * Some requests bypass `io` and still go online:
      *
      * - Filecoin's `makeSpend` and `broadcastTx`, and Hedera's `broadcastTx`.
+     *   `refuseClients` in `fetchCaseServers.ts` refuses their requests.
      * - Once started, EVM engines, through `ethers`. `interceptEthers` in
      *   `fakeEvmServer.ts` replaces that.
      * - Once started, Cosmos engines, unless the test replaces
