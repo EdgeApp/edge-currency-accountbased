@@ -399,10 +399,9 @@ function makeSubstrateProvider(
     },
 
     async subscribe(type, method, params, callback) {
-      const request = `${method} ${JSON.stringify(params)}`
       return await answerRequest<number | undefined>(
         server.requests,
-        request,
+        `${method} ${JSON.stringify(params)}`,
         () => {
           switch (method) {
             case 'state_subscribeRuntimeVersion':
@@ -767,10 +766,13 @@ async function answerFetch(
   bodyText: unknown
 ): Promise<Response> {
   const chain: FakeChain = chains[pluginId]
-  const request = `${uri} ${String(bodyText ?? '')}`
-  const reply = await answerRequest(server.requests, request, () => {
-    const body = bodyText == null ? undefined : JSON.parse(String(bodyText))
-    return chain.answer?.(server, new URL(uri), body)
-  })
+  const reply = await answerRequest(
+    server.requests,
+    `${uri} ${String(bodyText ?? '')}`,
+    () => {
+      const body = bodyText == null ? undefined : JSON.parse(String(bodyText))
+      return chain.answer?.(server, new URL(uri), body)
+    }
+  )
   return jsonResponse(reply)
 }

@@ -19,8 +19,9 @@ import {
   checkReceive,
   checkResync,
   checkSend,
-  closeSessions,
+  closeSessionsAfterTest,
   ExpectedTransaction,
+  killAndWait,
   openSession,
   runPass,
   waitForRequests
@@ -137,7 +138,7 @@ function makeClientDriver(fixture: ClientFixture): ChainDriver<ClientSession> {
 
         async close() {
           try {
-            await engine.killEngine()
+            await killAndWait(engine, server.requests)
           } finally {
             disconnectClient()
           }
@@ -159,7 +160,7 @@ function makeClientDriver(fixture: ClientFixture): ChainDriver<ClientSession> {
 
 describe('Client library engines', function () {
   this.timeout(30000)
-  afterEach(closeSessions)
+  afterEach(closeSessionsAfterTest)
 
   for (const fixture of clientFixtures) {
     const { history, pluginId, receive, resync, send } = fixture
