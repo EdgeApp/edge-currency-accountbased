@@ -3,17 +3,21 @@ import { FIOSDK } from '@fioprotocol/fiosdk'
 import { Transactions } from '@fioprotocol/fiosdk/lib/transactions/Transactions'
 import { Metadata, TypeRegistry } from '@polkadot/types'
 import { signatureVerify } from '@polkadot/util-crypto'
+import { assert } from 'chai'
 import { EdgeCurrencyEngine } from 'edge-core-js/types'
 import { afterEach, describe, it } from 'mocha'
+import { base16 } from 'rfc4648'
 
 import { AlgorandEngine } from '../../src/algorand/AlgorandEngine'
 import { CurrencyEngine } from '../../src/common/CurrencyEngine'
 import { FioEngine } from '../../src/fio/FioEngine'
 import { PolkadotEngine } from '../../src/polkadot/PolkadotEngine'
 import { XrpEngine } from '../../src/ripple/RippleEngine'
+import { holdRequests } from '../fake/fakeRequests'
 import { makeFixtureEngine } from '../fake/makeFixtureEngine'
 import {
   ClientCasePluginId,
+  ClientCaseServer,
   connectClient,
   getClientCaseAddresses,
   makeClientCaseServer,
@@ -24,19 +28,25 @@ import {
 import { FakeFetchTransfer } from '../fixtures/fetchCaseServers'
 import {
   ChainDriver,
+  ChainSession,
   checkHistory,
   checkReceive,
   checkResync,
   checkSend,
   closeSessions,
   ExpectedTransaction,
-  SendCase
+  openSession,
+  runPass,
+  SendCase,
+  waitForRequests
 } from './engineCases'
 
 interface ClientFixture {
   pluginId: ClientCasePluginId
   /** What differs from the transactions that `makeClientDriver` expects. */
   received?: Partial<ExpectedTransaction>
+  /** True if a first sync wrongly reports old transactions as new. */
+  reportsOldAsNew?: boolean
   sent?: Partial<ExpectedTransaction>
   /** Runs one full pass. */
   sync: (engine: EdgeCurrencyEngine) => Promise<void>
@@ -46,6 +56,11 @@ interface ClientFixture {
   receive?: string
   resync: string
   send?: { caseId: string; sendCase: SendCase }
+}
+
+/** An engine with its server, which the announcement test delays. */
+interface ClientSession extends ChainSession {
+  server: ClientCaseServer
 }
 
 const TXID_IN = '1'.repeat(64)
@@ -99,7 +114,7 @@ const fioSend: SendCase = {
       signatures
     } = otherParams?.signedTx
     const { walletAddress } = getClientCaseAddresses('fio')
-    const bytes = Buffer.from(packed, 'hex')
+    const bytes = base16.parse(packed)
     const transactions = new Transactions(
       new FIOSDK('', walletAddress, [], globalThis.fetch).config
     )
@@ -110,7 +125,7 @@ const fioSend: SendCase = {
     // A signature covers the chain, the transaction, and the hash of its
     // context-free data, which is zero if it has none:
     const payload = Buffer.concat([
-      Buffer.from(FIO_CHAIN_ID, 'hex'),
+      base16.parse(FIO_CHAIN_ID),
       bytes,
       Buffer.alloc(32)
     ])
@@ -273,6 +288,8 @@ const clientFixtures: ClientFixture[] = [
   },
   {
     pluginId: 'liberland',
+    // When the balance comes first. See the skipped test below:
+    reportsOldAsNew: true,
     // Liberland's server does not give the fee:
     sent: { nativeAmount: '-1000000000000000', networkFee: '0' },
     history: '779980',
@@ -318,8 +335,8 @@ const clientFixtures: ClientFixture[] = [
  * A wallet that has received 3000000000000000 and sent 1000000000000000.
  * `gain` adds 250000000000000 in the newest block.
  */
-function makeClientDriver(fixture: ClientFixture): ChainDriver {
-  const { pluginId } = fixture
+function makeClientDriver(fixture: ClientFixture): ChainDriver<ClientSession> {
+  const { pluginId, receive, reportsOldAsNew } = fixture
   const { walletAddress } = getClientCaseAddresses(pluginId)
 
   const incomingTx: ExpectedTransaction = {
@@ -353,17 +370,21 @@ function makeClientDriver(fixture: ClientFixture): ChainDriver {
         transactions: [outgoingTx, incomingTx]
       }
     ],
-    expectedGain: {
-      balance: '2249999999990000',
-      tokenId: null,
-      transaction: {
-        ...incomingTx,
-        blockHeight: 3500005,
-        date: 1720000005,
-        nativeAmount: '250000000000000',
-        txid: TXID_GAIN
-      }
-    },
+    expectedGain:
+      receive == null
+        ? undefined
+        : {
+            balance: '2249999999990000',
+            tokenId: null,
+            transaction: {
+              ...incomingTx,
+              blockHeight: 3500005,
+              date: 1720000005,
+              nativeAmount: '250000000000000',
+              txid: TXID_GAIN
+            }
+          },
+    reportsOldAsNew,
 
     async make(callbacks) {
       const server = makeClientCaseServer(pluginId, {
@@ -373,7 +394,8 @@ function makeClientDriver(fixture: ClientFixture): ChainDriver {
       })
       const { engine, privateKeys, tools } = await makeFixtureEngine(pluginId, {
         callbacks,
-        fetch: server.fetch,
+        // `holdRequests` can replace this later:
+        fetch: async (uri, opts) => await server.fetch(uri, opts),
         initOptions: pluginId === 'polkadot' ? { subscanApiKey: 'fake' } : {}
       })
       const disconnectClient = connectClient(pluginId, server, tools)
@@ -381,7 +403,8 @@ function makeClientDriver(fixture: ClientFixture): ChainDriver {
       return {
         engine: engine as CurrencyEngine<any, any, any>,
         privateKeys,
-        unexpectedRequests: server.unexpectedRequests,
+        requests: server.requests,
+        server,
 
         async close() {
           try {
@@ -435,4 +458,26 @@ describe('Client library engines', function () {
       })
     }
   }
+
+  // https://github.com/EdgeApp/edge-currency-accountbased/issues/1195
+  it.skip('liberland does not report its old transactions as new', async function () {
+    const fixture = clientFixtures.find(row => row.pluginId === 'liberland')
+    if (fixture == null) throw new Error('No fixture for liberland')
+    const { reports, session } = await openSession(makeClientDriver(fixture))
+    const { engine, server } = session
+
+    // The balance comes before the history:
+    const history = holdRequests(server, (uri, body) =>
+      body.includes('"Transfers"')
+    )
+    await engine.startEngine()
+    await waitForRequests(session)
+    assert.isTrue(history.isHolding())
+    history.release()
+    await runPass(session)
+    assert.deepEqual(
+      reports.transactions.map(({ isNew }) => isNew),
+      [false, false]
+    )
+  })
 })

@@ -8,16 +8,29 @@ import { decodeAddress } from '@polkadot/util-crypto'
 import algosdk from 'algosdk'
 import { add, div, sub } from 'biggystring'
 import { EdgeCurrencyTools, EdgeFetchFunction } from 'edge-core-js/types'
+import { base16 } from 'rfc4648'
 import { Client, unixTimeToRippleTime } from 'xrpl'
 
 import { PolkadotTools } from '../../src/polkadot/PolkadotTools'
 import { RippleTools } from '../../src/ripple/RippleTools'
+import {
+  answerRequest,
+  FakeRequests,
+  jsonResponse,
+  makeFakeRequests
+} from '../fake/fakeRequests'
+import { getFixtureAddress } from '../plugin/fixtures'
 import { FakeFetchTransfer } from './fetchCaseServers'
 
 // Scripted servers for the chains whose client library opens connections of
-// its own, outside of `io`. `connect` replaces the part of the library that
-// does so. Each server answers in the format of the real one, with only the
-// fields that the plugin or its library reads.
+// its own, outside of `io`. Each server answers in the format of the real one,
+// with only the fields that the plugin or its library reads.
+//
+// `connect` replaces what opens the connections. For Algorand and FIO, that is
+// a part of the library and the global `fetch`. For Liberland, Polkadot and the
+// XRP Ledger, it is the plugin's own `tools.connectApi`, so that method never
+// runs in these tests. Its replacement here keeps the same record of the client
+// and its subscribers, and has to change when the plugin's does.
 
 /** The state of a chain, as every server of one engine answers it. */
 export interface ClientCaseServer {
@@ -25,10 +38,9 @@ export interface ClientCaseServer {
   blockHeight: number
   /** Answers what the engine does request through `io.fetch`. */
   fetch: EdgeFetchFunction
+  requests: FakeRequests
   /** Oldest first. */
   transfers: FakeFetchTransfer[]
-  /** Every request that the server has no answer for. */
-  unexpectedRequests: string[]
 }
 
 export type ClientCasePluginId = keyof typeof chains
@@ -44,25 +56,12 @@ interface FakeChain {
   walletAddress: string
 }
 
-/** Passes on a reply, or records and refuses a request that has none. */
-function checkReply<T>(
-  server: ClientCaseServer,
-  request: string,
-  reply: T | undefined
-): T {
-  if (reply === undefined) {
-    server.unexpectedRequests.push(request)
-    throw new Error(`The fake server has no answer for ${request}`)
-  }
-  return reply
-}
-
 // ---------------------------------------------------------------------
 // Algorand
 // ---------------------------------------------------------------------
 
 const algorand: FakeChain = {
-  walletAddress: 'TSXYPAWU5CE3T3WSIZW6NUH5DFE4DCZ2R2R4RR7U6NADSV5XD6SNQW2DDM',
+  walletAddress: getFixtureAddress('algorand'),
   otherAddress: 'FAKEOTHERWALLET',
 
   connect(server) {
@@ -76,8 +75,9 @@ const algorand: FakeChain = {
     ): Request {
       request.do = async () => {
         const path = request.path()
-        const reply = answerAlgorand(server, path, request.query)
-        return checkReply(server, path, reply)
+        return await answerRequest(server.requests, path, () =>
+          answerAlgorand(server, path, request.query)
+        )
       }
       return request
     }
@@ -390,26 +390,34 @@ function makeSubstrateProvider(
     // The client sees `isConnected`. A "connected" event would connect it twice.
     on: () => () => {},
 
-    async send(method, params) {
-      const reply: any = answerSubstrate(pluginId, server, method, params)
-      return checkReply(server, `${method} ${JSON.stringify(params)}`, reply)
+    async send(method, params): Promise<any> {
+      return await answerRequest(
+        server.requests,
+        `${method} ${JSON.stringify(params)}`,
+        () => answerSubstrate(pluginId, server, method, params)
+      )
     },
 
     async subscribe(type, method, params, callback) {
-      switch (method) {
-        case 'state_subscribeRuntimeVersion':
-          // The runtime is never upgraded, so this sends nothing.
-          return 1
-        case 'state_subscribeStorage': {
-          const [keys] = params as [string[]]
-          const changes = answerSubstrateStorage(pluginId, server, keys)
-          const request = `${method} ${JSON.stringify(params)}`
-          const reply = checkReply(server, request, changes)
-          setImmediate(() => callback(null, reply))
-          return 2
+      const request = `${method} ${JSON.stringify(params)}`
+      return await answerRequest<number | undefined>(
+        server.requests,
+        request,
+        () => {
+          switch (method) {
+            case 'state_subscribeRuntimeVersion':
+              // The runtime is never upgraded, so this sends nothing.
+              return 1
+            case 'state_subscribeStorage': {
+              const [keys] = params as [string[]]
+              const changes = answerSubstrateStorage(pluginId, server, keys)
+              if (changes == null) return
+              setImmediate(() => callback(null, changes))
+              return 2
+            }
+          }
         }
-      }
-      return checkReply<number>(server, method, undefined)
+      )
     },
 
     async unsubscribe() {
@@ -474,7 +482,7 @@ function answerSubstrateStorage(
   if (!keys.every(key => key.startsWith(SUBSTRATE_ACCOUNT_STORAGE))) return
 
   const accountId = decodeAddress(chains[pluginId].walletAddress)
-  const accountHex = Buffer.from(accountId).toString('hex')
+  const accountHex = base16.stringify(accountId).toLowerCase()
   const nonce = transfers.filter(({ isSend }) => isSend).length
   const account = [
     encodeSubstrate(nonce, 32),
@@ -501,7 +509,7 @@ function encodeSubstrate(value: number | string, bitLength: number): string {
 }
 
 const liberland: FakeChain = {
-  walletAddress: '5Hj6Gkb8e3m4KgX4YwBfRfqtENa8o91gK3V9MVWDWXM2UbzQ',
+  walletAddress: getFixtureAddress('liberland'),
   otherAddress: '5CDvHBym6RLoxTdX9MS1acpaDbNxaFagqM5LpBiFGjWT6o1n',
 
   connect(server, tools) {
@@ -559,7 +567,7 @@ const liberland: FakeChain = {
 }
 
 const polkadot: FakeChain = {
-  walletAddress: '16fPR5rCVq2XmDXaWaEfZpg35zZnVSZpPYDdWnVa4cNYeoWY',
+  walletAddress: getFixtureAddress('polkadot'),
   otherAddress: '1ADRXEpxCcHPze36zV1imej5DNcGZ8puqopyUhbppXyGuhP',
 
   connect(server, tools) {
@@ -604,7 +612,7 @@ const polkadot: FakeChain = {
 // ---------------------------------------------------------------------
 
 const ripple: FakeChain = {
-  walletAddress: 'rsiRQVdT7r7GjeaTE3dSHidT96L7QYPBir',
+  walletAddress: getFixtureAddress('ripple'),
   otherAddress: 'rrrrrrrrrrrrrrrrrrrrrhoLvTp',
 
   connect(server, tools) {
@@ -615,9 +623,12 @@ const ripple: FakeChain = {
       const client = new Client('wss://fake')
       Object.assign(client, {
         async request(request: { command: string }) {
-          const result = answerRipple(server, request)
-          const text = JSON.stringify(request)
-          return { result: checkReply(server, text, result) }
+          const result = await answerRequest(
+            server.requests,
+            JSON.stringify(request),
+            () => answerRipple(server, request)
+          )
+          return { result }
         }
       })
       rippleTools.rippleApi = client
@@ -646,8 +657,6 @@ function answerRipple(
   switch (request.command) {
     case 'account_info':
       return { account_data: { Balance: balance, Sequence: 7 } }
-    case 'account_lines':
-      return { lines: [] }
     case 'account_tx': {
       if (request.forward !== true) return
       const rows = makeRippleTransactions(transfers)
@@ -732,7 +741,7 @@ export function makeClientCaseServer(
 ): ClientCaseServer {
   const server: ClientCaseServer = {
     ...state,
-    unexpectedRequests: [],
+    requests: makeFakeRequests(),
     fetch: async (uri, opts) =>
       await answerFetch(pluginId, server, uri, opts?.body)
   }
@@ -757,10 +766,11 @@ async function answerFetch(
   uri: string,
   bodyText: unknown
 ): Promise<Response> {
-  const body = bodyText == null ? undefined : JSON.parse(String(bodyText))
   const chain: FakeChain = chains[pluginId]
-  const reply = chain.answer?.(server, new URL(uri), body)
-  return new Response(
-    JSON.stringify(checkReply(server, `${uri} ${String(bodyText)}`, reply))
-  )
+  const request = `${uri} ${String(bodyText ?? '')}`
+  const reply = await answerRequest(server.requests, request, () => {
+    const body = bodyText == null ? undefined : JSON.parse(String(bodyText))
+    return chain.answer?.(server, new URL(uri), body)
+  })
+  return jsonResponse(reply)
 }
