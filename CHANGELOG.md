@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: (Zcash) Throw `PendingFundsError` for spends until the wallet finishes scanning
+
 ## 4.111.0 (2026-12-16)
 
 - added: (Zcash) Custom lightwalletd server setting for wallet sync; when enabled, wallets sync through the first custom server

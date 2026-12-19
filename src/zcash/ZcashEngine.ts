@@ -12,7 +12,8 @@ import {
   EdgeWalletInfo,
   InsufficientFundsError,
   JsonObject,
-  NoAmountSpecifiedError
+  NoAmountSpecifiedError,
+  PendingFundsError
 } from 'edge-core-js/types'
 import { base16, base64 } from 'rfc4648'
 import type {
@@ -43,6 +44,7 @@ import {
   ZcashWalletOtherData
 } from './zcashTypes'
 import {
+  asZcashPendingSpendError,
   computeAvailableZatoshi,
   describeLightwalletdPick,
   describeLightwalletdServer,
@@ -774,15 +776,32 @@ export class ZcashEngine extends CurrencyEngine<
     })
   }
 
+  /**
+   * Refuses spends until the scan reaches the chain tip. A resync rescans the
+   * whole history, and a proposal built before it finishes fails inside the
+   * SDK with an error the app can only show as a generic failure.
+   */
+  private checkSpendable(): void {
+    if (!this.syncComplete) {
+      this.warn('Spend refused: scan incomplete')
+      // No message: the app shows its own localized not-spendable copy for an
+      // empty PendingFundsError.
+      throw new PendingFundsError('')
+    }
+  }
+
   async getMaxSpendable(edgeSpendInfo: EdgeSpendInfo): Promise<string> {
+    this.checkSpendable()
+
     // Orchard -> Ironwood sweep: the SDK's Orchard-only send-max defines the
     // amount, not the wallet's whole spendable balance (which would also drag
     // Sapling funds across the turnstile). Deterministic, so the amount quoted
     // here is the amount makeSpend proposes and the user signs.
     if (isIronwoodMigrationSpend(edgeSpendInfo)) {
       const synchronizer = await this.synchronizerPromise
-      const { amountZatoshi } =
-        await synchronizer.proposeOrchardToIronwoodMigration()
+      const { amountZatoshi } = await synchronizer
+        .proposeOrchardToIronwoodMigration()
+        .catch(this.rethrowPendingSpendError)
       return amountZatoshi
     }
 
@@ -801,13 +820,44 @@ export class ZcashEngine extends CurrencyEngine<
         memo: memos[0]?.value ?? ''
       })
     } catch (e) {
+      const pendingError = this.asLoggedPendingSpendError(e)
+      if (pendingError != null) throw pendingError
       const networkFee = extractFeeFromProposeTransferErrorString(String(e))
       return max(sub(this.availableZatoshi, networkFee), '0')
     }
     return this.availableZatoshi
   }
 
+  /**
+   * Maps a not-yet-spendable SDK failure to `PendingFundsError`, logging the
+   * SDK's own text, which the mapped error leaves out. Returns undefined for
+   * any other error.
+   */
+  private asLoggedPendingSpendError(
+    error: unknown
+  ): PendingFundsError | undefined {
+    const pendingError = asZcashPendingSpendError(error)
+    if (pendingError != null) {
+      this.warn(
+        'Spend refused: not yet spendable: ',
+        error instanceof Error ? error : new Error(String(error))
+      )
+    }
+    return pendingError
+  }
+
+  /**
+   * Promise `.catch` handler for SDK spend calls: rethrows a not-yet-spendable
+   * failure as `PendingFundsError` and any other error unchanged.
+   */
+  private readonly rethrowPendingSpendError = (error: unknown): never => {
+    throw this.asLoggedPendingSpendError(error) ?? error
+  }
+
   async makeSpend(edgeSpendInfoIn: EdgeSpendInfo): Promise<EdgeTransaction> {
+    // Ahead of makeSpendCheck: a resync zeroes the balance, and its
+    // insufficient-funds check would otherwise hide the real reason.
+    this.checkSpendable()
     const { edgeSpendInfo, currencyCode } = this.makeSpendCheck(edgeSpendInfoIn)
     const { memos = [], tokenId } = edgeSpendInfo
     const spendTarget = edgeSpendInfo.spendTargets[0]
@@ -830,7 +880,9 @@ export class ZcashEngine extends CurrencyEngine<
     // exactly the Orchard-pool balance minus fee. Re-proposing is
     // deterministic, so this matches the getMaxSpendable quote the GUI locked.
     if (isIronwoodMigrationSpend(edgeSpendInfo)) {
-      const immediate = await synchronizer.proposeOrchardToIronwoodMigration()
+      const immediate = await synchronizer
+        .proposeOrchardToIronwoodMigration()
+        .catch(this.rethrowPendingSpendError)
       return {
         blockHeight: 0,
         currencyCode,
@@ -866,12 +918,16 @@ export class ZcashEngine extends CurrencyEngine<
 
     const proposal =
       zip321Uri != null
-        ? await synchronizer.proposeFulfillingPaymentURI(zip321Uri)
-        : await synchronizer.proposeTransfer({
-            toAddress: publicAddress,
-            zatoshi: nativeAmount,
-            memo: memos[0]?.value ?? ''
-          })
+        ? await synchronizer
+            .proposeFulfillingPaymentURI(zip321Uri)
+            .catch(this.rethrowPendingSpendError)
+        : await synchronizer
+            .proposeTransfer({
+              toAddress: publicAddress,
+              zatoshi: nativeAmount,
+              memo: memos[0]?.value ?? ''
+            })
+            .catch(this.rethrowPendingSpendError)
 
     const networkFee = proposal.totalFee
     this.log(
@@ -931,9 +987,12 @@ export class ZcashEngine extends CurrencyEngine<
       mnemonicSeed: zcashPrivateKeys.mnemonic
     }
     const synchronizer = await this.synchronizerPromise
-    const result = requireSpendSuccess(
-      await synchronizer.createTransfer(txParams)
-    )
+    // createTransfer re-proposes from the stored proposal, so the SDK can
+    // refuse here for the same not-yet-scanned reasons as makeSpend:
+    const result = await synchronizer
+      .createTransfer(txParams)
+      .then(requireSpendSuccess)
+      .catch(this.rethrowPendingSpendError)
     edgeTransaction.txid = result.txId
     edgeTransaction.signedTx = result.raw
     return edgeTransaction
@@ -955,12 +1014,13 @@ export class ZcashEngine extends CurrencyEngine<
         const zcashPrivateKeys = asZcashPrivateKeys(this.pluginId)(
           opts?.privateKeys
         )
-        const result = requireSpendSuccess(
-          await synchronizer.createTransfer({
+        const result = await synchronizer
+          .createTransfer({
             proposalBase64,
             mnemonicSeed: zcashPrivateKeys.mnemonic
           })
-        )
+          .then(requireSpendSuccess)
+          .catch(this.rethrowPendingSpendError)
         edgeTransaction.txid = result.txId
       } else {
         if (edgeTransaction.txid === '' || edgeTransaction.signedTx === '') {
