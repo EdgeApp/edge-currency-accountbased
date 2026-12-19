@@ -1,3 +1,4 @@
+import { Executable } from '@hashgraph/sdk'
 import {
   Address,
   beginCell,
@@ -9,9 +10,10 @@ import {
   Transaction as TonTransaction
 } from '@ton/core'
 import { add, div, sub } from 'biggystring'
-import { EdgeFetchFunction } from 'edge-core-js/types'
+import { EdgeCurrencyEngine, EdgeFetchFunction } from 'edge-core-js/types'
 import { base16, base64 } from 'rfc4648'
 
+import { FilecoinEngine } from '../../src/filecoin/FilecoinEngine'
 import {
   ADDRESS_TRANSACTIONS_QUERY,
   BALANCES_QUERY,
@@ -25,15 +27,18 @@ import {
   FakeRequests,
   isEndlessRepeat,
   jsonResponse,
-  makeFakeRequests
+  makeFakeRequests,
+  trackRequest
 } from '../fake/fakeRequests'
 import { getFixtureAddress } from '../plugin/fixtures'
 
 // Scripted servers for the chains whose engines sync through `io.fetch`, as do
-// the spends that the tests make. (Filecoin's `makeSpend` and Hedera's
-// `broadcastTx` use clients of their own, and no test calls them.) Each server
-// answers in the format of the real one, with only the fields that the plugin
-// or its library reads.
+// the spends that the tests make. Each server answers in the format of the real
+// one, with only the fields that the plugin or its library reads.
+//
+// Filecoin's `makeSpend` and `broadcastTx`, and Hedera's `broadcastTx`, use
+// clients of their own. No test needs a reply from those, so `refuseClients`
+// refuses all of their requests.
 
 /** A transfer to or from the wallet, in the units of its asset. */
 export interface FakeFetchTransfer {
@@ -1035,6 +1040,37 @@ export function makeFetchCaseServer(
     }
   }
   return server
+}
+
+/**
+ * Records and refuses each request of the clients that bypass `io`. Returns the
+ * function that undoes it.
+ */
+export function refuseClients(
+  engine: EdgeCurrencyEngine,
+  requests: FakeRequests
+): () => void {
+  async function refuse(request: string): Promise<never> {
+    return await trackRequest(requests, request, () => {
+      throw new Error('Not in the script')
+    })
+  }
+
+  if (engine instanceof FilecoinEngine) {
+    // Every method of the client sends with this `axios` instance:
+    const { defaults } = Reflect.get(engine.filRpc, 'fetcher')
+    defaults.adapter = async ({ data }: { data: string }) =>
+      await refuse(`filRpc ${data}`)
+  }
+
+  // Every request of Hedera's SDK is an `Executable`:
+  const { execute } = Executable.prototype
+  Executable.prototype.execute = async function () {
+    return await refuse(`Hedera ${this.constructor.name}`)
+  }
+  return () => {
+    Executable.prototype.execute = execute
+  }
 }
 
 function readBody(body: unknown): string {

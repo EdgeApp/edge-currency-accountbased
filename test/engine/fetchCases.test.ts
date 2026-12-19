@@ -18,6 +18,7 @@ import {
   FetchCaseServer,
   getFetchCaseAddresses,
   makeFetchCaseServer,
+  refuseClients,
   SOLANA_TOKEN_ID
 } from '../fixtures/fetchCaseServers'
 import {
@@ -31,6 +32,7 @@ import {
   ExpectedAsset,
   ExpectedGain,
   ExpectedTransaction,
+  killAndWait,
   openSession,
   runPass,
   waitForRequests,
@@ -239,6 +241,7 @@ function makeFetchDriver(
         // `holdRequests` can replace this later:
         fetch: async (uri, opts) => await server.fetch(uri, opts)
       })
+      const restoreClients = refuseClients(engine, server.requests)
 
       return {
         engine: engine as CurrencyEngine<any, any, any>,
@@ -251,7 +254,11 @@ function makeFetchDriver(
         },
 
         async close() {
-          await engine.killEngine()
+          try {
+            await killAndWait(engine, server.requests)
+          } finally {
+            restoreClients()
+          }
         },
 
         gain() {
@@ -437,6 +444,28 @@ describe('Fetch engines', function () {
     assert.deepEqual(
       transactions.map(({ nativeAmount }) => nativeAmount),
       ['-500010000', '-10000010000', '30000000000']
+    )
+  })
+
+  // https://github.com/EdgeApp/edge-currency-accountbased/issues/1198
+  it.skip('hedera reports a receive after its first sync as new', async function () {
+    const { reports, session } = await openSession(
+      makeFetchDriver(findFixture('hedera'))
+    )
+    const { engine, server } = session
+    await engine.startEngine()
+    await runPass(session)
+
+    // The engine asks only for what is later than its last pass:
+    const date = Math.floor(Date.now() / 1000)
+    server.transfers = [...server.transfers, { ...gain, date }]
+    await runPass(session)
+    const gains = reports.transactions.filter(
+      ({ transaction }) => transaction.txid === TXID_GAIN
+    )
+    assert.deepEqual(
+      gains.map(({ isNew }) => isNew),
+      [true]
     )
   })
 

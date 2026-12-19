@@ -347,7 +347,8 @@ export const fetchFixtures: FetchFixture[] = [
   },
   {
     pluginId: 'hedera',
-    // The engine gives every transaction a height of 1:
+    // Wrong: the engine gives every transaction a height of 1.
+    // `fetchCases.test.ts` has a skipped test for what that breaks.
     received: { blockHeight: 1 },
     sent: { blockHeight: 1 },
     history: '779577',
