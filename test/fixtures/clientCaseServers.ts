@@ -65,52 +65,45 @@ const algorand: FakeChain = {
   otherAddress: 'FAKEOTHERWALLET',
 
   connect(server) {
-    const { Algodv2, Indexer } = algosdk
-    const { accountInformation, getTransactionParams } = Algodv2.prototype
-    const { lookupAccountTransactions } = Indexer.prototype
+    // Every request of the library's clients goes through this one class, which
+    // the library does not export:
+    const httpClient = Object.getPrototypeOf(
+      new algosdk.Algodv2('', 'http://localhost', '').c
+    )
+    const { delete: originalDelete, get, post } = httpClient
 
-    // The library still builds each request, but does not send it:
-    function intercept<Request extends AlgorandRequest>(
-      request: Request
-    ): Request {
-      request.do = async () => {
-        const path = request.path()
-        return await answerRequest(server.requests, path, () =>
-          answerAlgorand(server, path, request.query)
-        )
-      }
-      return request
+    async function answer(
+      method: string,
+      path: string,
+      query?: AlgorandQuery
+    ): Promise<{ body: unknown }> {
+      const body = await answerRequest(
+        server.requests,
+        `${method} ${path}`,
+        () => (method === 'GET' ? answerAlgorand(server, path, query) : null)
+      )
+      return { body }
     }
-
-    Algodv2.prototype.accountInformation = function (account) {
-      return intercept(accountInformation.call(this, account))
-    }
-    Algodv2.prototype.getTransactionParams = function () {
-      return intercept(getTransactionParams.call(this))
-    }
-    Indexer.prototype.lookupAccountTransactions = function (account) {
-      return intercept(lookupAccountTransactions.call(this, account))
-    }
+    Object.assign(httpClient, {
+      delete: async (path: string) => await answer('DELETE', path),
+      get: async (path: string, query?: AlgorandQuery) =>
+        await answer('GET', path, query),
+      post: async (path: string) => await answer('POST', path)
+    })
     return () => {
-      Object.assign(Algodv2.prototype, {
-        accountInformation,
-        getTransactionParams
-      })
-      Object.assign(Indexer.prototype, { lookupAccountTransactions })
+      Object.assign(httpClient, { delete: originalDelete, get, post })
     }
   }
 }
 
-interface AlgorandRequest {
-  do: (headers?: any) => Promise<any>
-  path: () => string
-  query: { [name: string]: any }
+interface AlgorandQuery {
+  [name: string]: any
 }
 
 function answerAlgorand(
   server: ClientCaseServer,
   path: string,
-  query: AlgorandRequest['query']
+  query: AlgorandQuery = {}
 ): unknown {
   const { balance, blockHeight, transfers } = server
   const { otherAddress, walletAddress } = algorand
