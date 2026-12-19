@@ -343,11 +343,15 @@ async function syncAndCheck(
 }
 
 /**
- * The core reads an asset's history once and then relies on the reports, so the
- * last report of each transaction has to be right.
+ * The core reads an asset's history once, and at most its first balance, and
+ * then relies on the reports. So the last report of each balance and of each
+ * transaction has to be right.
  */
 function checkReported(reports: EngineReports, driver: ChainDriver): void {
-  for (const { tokenId, transactions } of driver.expected) {
+  for (const { balance, tokenId, transactions } of driver.expected) {
+    const balances = reports.balances.filter(row => row.tokenId === tokenId)
+    assert.deepEqual(balances.pop(), { balance, tokenId })
+
     const lastReports = new Map(
       reports.transactions
         .filter(report => report.tokenId === tokenId)
