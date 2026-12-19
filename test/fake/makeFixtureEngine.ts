@@ -50,6 +50,11 @@ export async function makeFixtureEngine(
     callbacks?: EdgeCurrencyEngineCallbacks
     enabledTokenIds?: string[]
     /**
+     * Leaves the synchronizer of Pirate Chain and Zcash unresolved, for a test
+     * that starts their sync with a synchronizer of its own.
+     */
+    fakeSync?: boolean
+    /**
      * Replies to the plugin's requests through `io`, which otherwise all fail.
      * Some requests bypass `io` and still go online:
      *
@@ -67,6 +72,7 @@ export async function makeFixtureEngine(
   const {
     callbacks = fakeEngineCallbacks,
     enabledTokenIds = [],
+    fakeSync = false,
     fetch,
     initOptions = {}
   } = opts
@@ -111,7 +117,9 @@ export async function makeFixtureEngine(
   )
 
   // Only a started sync resolves these engines' synchronizer:
-  if (pluginId === 'piratechain') {
+  if (fakeSync) {
+    // The test provides the synchronizer.
+  } else if (pluginId === 'piratechain') {
     const piratechainEngine = engine as PiratechainEngine
     piratechainEngine.synchronizerResolver(fakeSynchronizers.piratechain)
   } else if (pluginId === 'zcash') {
