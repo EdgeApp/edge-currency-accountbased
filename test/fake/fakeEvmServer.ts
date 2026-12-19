@@ -4,6 +4,12 @@ import { ethers } from 'ethers'
 
 import ETH_BAL_CHECKER_ABI from '../../src/ethereum/abi/ETH_BAL_CHECKER_ABI.json'
 import NODE_INTERFACE_ABI from '../../src/ethereum/abi/NODE_INTERFACE_ABI.json'
+import {
+  answerRequest,
+  FakeRequests,
+  jsonResponse,
+  makeFakeRequests
+} from './fakeRequests'
 
 /** A coin or token transfer, in the units of its asset. */
 export interface FakeEvmTransfer {
@@ -25,9 +31,8 @@ export interface FakeEvmServer {
   balances: { [contractAddress: string]: string }
   blockHeight: number
   fetch: EdgeFetchFunction
+  requests: FakeRequests
   transfers: FakeEvmTransfer[]
-  /** Every request that the server has no answer for. */
-  unexpectedRequests: string[]
 
   /**
    * Sends the requests of every `ethers` provider here, since they bypass
@@ -64,52 +69,65 @@ const nodeInterface = new ethers.utils.Interface(NODE_INTERFACE_ABI)
 /**
  * Answers the requests of one EVM engine: JSON-RPC, the Etherscan-style scan
  * API and Filfox. The fee services other than JSON-RPC answer 404, so fees
- * come from the 1 gwei above.
+ * come from the 1 gwei above. A chain that has EIP-1559 but no
+ * `baseFeeMultiplier`, such as Polygon, keeps the default price of its info
+ * file instead.
  */
 export function makeFakeEvmServer(chainId: number): FakeEvmServer {
   const server: FakeEvmServer = {
     address: '',
     balances: {},
     blockHeight: 0,
+    requests: makeFakeRequests(),
     transfers: [],
-    unexpectedRequests: [],
 
     async fetch(uri, opts) {
-      if (opts?.method === 'POST' && typeof opts.body === 'string') {
-        const { id, method, params } = JSON.parse(opts.body)
-        return jsonResponse({
-          id,
-          jsonrpc: '2.0',
-          result: answerRpc(method, params)
-        })
-      }
-      const url = new URL(uri)
-      if (
-        url.pathname.startsWith('/v1/networkFees/') ||
-        url.hostname === 'gasstation.polygon.technology' ||
-        url.searchParams.get('action') === 'gasoracle'
-      ) {
-        return new Response('', { status: 404 })
-      }
-      if (url.hostname === 'filfox.info') {
-        return jsonResponse(answerFilfox(url))
-      }
-      return jsonResponse(answerScan(url))
+      const { body, method } = opts ?? {}
+      const request = `${uri} ${String(body ?? '')}`
+      return await answerRequest(server.requests, request, () =>
+        method === 'POST' && typeof body === 'string'
+          ? answerPost(body)
+          : answerGet(new URL(uri))
+      )
     },
 
     interceptEthers() {
       const { prototype } = ethers.providers.JsonRpcProvider
       const originalSend = prototype.send
-      prototype.send = async (method, params) => answerRpc(method, params)
+      prototype.send = async (method, params) =>
+        await answerRequest(
+          server.requests,
+          `${method} ${JSON.stringify(params)}`,
+          () => answerRpc(method, params)
+        )
       return () => {
         prototype.send = originalSend
       }
     }
   }
 
-  function refuse(request: string): never {
-    server.unexpectedRequests.push(request)
-    throw new Error(`The fake EVM server has no answer for ${request}`)
+  function answerPost(body: string): Response {
+    const { id, method, params } = JSON.parse(body)
+    const result = answerRpc(method, params)
+    return jsonResponse({ id, jsonrpc: '2.0', result })
+  }
+
+  function answerGet(url: URL): Response {
+    if (
+      url.pathname.startsWith('/v1/networkFees/') ||
+      url.hostname === 'gasstation.polygon.technology' ||
+      url.searchParams.get('action') === 'gasoracle'
+    ) {
+      return new Response('', { status: 404 })
+    }
+    return jsonResponse(
+      url.hostname === 'filfox.info' ? answerFilfox(url) : answerScan(url)
+    )
+  }
+
+  /** Ends the script's answer. `answerRequest` then records the request. */
+  function refuse(): never {
+    throw new Error('Not in the script')
   }
 
   function isWallet(address: unknown): boolean {
@@ -120,12 +138,11 @@ export function makeFakeEvmServer(chainId: number): FakeEvmServer {
   }
 
   function answerRpc(method: string, params: any[]): unknown {
-    const request = `${method} ${JSON.stringify(params)}`
     switch (method) {
       case 'eth_blockNumber':
         return ethers.utils.hexValue(server.blockHeight)
       case 'eth_call':
-        return answerCall(params[0], request)
+        return answerCall(params[0])
       case 'eth_chainId':
         return ethers.utils.hexValue(chainId)
       case 'eth_estimateGas':
@@ -140,7 +157,7 @@ export function makeFakeEvmServer(chainId: number): FakeEvmServer {
       case 'eth_gasPrice':
         return ONE_GWEI
       case 'eth_getBalance':
-        if (!isWallet(params[0])) return refuse(request)
+        if (!isWallet(params[0])) return refuse()
         return ethers.utils.hexValue(
           ethers.BigNumber.from(server.balances[ZERO_ADDRESS])
         )
@@ -149,7 +166,7 @@ export function makeFakeEvmServer(chainId: number): FakeEvmServer {
       case 'eth_getCode':
         return hasCode(params[0]) ? '0x6080' : '0x'
       case 'eth_getTransactionCount': {
-        if (!isWallet(params[0])) return refuse(request)
+        if (!isWallet(params[0])) return refuse()
         // A token transfer and its gas are two transfers with one hash:
         const sent = server.transfers.filter(({ from }) => isWallet(from))
         return ethers.utils.hexValue(new Set(sent.map(tx => tx.hash)).size)
@@ -160,24 +177,21 @@ export function makeFakeEvmServer(chainId: number): FakeEvmServer {
           transactionHash: params[0]
         }
     }
-    return refuse(request)
+    return refuse()
   }
 
   function hasCode(address: string): boolean {
     return server.balances[address.toLowerCase()] != null
   }
 
-  function answerCall(
-    call: { data: string; to: string },
-    request: string
-  ): string {
+  function answerCall(call: { data: string; to: string }): string {
     const selector = call.data.slice(0, 10)
     if (selector === balanceChecker.getSighash('balances')) {
       const [users, tokens]: string[][] = balanceChecker.decodeFunctionData(
         'balances',
         call.data
       ) as any
-      if (users.length !== 1 || !isWallet(users[0])) return refuse(request)
+      if (users.length !== 1 || !isWallet(users[0])) return refuse()
       return balanceChecker.encodeFunctionResult('balances', [
         tokens.map(token => server.balances[token.toLowerCase()] ?? '0')
       ])
@@ -190,7 +204,7 @@ export function makeFakeEvmServer(chainId: number): FakeEvmServer {
       ])
     }
     const oracleValue = OPTIMISM_FEE_ORACLE[selector]
-    if (oracleValue == null) return refuse(request)
+    if (oracleValue == null) return refuse()
     return ethers.utils.hexZeroPad(ethers.utils.hexlify(oracleValue), 32)
   }
 
@@ -202,7 +216,7 @@ export function makeFakeEvmServer(chainId: number): FakeEvmServer {
       !isWallet(query.get('address')) ||
       (chain != null && chain !== String(chainId))
     ) {
-      return refuse(url.href)
+      return refuse()
     }
 
     let rows: FakeEvmTransfer[]
@@ -223,7 +237,7 @@ export function makeFakeEvmServer(chainId: number): FakeEvmServer {
         rows = []
         break
       default:
-        return refuse(url.href)
+        return refuse()
     }
 
     const startBlock = Number(query.get('startblock'))
@@ -282,7 +296,7 @@ export function makeFakeEvmServer(chainId: number): FakeEvmServer {
         }))
       return { totalCount: server.transfers.length, transfers }
     }
-    return refuse(url.href)
+    return refuse()
   }
 
   return server
@@ -336,8 +350,4 @@ function makeFilfoxMessage(transfer: FakeEvmTransfer): unknown {
 /** Filfox names a message by its own id, not by the transaction's hash. */
 function makeFilfoxCid(hash: string): string {
   return `bafy${hash.slice(2)}`
-}
-
-function jsonResponse(body: unknown): Response {
-  return new Response(JSON.stringify(body))
 }

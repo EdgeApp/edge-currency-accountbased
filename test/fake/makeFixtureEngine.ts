@@ -40,7 +40,8 @@ export interface FixtureEngine {
 
 /**
  * Builds a plugin, its tools and an engine through the public plugin factory,
- * with no network. The engine is loaded but never started.
+ * with no network. The engine is loaded but not started. A test that starts it
+ * has to script its servers, and to kill it afterwards.
  */
 export async function makeFixtureEngine(
   pluginId: keyof typeof edgeCorePlugins,

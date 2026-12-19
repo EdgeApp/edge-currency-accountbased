@@ -1,6 +1,6 @@
 import { assert } from 'chai'
 import { ethers } from 'ethers'
-import { afterEach, describe, it } from 'mocha'
+import { afterEach, before, describe, it } from 'mocha'
 
 import { EthereumEngine } from '../../src/ethereum/EthereumEngine'
 import { EthereumFees } from '../../src/ethereum/ethereumTypes'
@@ -13,6 +13,11 @@ import {
 } from '../fake/fakeEvmServer'
 import { makeFixtureEngine } from '../fake/makeFixtureEngine'
 import {
+  ethereumAddress,
+  ethereumRecipient,
+  getFixtureAddress
+} from '../plugin/fixtures'
+import {
   ChainDriver,
   ChainSession,
   checkHistory,
@@ -23,6 +28,7 @@ import {
   ExpectedAsset,
   ExpectedTransaction,
   openSession,
+  runPass,
   SendCase
 } from './engineCases'
 
@@ -38,7 +44,7 @@ interface SendFixture {
    * as its parent fee.
    */
   networkFee: string
-  /** Type 2 only. */
+  /** Type 2 only. The maximum price, less the base fee of 1 gwei. */
   priorityFee?: string
 }
 
@@ -46,6 +52,10 @@ interface TokenFixture {
   contractAddress: string
   receive?: string
   resync?: string
+  /**
+   * The gas limit is twice the server's estimate of 50000, because the engine
+   * doubles an estimate for a contract.
+   */
   send?: SendFixture
 }
 
@@ -53,13 +63,13 @@ interface EvmFixture {
   /** Where the chain's derivation path gives another one. */
   address?: string
   chainId: number
-  /** Where the default fees differ from `FEES`, as in the chain's info file. */
-  fees?: Partial<EthereumFees['default']>
   /** True on an OP-stack chain, where a transaction also pays an L1 fee. */
   hasL1Fee?: boolean
   /** False if the engine has no source of transactions. */
   hasTransactions?: boolean
   pluginId: keyof typeof edgeCorePlugins
+  /** True if a first sync wrongly reports old transactions as new. */
+  reportsOldAsNew?: boolean
   /**
    * Filfox lists the fee that the sender paid, and the engine gives it as the
    * fee of a receive too. The amount does not include it.
@@ -72,38 +82,8 @@ interface EvmFixture {
   // TestRail case ids:
   history?: string
   receive?: string
-  resync?: string
+  resync: string
   send?: SendFixture
-}
-
-/**
- * The wallet's fees before its first fee update. Every engine gets its own
- * copy, because the plugin shares one object between all of its engines and
- * live fees that another test fetched are written into it.
- */
-const FEES: EthereumFees['default'] = {
-  baseFee: undefined,
-  baseFeeMultiplier: {
-    lowFee: '1',
-    standardFeeLow: '1.25',
-    standardFeeHigh: '1.5',
-    highFee: '1.75'
-  },
-  gasLimit: {
-    regularTransaction: '21000',
-    tokenTransaction: '300000',
-    minGasLimit: '21000'
-  },
-  gasPrice: {
-    lowFee: '1000000001',
-    standardFeeLow: '40000000001',
-    standardFeeHigh: '300000000001',
-    standardFeeLowAmount: '100000000000000000',
-    standardFeeHighAmount: '10000000000000000000',
-    highFee: '40000000001',
-    minGasPrice: '1000000000'
-  },
-  minPriorityFee: '2000000000'
 }
 
 /** The server's gas price of 1 gwei, plus 6%. */
@@ -141,7 +121,6 @@ const evmFixtures: EvmFixture[] = [
   {
     pluginId: 'abstract',
     chainId: 2741,
-    fees: { gasLimit: undefined },
     history: '780983',
     receive: '780982',
     resync: '780912',
@@ -150,7 +129,6 @@ const evmFixtures: EvmFixture[] = [
   {
     pluginId: 'arbitrum',
     chainId: 42161,
-    fees: { minPriorityFee: '100000000' },
     history: '781021',
     receive: '780234',
     resync: '780913',
@@ -170,6 +148,7 @@ const evmFixtures: EvmFixture[] = [
       receive: '780235',
       send: {
         caseId: '780169',
+        // With the same 700 gas:
         gasLimit: '100700',
         gasPrice: '1350000000',
         nativeAmount: '-2500000',
@@ -248,26 +227,8 @@ const evmFixtures: EvmFixture[] = [
   },
   {
     pluginId: 'filecoinfevm',
-    address: '0xc4D1B93717e5cDAF764a28ec1f2469C7a036162c',
+    address: getFixtureAddress('filecoinfevm'),
     chainId: 314,
-    fees: {
-      baseFeeMultiplier: undefined,
-      gasLimit: {
-        regularTransaction: '7569963',
-        tokenTransaction: '7569963',
-        minGasLimit: '7569963'
-      },
-      gasPrice: {
-        lowFee: '1000000001',
-        standardFeeLow: '3000000001',
-        standardFeeHigh: '15000000001',
-        standardFeeLowAmount: '100000000000000000',
-        standardFeeHighAmount: '10000000000000000000',
-        highFee: '30000000001',
-        minGasPrice: '1000000000'
-      },
-      minPriorityFee: undefined
-    },
     history: '781060',
     receive: '781059',
     resync: '780935',
@@ -279,6 +240,8 @@ const evmFixtures: EvmFixture[] = [
       networkFee: '22709889007569963',
       priorityFee: '2000000001'
     },
+    // See the skipped test below:
+    reportsOldAsNew: true,
     reportsSenderFee: true,
     slowConfirmations: true
   },
@@ -293,7 +256,6 @@ const evmFixtures: EvmFixture[] = [
   {
     pluginId: 'monad',
     chainId: 143,
-    fees: { minPriorityFee: '1000000000' },
     history: '780987',
     receive: '780986',
     resync: '780920',
@@ -320,19 +282,6 @@ const evmFixtures: EvmFixture[] = [
   {
     pluginId: 'polygon',
     chainId: 137,
-    fees: {
-      baseFeeMultiplier: undefined,
-      gasPrice: {
-        lowFee: '30000000001',
-        standardFeeLow: '36000000000',
-        standardFeeHigh: '100000000000',
-        standardFeeLowAmount: '100000000000000000',
-        standardFeeHighAmount: '10000000000000000000',
-        highFee: '216000000000',
-        minGasPrice: '30000000000'
-      },
-      minPriorityFee: undefined
-    },
     history: '781085',
     receive: '781084',
     resync: '780923',
@@ -360,12 +309,19 @@ const evmFixtures: EvmFixture[] = [
     history: '780995',
     receive: '780994',
     resync: '780925',
-    send: { caseId: '780993', ...LEGACY_SEND }
+    send: {
+      caseId: '780993',
+      gasLimit: '21000',
+      // The server's gas price of 1 gwei, plus 12%. The chain's fee table counts
+      // any amount above 59240000 as high:
+      gasPrice: '1120000000',
+      nativeAmount: '-50023520000000000',
+      networkFee: '23520000000000'
+    }
   },
   {
     pluginId: 'sonic',
     chainId: 146,
-    fees: { minPriorityFee: '1000000000' },
     history: '781093',
     receive: '780238',
     resync: '779610',
@@ -374,7 +330,6 @@ const evmFixtures: EvmFixture[] = [
   {
     pluginId: 'zksync',
     chainId: 324,
-    fees: { gasLimit: undefined },
     history: '779977',
     receive: '780865',
     resync: '780866',
@@ -406,15 +361,28 @@ const USDC_RESYNC_FIXTURES: Array<{ pluginId: string; token: TokenFixture }> = [
   }
 ]
 
-/** What most chains derive from the fixed key in `makeFixtureEngine`. */
-const WALLET_ADDRESS = '0x382Ec050225E00c45CB3531cd649F9E14c694dF8'
-/** Another wallet. */
-const OTHER_ADDRESS = '0xCc17229B3f6D1D361a53551a76714922C6323113'
-
 const TXID_IN = `0x${'1'.repeat(64)}`
 const TXID_OUT = `0x${'2'.repeat(64)}`
 const TXID_GAIN = `0x${'3'.repeat(64)}`
 const TXID_TOKEN_IN = `0x${'4'.repeat(64)}`
+
+/**
+ * Each chain's default fees, as its info file gives them. Every engine gets its
+ * own copy, because the plugin shares one object between all of its engines and
+ * writes the live fees that they fetch into it.
+ */
+const shippedFees = new Map<string, EthereumFees>()
+
+// Mocha runs a hook outside of `describe` before the tests of all files, so
+// that no engine has written live fees yet:
+before(async function () {
+  this.timeout(30000)
+  for (const { pluginId } of evmFixtures) {
+    const { engine } = await makeFixtureEngine(pluginId)
+    const { networkFees } = (engine as EthereumEngine).networkInfo
+    shippedFees.set(pluginId, structuredClone(networkFees))
+  }
+})
 
 /** An engine with its server, which the push test changes itself. */
 interface EvmSession extends ChainSession {
@@ -432,23 +400,24 @@ function makeEvmDriver(
   token?: TokenFixture
 ): ChainDriver<EvmSession> {
   const {
-    address = WALLET_ADDRESS,
+    address = ethereumAddress,
     chainId,
-    fees,
     hasL1Fee = false,
     hasTransactions = true,
     pluginId,
+    reportsOldAsNew,
     reportsSenderFee = false,
     slowConfirmations = false
   } = fixture
   const receiveFee = reportsSenderFee ? '21000000000000' : '0'
   const tokenId = token == null ? null : getTokenId(token)
+  const receive = token == null ? fixture.receive : token.receive
 
   // What the server has:
   const transfers: FakeEvmTransfer[] = [
     {
       blockNumber: 19000000,
-      from: OTHER_ADDRESS,
+      from: ethereumRecipient,
       hash: TXID_IN,
       timeStamp: 1719000000,
       to: address,
@@ -459,7 +428,7 @@ function makeEvmDriver(
       from: address,
       hash: TXID_OUT,
       timeStamp: 1719000010,
-      to: token?.contractAddress ?? OTHER_ADDRESS,
+      to: token?.contractAddress ?? ethereumRecipient,
       value: token == null ? '1000000000000000000' : '0'
     }
   ]
@@ -469,7 +438,7 @@ function makeEvmDriver(
       {
         blockNumber: 19000005,
         contractAddress,
-        from: OTHER_ADDRESS,
+        from: ethereumRecipient,
         hash: TXID_TOKEN_IN,
         timeStamp: 1719000005,
         to: address,
@@ -481,7 +450,7 @@ function makeEvmDriver(
         from: address,
         hash: TXID_OUT,
         timeStamp: 1719000010,
-        to: OTHER_ADDRESS,
+        to: ethereumRecipient,
         value: '10000000'
       }
     )
@@ -489,7 +458,7 @@ function makeEvmDriver(
   const gain: FakeEvmTransfer = {
     blockNumber: 20000005,
     contractAddress: token?.contractAddress,
-    from: OTHER_ADDRESS,
+    from: ethereumRecipient,
     hash: TXID_GAIN,
     timeStamp: 1720000005,
     to: address,
@@ -555,22 +524,27 @@ function makeEvmDriver(
 
   return {
     expected,
-    expectedGain: {
-      balance: token == null ? '5250000000000000000' : '16500000',
-      tokenId,
-      transaction: !hasTransactions
+    expectedGain:
+      receive == null
         ? undefined
         : {
-            blockHeight: 20000005,
-            confirmations: slowConfirmations ? 1 : 'confirmed',
-            date: 1720000005,
-            isSend: false,
-            nativeAmount: token == null ? '250000000000000000' : '1500000',
-            networkFee: receiveFee,
-            ourReceiveAddresses: [address],
-            txid: TXID_GAIN
-          }
-    },
+            balance: token == null ? '5250000000000000000' : '16500000',
+            tokenId,
+            transaction: !hasTransactions
+              ? undefined
+              : {
+                  blockHeight: 20000005,
+                  confirmations: slowConfirmations ? 1 : 'confirmed',
+                  date: 1720000005,
+                  isSend: false,
+                  nativeAmount:
+                    token == null ? '250000000000000000' : '1500000',
+                  networkFee: receiveFee,
+                  ourReceiveAddresses: [address],
+                  txid: TXID_GAIN
+                }
+          },
+    reportsOldAsNew,
 
     async make(callbacks) {
       const server = makeFakeEvmServer(chainId)
@@ -589,9 +563,11 @@ function makeEvmDriver(
         initOptions: { etherscanApiKey: 'fakeKey' }
       })
       const engine = fixtureEngine.engine as EthereumEngine
+      const networkFees = shippedFees.get(pluginId)
+      if (networkFees == null) throw new Error(`No fees for ${pluginId}`)
       engine.networkInfo = {
         ...engine.networkInfo,
-        networkFees: { default: { ...FEES, ...fees } }
+        networkFees: structuredClone(networkFees)
       }
       const { ethNetwork } = engine
       const restoreEthers = server.interceptEthers()
@@ -599,8 +575,8 @@ function makeEvmDriver(
       return {
         engine,
         privateKeys: fixtureEngine.privateKeys,
+        requests: server.requests,
         server,
-        unexpectedRequests: server.unexpectedRequests,
 
         async close() {
           try {
@@ -620,7 +596,8 @@ function makeEvmDriver(
 
         async push() {
           // With a higher checkpoint, such as the one the change server sends,
-          // the push would not resolve. See the skipped test below.
+          // the push would retry for about five minutes, also after
+          // `killEngine`. See the skipped test below.
           const { highestTxBlockHeight } = engine.walletLocalData
           await engine.syncNetwork({
             subscribeParam: {
@@ -659,7 +636,7 @@ function makeSendCase(
   send: SendFixture,
   token?: TokenFixture
 ): SendCase {
-  const { address = WALLET_ADDRESS, chainId } = fixture
+  const { address = ethereumAddress, chainId } = fixture
   const { gasLimit, gasPrice, nativeAmount, networkFee, priorityFee } = send
   const amount = token == null ? '50000000000000000' : '2500000'
 
@@ -701,16 +678,18 @@ function makeSendCase(
         // The wallet has sent one transaction, whose nonce was 0:
         nonce: 1,
         priorityFee,
-        recipient: OTHER_ADDRESS,
+        recipient: ethereumRecipient,
         signer: address,
         to:
           token == null
-            ? OTHER_ADDRESS
+            ? ethereumRecipient
             : ethers.utils.getAddress(token.contractAddress)
       }
     },
     spendInfo: {
-      spendTargets: [{ nativeAmount: amount, publicAddress: OTHER_ADDRESS }],
+      spendTargets: [
+        { nativeAmount: amount, publicAddress: ethereumRecipient }
+      ],
       tokenId: token == null ? null : getTokenId(token)
     }
   }
@@ -746,15 +725,13 @@ describe('EVM engines', function () {
       })
     }
 
-    if (resync != null) {
-      const title =
-        fixture.hasTransactions === false
-          ? 'rebuilds its balance on a resync'
-          : 'rebuilds its history and balance on a resync'
-      it(`#${resync} ${pluginId} ${title}`, async function () {
-        await checkResync(driver)
-      })
-    }
+    const resyncTitle =
+      fixture.hasTransactions === false
+        ? 'rebuilds its balance on a resync'
+        : 'rebuilds its history and balance on a resync'
+    it(`#${resync} ${pluginId} ${resyncTitle}`, async function () {
+      await checkResync(driver)
+    })
 
     if (send != null) {
       const type = send.priorityFee == null ? 'legacy' : 'type 2'
@@ -811,9 +788,9 @@ describe('EVM engines', function () {
     const { session } = await openSession(
       makeEvmDriver(findFixture('ethereum'))
     )
-    const { engine, gain, server, sync } = session
+    const { engine, gain, server } = session
     await engine.startEngine()
-    await sync()
+    await runPass(session)
 
     gain()
     const checkpoint = server.blockHeight
@@ -838,6 +815,12 @@ describe('EVM engines', function () {
       engine.walletLocalData.highestTxBlockHeight = checkpoint
       await push
     }
+  })
+
+  // https://github.com/EdgeApp/edge-currency-accountbased/issues/1194
+  it.skip('filecoinfevm does not report its old transactions as new', async function () {
+    const fixture = findFixture('filecoinfevm')
+    await checkHistory(makeEvmDriver({ ...fixture, reportsOldAsNew: false }))
   })
 
   // https://github.com/EdgeApp/edge-currency-accountbased/issues/1193
