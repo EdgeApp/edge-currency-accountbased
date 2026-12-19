@@ -62,6 +62,9 @@ export async function makeFixtureEngine(
      *   `refuseClients` in `fetchCaseServers.ts` refuses their requests.
      * - Once started, EVM engines, through `ethers`. `interceptEthers` in
      *   `fakeEvmServer.ts` replaces that.
+     * - Once started, the engines of Algorand, FIO, Liberland, Polkadot and the
+     *   XRP Ledger. `connectClient` in `clientCaseServers.ts` replaces their
+     *   clients.
      * - Once started, Cosmos engines, unless the test replaces
      *   `CosmosTools.connectClient`, as `cosmosCases.test.ts` does.
      */
