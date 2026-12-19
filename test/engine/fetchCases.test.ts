@@ -8,6 +8,7 @@ import { beginCell, Cell, loadMessageRelaxed } from '@ton/ton'
 import { assert } from 'chai'
 import { EdgeCurrencyEngine } from 'edge-core-js/types'
 import { afterEach, describe, it } from 'mocha'
+import { base16, base64 } from 'rfc4648'
 
 import { CardanoEngine } from '../../src/cardano/CardanoEngine'
 import { CurrencyEngine } from '../../src/common/CurrencyEngine'
@@ -19,12 +20,14 @@ import { SuiEngine } from '../../src/sui/SuiEngine'
 import { TezosEngine } from '../../src/tezos/TezosEngine'
 import { TonEngine } from '../../src/ton/TonEngine'
 import { TronEngine } from '../../src/tron/TronEngine'
+import { holdRequests } from '../fake/fakeRequests'
 import { makeFixtureEngine } from '../fake/makeFixtureEngine'
 import {
   FakeFetchTransfer,
   FetchCasePluginId,
   FetchCaseServer,
   getFetchCaseAddresses,
+  HEDERA_PUBLIC_KEY,
   makeFetchCaseServer,
   SOLANA_TOKEN_ID,
   SUI_COIN,
@@ -40,9 +43,13 @@ import {
   checkSend,
   closeSessions,
   ExpectedAsset,
+  ExpectedGain,
   ExpectedTransaction,
   openSession,
-  SendCase
+  runPass,
+  SendCase,
+  waitForRequests,
+  waitUntil
 } from './engineCases'
 
 /** The wallet's one send of 10000000000, and what it leaves of 30000000000. */
@@ -57,8 +64,10 @@ interface FetchFixture {
   /** `PAID_OUTGOING` if missing. */
   outgoing?: OutgoingFixture
   pluginId: FetchCasePluginId
+  /** True if a first sync wrongly reports old transactions as new. */
+  reportsOldAsNew?: boolean
   /** Runs one pass of everything that the engine polls. */
-  sync: (engine: EdgeCurrencyEngine) => Promise<void>
+  sync: (engine: EdgeCurrencyEngine, server: FetchCaseServer) => Promise<void>
 
   // Where the engine's transactions differ from the server's:
   gained?: Partial<ExpectedTransaction>
@@ -75,9 +84,9 @@ interface FetchFixture {
 /** What an engine test and its server agree on. */
 interface FetchScript {
   balance: string
-  balanceAfterGain: string
   expected: ExpectedAsset[]
-  expectedGain: ChainDriver['expectedGain']
+  /** Missing on a chain that has no receive case. */
+  expectedGain?: ExpectedGain
   tokenBalance?: string
   transfers: FakeFetchTransfer[]
 }
@@ -135,13 +144,14 @@ const gain: FakeFetchTransfer = {
   txid: TXID_GAIN
 }
 
-const HEDERA_PUBLIC_KEY =
-  '302a300506032b65700321000d0fd2a29e48b145f4a3dbfd78e37b0dfa353045858f69bbb67e786c1422e72f'
-const SUI_ADDRESS =
-  '0x84ac578c5d2e6f7064b12c4831b9cca88dcce706dfa77f4974e345b415377fdb'
+const { walletAddress: SUI_ADDRESS } = getFetchCaseAddresses('sui')
 const SUI_PUBLIC_KEY = 'aDs/GnjvqfAk/1dCFVb8ic5j1yyAh7zxG/3oqXcCKrw='
 const TON_PUBLIC_KEY =
   '66992384a1963131434bd7ba1e1c58e1af4a42d781a284510aa9b4f56a1c89f3'
+
+function toHex(bytes: Uint8Array): string {
+  return base16.stringify(bytes).toLowerCase()
+}
 
 /** A send of 500000000 of the chain's coin. */
 function makeSpendInfo(pluginId: FetchCasePluginId): SendCase['spendInfo'] {
@@ -154,7 +164,7 @@ function makeSpendInfo(pluginId: FetchCasePluginId): SendCase['spendInfo'] {
 
 const hederaSend: SendCase = {
   decode({ signedTx }) {
-    const transaction = Transaction.fromBytes(Buffer.from(signedTx, 'base64'))
+    const transaction = Transaction.fromBytes(base64.parse(signedTx))
     if (!(transaction instanceof TransferTransaction)) {
       throw new Error('Not a transfer')
     }
@@ -201,11 +211,9 @@ const suiSend: SendCase = {
         ...TransferObjects
       })),
       gasData,
-      inputs: inputs.map(({ Pure }) =>
-        Buffer.from(Pure?.bytes ?? '', 'base64').toString('hex')
-      ),
+      inputs: inputs.map(({ Pure }) => toHex(base64.parse(Pure?.bytes ?? ''))),
       isSigned: await new Ed25519PublicKey(SUI_PUBLIC_KEY).verifyTransaction(
-        Buffer.from(bytes, 'base64'),
+        base64.parse(bytes),
         signature
       ),
       sender
@@ -229,6 +237,7 @@ const suiSend: SendCase = {
         }
       ],
       gasData: {
+        // The fee, and a margin of 1000 gas units at the price of 750:
         budget: '2497880',
         owner: SUI_ADDRESS,
         payment: [SUI_COIN],
@@ -252,7 +261,7 @@ const tezosSend: SendCase = {
     // The last 64 bytes are the signature:
     const operation = signedTx.slice(0, -128)
     const signature = b58Encode(
-      Buffer.from(signedTx.slice(-128), 'hex'),
+      base16.parse(signedTx.slice(-128)),
       PrefixV2.Ed25519Signature
     )
     const { branch, contents } = await localForger.parse(operation)
@@ -294,7 +303,9 @@ const tezosSend: SendCase = {
 const tonSend: SendCase = {
   decode({ signedTx }) {
     // The body of a v5r1 wallet's message, which ends with the signature:
-    const slice = Cell.fromBoc(Buffer.from(signedTx, 'base64'))[0].beginParse()
+    const slice = Cell.fromBoc(
+      Buffer.from(base64.parse(signedTx))
+    )[0].beginParse()
     const signedBits = slice.remainingBits - 512
     const payload = beginCell()
       .storeBits(slice.clone().loadBits(signedBits))
@@ -320,7 +331,7 @@ const tonSend: SendCase = {
       isSigned: signVerify(
         payload.hash(),
         signature,
-        Buffer.from(TON_PUBLIC_KEY, 'hex')
+        Buffer.from(base16.parse(TON_PUBLIC_KEY))
       ),
       opcode,
       otherActions,
@@ -372,19 +383,24 @@ const fetchFixtures: FetchFixture[] = [
     pluginId: 'filecoin',
     gained: { confirmations: 1 },
     receive: '781061',
+    // See the skipped test below:
+    reportsOldAsNew: true,
     resync: '780934',
     async sync(engine) {
       const filecoinEngine = engine as FilecoinEngine
       await filecoinEngine.checkBalance()
       await filecoinEngine.checkBlockHeight()
       // A scan does nothing while the one that `startEngine` began is running:
-      await waitUntil(() => !filecoinEngine.isScanning)
+      await waitUntil(
+        () => !filecoinEngine.isScanning,
+        'Filecoin has ended its scan'
+      )
       await filecoinEngine.checkTransactions()
     }
   },
   {
     pluginId: 'hedera',
-    // Hedera has no blocks:
+    // The engine gives every transaction a height of 1:
     received: { blockHeight: 1 },
     sent: { blockHeight: 1 },
     history: '779577',
@@ -417,12 +433,15 @@ const fetchFixtures: FetchFixture[] = [
     sent: { parentNetworkFee: '0' },
     history: '781013',
     resync: '780942',
-    async sync(engine) {
+    async sync(engine, server) {
       const stellarEngine = engine as StellarEngine
       await stellarEngine.queryFee()
       // This returns before its request ends:
       await stellarEngine.checkBlockchainInnerLoop()
-      await waitUntil(() => stellarEngine.walletLocalData.blockHeight > 0)
+      await waitUntil(
+        () => stellarEngine.walletLocalData.blockHeight === server.blockHeight,
+        "Stellar has the server's block height"
+      )
       await stellarEngine.checkAccountInnerLoop()
       await stellarEngine.checkTransactionsInnerLoop()
     }
@@ -494,21 +513,12 @@ const fetchFixtures: FetchFixture[] = [
   }
 ]
 
-/** Waits for work that an engine does without a promise to await. */
-async function waitUntil(isDone: () => boolean): Promise<void> {
-  const end = Date.now() + 5000
-  while (!isDone()) {
-    if (Date.now() > end) throw new Error('The engine did not finish its work')
-    await new Promise(resolve => setImmediate(resolve))
-  }
-}
-
 /**
  * A wallet that has received 30000000000 and sent 10000000000. `gain` adds
  * 2500000000 in the newest block.
  */
 function makeCoinScript(fixture: FetchFixture): FetchScript {
-  const { gained, outgoing = PAID_OUTGOING, pluginId } = fixture
+  const { gained, outgoing = PAID_OUTGOING, pluginId, receive } = fixture
   const { balance, balanceAfterGain, nativeAmount, networkFee } = outgoing
   const { walletAddress } = getFetchCaseAddresses(pluginId)
 
@@ -518,6 +528,7 @@ function makeCoinScript(fixture: FetchFixture): FetchScript {
     date: 1719000000,
     isSend: false,
     nativeAmount: '30000000000',
+    // Most of these engines give the sender's fee for a receive:
     networkFee: '10000',
     ourReceiveAddresses: [walletAddress],
     txid: TXID_IN,
@@ -537,22 +548,24 @@ function makeCoinScript(fixture: FetchFixture): FetchScript {
 
   return {
     balance,
-    balanceAfterGain,
     expected: [
       { balance, tokenId: null, transactions: [outgoingTx, incomingTx] }
     ],
-    expectedGain: {
-      balance: balanceAfterGain,
-      tokenId: null,
-      transaction: {
-        ...incomingTx,
-        blockHeight: 3500005,
-        date: 1720000005,
-        nativeAmount: '2500000000',
-        txid: TXID_GAIN,
-        ...gained
-      }
-    },
+    expectedGain:
+      receive == null
+        ? undefined
+        : {
+            balance: balanceAfterGain,
+            tokenId: null,
+            transaction: {
+              ...incomingTx,
+              blockHeight: 3500005,
+              date: 1720000005,
+              nativeAmount: '2500000000',
+              txid: TXID_GAIN,
+              ...gained
+            }
+          },
     transfers: [received, { ...sent, fee: networkFee }]
   }
 }
@@ -570,6 +583,7 @@ function makeSolanaTokenScript(): FetchScript {
     date: 1719000000,
     isSend: false,
     nativeAmount: '30000000000',
+    // The engine gives the sender's fee for a receive:
     networkFee: '10000',
     ourReceiveAddresses: [walletAddress],
     txid: TXID_IN
@@ -580,6 +594,8 @@ function makeSolanaTokenScript(): FetchScript {
     date: 1719000010,
     isSend: true,
     nativeAmount: '-10000',
+    // The engine gives the fee of a token send only in the token's own
+    // transaction, as its `parentNetworkFee`:
     networkFee: '0',
     ourReceiveAddresses: [],
     txid: TXID_OUT
@@ -587,7 +603,6 @@ function makeSolanaTokenScript(): FetchScript {
 
   return {
     balance: '29999990000',
-    balanceAfterGain: '32499990000',
     expected: [
       {
         balance: '29999990000',
@@ -614,17 +629,6 @@ function makeSolanaTokenScript(): FetchScript {
         ]
       }
     ],
-    expectedGain: {
-      balance: '32499990000',
-      tokenId: null,
-      transaction: {
-        ...incomingTx,
-        blockHeight: 3500005,
-        date: 1720000005,
-        nativeAmount: '2500000000',
-        txid: TXID_GAIN
-      }
-    },
     tokenBalance: '15000000',
     transfers: [
       received,
@@ -645,12 +649,13 @@ function makeFetchDriver(
   fixture: FetchFixture,
   script: FetchScript = makeCoinScript(fixture)
 ): ChainDriver<FetchSession> {
-  const { pluginId } = fixture
-  const { balance, tokenBalance, transfers } = script
+  const { pluginId, reportsOldAsNew } = fixture
+  const { balance, expected, expectedGain, tokenBalance, transfers } = script
 
   return {
-    expected: script.expected,
-    expectedGain: script.expectedGain,
+    expected,
+    expectedGain,
+    reportsOldAsNew,
 
     async make(callbacks) {
       const server = makeFetchCaseServer(pluginId, {
@@ -662,27 +667,33 @@ function makeFetchDriver(
       const { engine, privateKeys } = await makeFixtureEngine(pluginId, {
         callbacks,
         enabledTokenIds: tokenBalance == null ? [] : [SOLANA_TOKEN_ID],
-        fetch: server.fetch
+        // `holdRequests` can replace this later:
+        fetch: async (uri, opts) => await server.fetch(uri, opts)
       })
 
       return {
         engine: engine as CurrencyEngine<any, any, any>,
         privateKeys,
+        requests: server.requests,
         server,
-        unexpectedRequests: server.unexpectedRequests,
+
+        beforeResync() {
+          server.isResyncing = pluginId === 'hedera'
+        },
 
         async close() {
           await engine.killEngine()
         },
 
         gain() {
-          server.balance = script.balanceAfterGain
+          if (expectedGain == null) throw new Error('No expected gain')
+          server.balance = expectedGain.balance
           server.blockHeight = 3500005
           server.transfers = [...transfers, gain]
         },
 
         async sync() {
-          await fixture.sync(engine)
+          await fixture.sync(engine, server)
         }
       }
     }
@@ -738,6 +749,13 @@ describe('Fetch engines', function () {
     )
   })
 
+  // https://github.com/EdgeApp/edge-currency-accountbased/issues/1194
+  it.skip('filecoin does not report its old transactions as new', async function () {
+    await checkHistory(
+      makeFetchDriver({ ...findFixture('filecoin'), reportsOldAsNew: false })
+    )
+  })
+
   // https://github.com/EdgeApp/edge-currency-accountbased/issues/1188
   it.skip('solana counts the fee of a send once', async function () {
     await checkHistory(
@@ -760,13 +778,44 @@ describe('Fetch engines', function () {
     const { session } = await openSession(
       makeFetchDriver(findFixture('hedera'))
     )
-    const { engine, sync } = session
+    const { beforeResync, engine } = session
     await engine.startEngine()
-    await sync()
+    await runPass(session)
 
+    beforeResync?.()
     await engine.resyncBlockchain()
     await new Promise(resolve => setTimeout(resolve, 200))
     assert.equal(engine.getBalance({ tokenId: null }), PAID_OUTGOING.balance)
+  })
+
+  // https://github.com/EdgeApp/edge-currency-accountbased/issues/1196
+  it.skip('hedera rebuilds its history on a resync during a history pass', async function () {
+    const driver = makeFetchDriver(findFixture('hedera'))
+    const { session } = await openSession(driver)
+    const { beforeResync, engine, server } = session
+
+    // The first pass has every transaction, and asks for the time after them:
+    const pass = holdRequests(server, uri => {
+      const [, after] = uri.match(/timestamp=gt:(\d+)/) ?? []
+      return after != null && Number(after) > sent.date
+    })
+    await engine.startEngine()
+    await waitUntil(pass.isHolding, 'Hedera has asked for later transactions')
+
+    // It ends after the wipe, and before the engine has found its account:
+    const lookup = holdRequests(server, uri => uri.includes('/accounts?'))
+    beforeResync?.()
+    await engine.resyncBlockchain()
+    pass.release()
+    await waitForRequests(session)
+    lookup.release()
+
+    await runPass(session)
+    const transactions = await engine.getTransactions({ tokenId: null })
+    assert.deepEqual(
+      transactions.map(({ txid }) => txid),
+      [TXID_OUT, TXID_IN]
+    )
   })
 
   // https://github.com/EdgeApp/edge-currency-accountbased/issues/1191
@@ -779,15 +828,15 @@ describe('Fetch engines', function () {
         transfers: [received]
       })
     )
-    const { engine, server, sync } = session
+    const { engine, server } = session
     await engine.startEngine()
-    await sync()
+    await runPass(session)
 
     server.balance = script.balance
     server.transfers = script.transfers
-    await sync()
+    await runPass(session)
     await engine.resyncBlockchain()
-    await sync()
+    await runPass(session)
     assert.equal(engine.getBalance({ tokenId: null }), '19999990000')
   })
 
