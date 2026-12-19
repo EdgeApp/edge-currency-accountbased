@@ -61,8 +61,6 @@ const OPTIMISM_L1_FEE = 100
 /** The gas that Arbitrum adds to a transaction for its L1 data. */
 const ARBITRUM_L1_GAS = 700
 
-const ETHERSCAN_PAGE_LIMIT = 50
-
 const balanceChecker = new ethers.utils.Interface(ETH_BAL_CHECKER_ABI)
 const nodeInterface = new ethers.utils.Interface(NODE_INTERFACE_ABI)
 
@@ -83,11 +81,13 @@ export function makeFakeEvmServer(chainId: number): FakeEvmServer {
 
     async fetch(uri, opts) {
       const { body, method } = opts ?? {}
-      const request = `${uri} ${String(body ?? '')}`
-      return await answerRequest(server.requests, request, () =>
-        method === 'POST' && typeof body === 'string'
-          ? answerPost(body)
-          : answerGet(new URL(uri))
+      return await answerRequest(
+        server.requests,
+        `${uri} ${String(body ?? '')}`,
+        () =>
+          method === 'POST' && typeof body === 'string'
+            ? answerPost(body)
+            : answerGet(new URL(uri))
       )
     },
 
@@ -241,7 +241,7 @@ export function makeFakeEvmServer(chainId: number): FakeEvmServer {
     }
 
     const startBlock = Number(query.get('startblock'))
-    const offset = Number(query.get('offset') ?? ETHERSCAN_PAGE_LIMIT)
+    const offset = Number(query.get('offset'))
     const start = (Number(query.get('page')) - 1) * offset
     const result = rows
       .filter(({ blockNumber }) => blockNumber >= startBlock)

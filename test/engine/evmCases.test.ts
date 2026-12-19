@@ -27,8 +27,10 @@ import {
   checkResync,
   checkSend,
   closeSessions,
+  closeSessionsAfterTest,
   ExpectedAsset,
   ExpectedTransaction,
+  killAndWait,
   openSession,
   runPass,
   SendCase
@@ -45,15 +47,21 @@ const TXID_TOKEN_IN = `0x${'4'.repeat(64)}`
  * writes the live fees that they fetch into it.
  */
 const shippedFees = new Map<string, EthereumFees>()
+const shippedFeeErrors = new Map<string, unknown>()
 
 // Mocha runs a hook outside of `describe` before the tests of all files, so
-// that no engine has written live fees yet:
+// that no engine has written live fees yet. It must not throw, since that would
+// end the whole run, so `make` throws the error of its own chain:
 before(async function () {
   this.timeout(30000)
   for (const { pluginId } of evmFixtures) {
-    const { engine } = await makeFixtureEngine(pluginId)
-    const { networkFees } = (engine as EthereumEngine).networkInfo
-    shippedFees.set(pluginId, structuredClone(networkFees))
+    try {
+      const { engine } = await makeFixtureEngine(pluginId)
+      const { networkFees } = (engine as EthereumEngine).networkInfo
+      shippedFees.set(pluginId, structuredClone(networkFees))
+    } catch (error) {
+      shippedFeeErrors.set(pluginId, error)
+    }
   }
 })
 
@@ -66,7 +74,8 @@ interface EvmSession extends ChainSession {
 /**
  * A wallet that has received 3 coins. It has also sent 1 coin or, if the
  * fixture is for a token, received 25 tokens and sent 10. `gain` adds 0.25 coins
- * or 1.5 tokens.
+ * or 1.5 tokens. Its balance of 5 coins is not the sum of these transfers: the
+ * server gives the balance on its own, and the engine does not compare them.
  */
 function makeEvmDriver(
   fixture: EvmFixture,
@@ -237,7 +246,10 @@ function makeEvmDriver(
       })
       const engine = fixtureEngine.engine as EthereumEngine
       const networkFees = shippedFees.get(pluginId)
-      if (networkFees == null) throw new Error(`No fees for ${pluginId}`)
+      if (networkFees == null) {
+        const reason = String(shippedFeeErrors.get(pluginId))
+        throw new Error(`No default fees for ${pluginId}: ${reason}`)
+      }
       engine.networkInfo = {
         ...engine.networkInfo,
         networkFees: structuredClone(networkFees)
@@ -253,7 +265,7 @@ function makeEvmDriver(
 
         async close() {
           try {
-            await engine.killEngine()
+            await killAndWait(engine, server.requests)
           } finally {
             restoreEthers()
           }
@@ -376,7 +388,7 @@ function findFixture(pluginId: string): EvmFixture {
 
 describe('EVM engines', function () {
   this.timeout(30000)
-  afterEach(closeSessions)
+  afterEach(closeSessionsAfterTest)
 
   for (const fixture of evmFixtures) {
     const { history, pluginId, receive, resync, send, token } = fixture

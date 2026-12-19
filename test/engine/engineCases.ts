@@ -1,11 +1,13 @@
 import { assert } from 'chai'
 import {
+  EdgeCurrencyEngine,
   EdgeCurrencyEngineCallbacks,
   EdgeSpendInfo,
   EdgeTokenId,
   EdgeTransaction,
   JsonObject
 } from 'edge-core-js/types'
+import { Context } from 'mocha'
 
 import { CurrencyEngine } from '../../src/common/CurrencyEngine'
 import { fakeEngineCallbacks } from '../fake/fakeEngineCallbacks'
@@ -130,7 +132,7 @@ const openSessions: ChainSession[] = []
 
 /**
  * Closes every session a test opened, newest first, so that each one restores
- * what it replaced. Call it from `afterEach`.
+ * what it replaced.
  */
 export async function closeSessions(): Promise<void> {
   const errors: unknown[] = []
@@ -139,6 +141,35 @@ export async function closeSessions(): Promise<void> {
     await session.close().catch(error => errors.push(error))
   }
   if (errors.length > 0) throw errors[0]
+}
+
+/**
+ * The `afterEach` hook of every engine test. Mocha skips the rest of a
+ * `describe` block if its hook throws, so this does not add an error to a test
+ * that has already failed.
+ */
+export async function closeSessionsAfterTest(this: Context): Promise<void> {
+  try {
+    await closeSessions()
+  } catch (error) {
+    if (this.currentTest?.state !== 'failed') throw error
+  }
+}
+
+/**
+ * Kills an engine, then waits until it sends no more requests, because
+ * `killEngine` does not end a pass that is running. Use it in a `close` that
+ * restores something global, so that the pass cannot reach a live server.
+ */
+export async function killAndWait(
+  engine: EdgeCurrencyEngine,
+  requests: FakeRequests
+): Promise<void> {
+  try {
+    await engine.killEngine()
+  } finally {
+    await waitForRequests({ requests })
+  }
 }
 
 /** Waits for work that an engine does without a promise to await. */
@@ -158,7 +189,8 @@ export async function waitUntil(
 /**
  * Runs `sync` or another pass. Starting an engine or a resync also begins
  * passes of the engine's own, which this waits for, so that none of them is
- * still running when the test changes something.
+ * still running when the test changes something. The fakes of the native SDKs
+ * do not count their calls, so there `pass` itself has to wait for everything.
  */
 export async function runPass(
   session: ChainSession,
@@ -228,6 +260,7 @@ export async function checkResync(driver: ChainDriver): Promise<void> {
   assert.deepEqual(session.sdkCalls, driver.expectedRescan)
   assert.deepEqual(await readAssets(session, driver), driver.expected)
   assert.equal(reports.syncRatios.pop(), 1)
+  checkReported(reports, driver)
   checkNothingNew(reports)
 }
 
@@ -305,7 +338,26 @@ async function syncAndCheck(
   await runPass(session)
   assert.deepEqual(await readAssets(session, driver), driver.expected)
   assert.equal(reports.syncRatios[reports.syncRatios.length - 1], 1)
+  checkReported(reports, driver)
   if (driver.reportsOldAsNew !== true) checkNothingNew(reports)
+}
+
+/**
+ * The core reads an asset's history once and then relies on the reports, so the
+ * last report of each transaction has to be right.
+ */
+function checkReported(reports: EngineReports, driver: ChainDriver): void {
+  for (const { tokenId, transactions } of driver.expected) {
+    const lastReports = new Map(
+      reports.transactions
+        .filter(report => report.tokenId === tokenId)
+        .map(({ transaction }) => [transaction.txid, transaction])
+    )
+    assert.deepEqual(
+      transactions.map(({ txid }) => lastReports.get(txid)),
+      transactions
+    )
+  }
 }
 
 /** The app announces a transaction that is new, so an old one must not be. */
@@ -409,7 +461,7 @@ async function checkRequests<T>(
 /** Waits until the engine sends no more requests. */
 export async function waitForRequests({
   requests
-}: ChainSession): Promise<void> {
+}: Pick<ChainSession, 'requests'>): Promise<void> {
   let idleTurns = 0
   await waitUntil(() => {
     idleTurns = requests.open === 0 ? idleTurns + 1 : 0

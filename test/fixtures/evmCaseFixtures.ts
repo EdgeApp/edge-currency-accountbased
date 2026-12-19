@@ -107,6 +107,7 @@ export const evmFixtures: EvmFixture[] = [
       caseId: '780168',
       // Arbitrum adds 700 gas for the L1 data:
       gasLimit: '21700',
+      // As for `TYPE_2_SEND`, where the least priority fee is 0.1 gwei:
       gasPrice: '1350000000',
       // Wrong, as for the token: the fee leaves out those 700 gas.
       // `evmCases.test.ts` has a skipped test.
@@ -121,6 +122,7 @@ export const evmFixtures: EvmFixture[] = [
         caseId: '780169',
         // With the same 700 gas:
         gasLimit: '100700',
+        // As for the coin:
         gasPrice: '1350000000',
         nativeAmount: '-2500000',
         networkFee: '135000000000000',
@@ -205,6 +207,8 @@ export const evmFixtures: EvmFixture[] = [
     resync: '780935',
     send: {
       caseId: '780177',
+      // The chain has no `baseFeeMultiplier`, so the gas limit and the price are
+      // the defaults of `filecoinfevmInfo.ts`:
       gasLimit: '7569963',
       gasPrice: '3000000001',
       nativeAmount: '-72709889007569963',
@@ -259,6 +263,8 @@ export const evmFixtures: EvmFixture[] = [
     send: {
       caseId: '780095',
       gasLimit: '21000',
+      // The chain has no `baseFeeMultiplier`, so this is the default of
+      // `polygonInfo.ts`:
       gasPrice: '36000000000',
       nativeAmount: '-50756000000000000',
       networkFee: '756000000000000',

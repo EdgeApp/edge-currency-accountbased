@@ -4,7 +4,7 @@ import { EdgeFetchFunction } from 'edge-core-js/types'
 export interface FakeRequests {
   /** How many have no reply yet. */
   open: number
-  /** Every request that the server has no answer for. */
+  /** Every request that the server has no answer for, with the reason. */
   unexpected: string[]
 }
 
@@ -14,7 +14,8 @@ export function makeFakeRequests(): FakeRequests {
 
 /**
  * Counts a request as open until `answer` ends. If `answer` throws, this
- * records the request, since an engine can swallow the error.
+ * records the request and the error, since an engine can swallow the error. The
+ * error can also come from a bug in the script, so the record has its stack.
  */
 export async function trackRequest<T>(
   requests: FakeRequests,
@@ -25,7 +26,8 @@ export async function trackRequest<T>(
   try {
     return await answer()
   } catch (error) {
-    requests.unexpected.push(request)
+    const reason = error instanceof Error ? error.stack : String(error)
+    requests.unexpected.push(`${request}: ${reason}`)
     throw new Error(
       `The fake server has no answer for ${request}: ${String(error)}`
     )
