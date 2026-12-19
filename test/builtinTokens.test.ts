@@ -5,6 +5,8 @@ import { describe, it } from 'mocha'
 import { makeMetaTokens } from '../src/common/tokenHelpers'
 import plugins from '../src/index'
 import { fakeLog } from './fake/fakeLog'
+import { makeOfflinePluginOptions } from './fake/offlinePluginOptions'
+import { builtinTokensFixtures } from './fixtures/builtinTokensFixtures'
 
 const fakeIo = makeFakeIo()
 const fakePluginOptions: EdgeCorePluginOptions = {
@@ -62,6 +64,42 @@ describe('builtinTokens', function () {
       )
 
       expect(actual).deep.equals(expected)
+    })
+  }
+})
+
+describe('builtinTokens of each chain', function () {
+  this.timeout(30000)
+
+  const offlinePluginOptions = makeOfflinePluginOptions()
+
+  for (const fixture of builtinTokensFixtures) {
+    const { caseId, match, pluginId, skip = false, tokens } = fixture
+    const codes = tokens.map(([, currencyCode]) => currencyCode).join(', ')
+    const title =
+      tokens.length === 0
+        ? 'has no builtin tokens'
+        : match === 'exact'
+        ? `has exactly the builtin tokens ${codes}`
+        : `has the builtin tokens ${codes}`
+
+    const test = skip ? it.skip : it
+    test(`#${caseId} ${pluginId} ${title}`, async function () {
+      const plugin = plugins[pluginId](offlinePluginOptions)
+      if (plugin.getBuiltinTokens == null) {
+        throw new Error(`${pluginId} does not support tokens`)
+      }
+      const builtinTokens = await plugin.getBuiltinTokens()
+
+      const tokenIds =
+        match === 'exact'
+          ? Object.keys(builtinTokens)
+          : tokens.map(([tokenId]) => tokenId)
+      const actual = tokenIds.map(tokenId => [
+        tokenId,
+        builtinTokens[tokenId]?.currencyCode
+      ])
+      expect(actual).to.have.deep.members(tokens)
     })
   }
 })

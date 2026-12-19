@@ -2,8 +2,7 @@ import { assert } from 'chai'
 import {
   EdgeCurrencyInfo,
   EdgeFetchFunction,
-  EdgeLog,
-  EdgeTransaction
+  EdgeLog
 } from 'edge-core-js/types'
 import { createServer } from 'http'
 import { describe, it } from 'mocha'
@@ -18,31 +17,13 @@ import {
 import { callEthFeeHistory } from '../../../src/ethereum/feeAlgorithms/ethFeeHistory'
 import { fetchFeesFromRpc } from '../../../src/ethereum/fees/feeProviders'
 import { RpcAdapter } from '../../../src/ethereum/networkAdapters/RpcAdapter'
+import { fakeEthereumTransaction } from '../../fake/fakeEthereumTransaction'
 
 type EngineFetch = EthereumEngine['engineFetch']
 
 const SECRET = 'SECRET-KEY-VALUE'
 const TEMPLATE = 'https://rpc.test/v2/{{alchemyApiKey}}'
 const KEYED_URL = `https://rpc.test/v2/${SECRET}`
-
-const TXID =
-  '0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789'
-
-const TX: EdgeTransaction = {
-  blockHeight: 0,
-  currencyCode: 'ETH',
-  date: 1,
-  isSend: true,
-  memos: [],
-  nativeAmount: '-1000',
-  networkFee: '21000',
-  networkFees: [],
-  ourReceiveAddresses: [],
-  signedTx: '0x02f8',
-  tokenId: null,
-  txid: TXID,
-  walletId: 'test-wallet'
-}
 
 describe('RpcAdapter keyed servers', function () {
   it('names the host, never the key, when a broadcast fails', async function () {
@@ -55,7 +36,7 @@ describe('RpcAdapter keyed servers', function () {
     )
     const network = makeNetwork(engine, TEMPLATE)
 
-    const error = await network.broadcastTx(TX).then(
+    const error = await network.broadcastTx(fakeEthereumTransaction).then(
       () => assert.fail('broadcast should fail'),
       (error: unknown) => error
     )
@@ -69,11 +50,11 @@ describe('RpcAdapter keyed servers', function () {
 
   it('names the host, never the key, when a broadcast succeeds', async function () {
     const { engine, lines } = makeEngine(async () =>
-      reply({ id: 1, jsonrpc: '2.0', result: TXID })
+      reply({ id: 1, jsonrpc: '2.0', result: fakeEthereumTransaction.txid })
     )
     const network = makeNetwork(engine, TEMPLATE)
 
-    await network.broadcastTx(TX)
+    await network.broadcastTx(fakeEthereumTransaction)
 
     assert.isTrue(
       lines.some(line => line.startsWith('SUCCESS rpc.test\n')),
