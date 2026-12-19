@@ -4,18 +4,18 @@ import { afterEach, describe, it } from 'mocha'
 import { CurrencyEngine } from '../../src/common/CurrencyEngine'
 import { fakeNativeAddresses } from '../fake/fakeNativeIo'
 import {
-  connectFakeMonero,
-  connectFakePiratechain,
-  connectFakeZano,
-  connectFakeZcash,
   FAKE_SEND_TXID,
-  FakeNativeSync,
   FakeNativeTransfer,
-  FakeNativeWallet,
   makeFakeMoneroFetch,
   makeFakeNativeWallet
 } from '../fake/fakeNativeSync'
-import { FixtureEngine, makeFixtureEngine } from '../fake/makeFixtureEngine'
+import { makeFixtureEngine } from '../fake/makeFixtureEngine'
+import {
+  NativeFixture,
+  nativeFixtures,
+  piratechainFixture,
+  zanoFixture
+} from '../fixtures/nativeCaseFixtures'
 import {
   ChainDriver,
   checkHistory,
@@ -28,76 +28,6 @@ import {
 
 // The native SDKs are fakes, so these tests prove what the plugin makes of an
 // SDK's answers and what it asks for, not the scanning or the signing.
-
-interface NativeFixture {
-  connect: (
-    wallet: FakeNativeWallet,
-    fixtureEngine: FixtureEngine
-  ) => FakeNativeSync
-  /** The SDK calls that rebuild the wallet. */
-  expectedRescan: string[]
-  /** The fee that the engine shows for a transaction it received. */
-  incomingFee: string
-  /** Empty on a chain whose SDK does not name the address. */
-  ourReceiveAddresses: string[]
-  pluginId: 'monero' | 'piratechain' | 'zano' | 'zcash'
-
-  // TestRail case ids:
-  history: string
-  receive: string
-  resync: string
-}
-
-const piratechainFixture: NativeFixture = {
-  pluginId: 'piratechain',
-  connect: connectFakePiratechain,
-  // The wallet's birthday:
-  expectedRescan: ['rescan from 3000000'],
-  incomingFee: '10000',
-  ourReceiveAddresses: [],
-  history: '780999',
-  receive: '780998',
-  resync: '780940'
-}
-
-const zanoFixture: NativeFixture = {
-  pluginId: 'zano',
-  connect: connectFakeZano,
-  // With its file gone, the SDK restores the wallet from the seed:
-  expectedRescan: ['close', 'deleteWallet', 'restore'],
-  incomingFee: '0',
-  ourReceiveAddresses: [fakeNativeAddresses.zano],
-  history: '780128',
-  receive: '780233',
-  resync: '780947'
-}
-
-const nativeFixtures: NativeFixture[] = [
-  {
-    pluginId: 'monero',
-    connect: connectFakeMonero,
-    // The wallet's birthday:
-    expectedRescan: ['closeWallet', 'deleteWallet', 'openWallet from 3000000'],
-    incomingFee: '10000',
-    ourReceiveAddresses: [fakeNativeAddresses.monero],
-    history: '781111',
-    receive: '781110',
-    resync: '780152'
-  },
-  piratechainFixture,
-  zanoFixture,
-  {
-    pluginId: 'zcash',
-    connect: connectFakeZcash,
-    expectedRescan: ['rescan'],
-    // The SDK gives no fee, so the engine fills in its default:
-    incomingFee: '10000',
-    ourReceiveAddresses: [],
-    history: '781118',
-    receive: '781117',
-    resync: '780948'
-  }
-]
 
 const TXID_IN = '1'.repeat(64)
 const TXID_OUT = '2'.repeat(64)
