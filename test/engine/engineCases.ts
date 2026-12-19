@@ -9,6 +9,7 @@ import {
 
 import { CurrencyEngine } from '../../src/common/CurrencyEngine'
 import { fakeEngineCallbacks } from '../fake/fakeEngineCallbacks'
+import { FakeRequests } from '../fake/fakeRequests'
 
 // Engine tests that are the same for every chain. Each chain's test file
 // supplies a `ChainDriver`, which scripts the chain's servers.
@@ -57,6 +58,11 @@ export interface SendCase {
 
 /** One engine and its scripted server, which a single test uses. */
 export interface ChainSession {
+  /**
+   * Tells the server that a resync comes next, if the engine then sends a
+   * request that is unexpected at any other time.
+   */
+  beforeResync?: () => void
   /** Kills the engine, and restores whatever `make` replaced. */
   close: () => Promise<void>
   engine: CurrencyEngine<any, any, any>
@@ -65,21 +71,23 @@ export interface ChainSession {
   privateKeys: JsonObject
   /** The pass that finds a gain, if that is not `sync`. */
   push?: () => Promise<void>
+  requests: FakeRequests
   /** Runs one full pass, and ends when the engine has all of its results. */
   sync: () => Promise<void>
-  /** Every request that the script has no answer for. */
-  unexpectedRequests: string[]
 }
 
 export interface ChainDriver<Session extends ChainSession = ChainSession> {
   /** What the engine holds after its first sync. */
   expected: ExpectedAsset[]
-  expectedGain: ExpectedGain
+  /** Missing on a chain that has no receive case. */
+  expectedGain?: ExpectedGain
   /**
    * Builds an engine that is not started, and a server that already has the
    * expected transactions and balances.
    */
   make: (callbacks: EdgeCurrencyEngineCallbacks) => Promise<Session>
+  /** True if a first sync wrongly reports old transactions as new. */
+  reportsOldAsNew?: boolean
 }
 
 /** What an engine reported to the core. */
@@ -96,6 +104,12 @@ interface EngineReports {
 const FALSE_BALANCE = '1'
 const FALSE_TXID = `0x${'f'.repeat(64)}`
 
+/**
+ * How many turns of the event loop an engine may take between a reply and its
+ * next request.
+ */
+const IDLE_TURNS = 10
+
 const openSessions: ChainSession[] = []
 
 /**
@@ -103,34 +117,71 @@ const openSessions: ChainSession[] = []
  * what it replaced. Call it from `afterEach`.
  */
 export async function closeSessions(): Promise<void> {
-  for (const session of openSessions.splice(0).reverse()) await session.close()
+  const errors: unknown[] = []
+  for (const session of openSessions.splice(0).reverse()) {
+    // One that fails must not keep the others open:
+    await session.close().catch(error => errors.push(error))
+  }
+  if (errors.length > 0) throw errors[0]
+}
+
+/** Waits for work that an engine does without a promise to await. */
+export async function waitUntil(
+  isDone: () => boolean,
+  description: string
+): Promise<void> {
+  const end = Date.now() + 5000
+  while (!isDone()) {
+    if (Date.now() > end) {
+      throw new Error(`Gave up waiting until ${description}`)
+    }
+    await new Promise(resolve => setImmediate(resolve))
+  }
+}
+
+/**
+ * Runs `sync` or another pass. Starting an engine or a resync also begins
+ * passes of the engine's own, which this waits for, so that none of them is
+ * still running when the test changes something.
+ */
+export async function runPass(
+  session: ChainSession,
+  pass: () => Promise<void> = session.sync
+): Promise<void> {
+  await checkRequests(session, async () => {
+    await waitForRequests(session)
+    await pass()
+    await waitForRequests(session)
+  })
 }
 
 /** The first sync lists the expected transactions and balances. */
 export async function checkHistory(driver: ChainDriver): Promise<void> {
   const { reports, session } = await openSession(driver)
   await syncAndCheck(session, driver, reports)
-  assertNoUnexpectedRequests(session)
 }
 
 /** A new transaction is reported once, and nothing else is reported again. */
 export async function checkReceive(driver: ChainDriver): Promise<void> {
+  if (driver.expectedGain == null) throw new Error('No expected gain')
   const { balance, tokenId, transaction } = driver.expectedGain
   const { reports, session } = await openSession(driver)
   await syncAndCheck(session, driver, reports)
 
   clearReports(reports)
   session.gain()
-  await (session.push ?? session.sync)()
+  await runPass(session, session.push)
 
-  assert.deepEqual(
-    reports.transactions,
+  const expectedReports =
     transaction == null ? [] : [{ isNew: true, tokenId, transaction }]
-  )
+  assert.deepEqual(reports.transactions, expectedReports)
   const balances = reports.balances.filter(row => row.tokenId === tokenId)
   assert.deepEqual(balances.pop(), { balance, tokenId })
   assert.equal(session.engine.getBalance({ tokenId }), balance)
-  assertNoUnexpectedRequests(session)
+
+  // The next pass finds the same transactions:
+  await runPass(session, session.push)
+  assert.deepEqual(reports.transactions, expectedReports)
 }
 
 /** A resync drops what the server does not have and brings back the rest. */
@@ -153,11 +204,13 @@ export async function checkResync(driver: ChainDriver): Promise<void> {
   }
 
   clearReports(reports)
+  session.beforeResync?.()
   await engine.resyncBlockchain()
-  await session.sync()
+  assert.isTrue(engine.engineOn)
+  await runPass(session)
   assert.deepEqual(await readAssets(session, driver), driver.expected)
   assert.equal(reports.syncRatios.pop(), 1)
-  assertNoUnexpectedRequests(session)
+  checkNothingNew(reports)
 }
 
 /** A spend is built and signed with the right contents. It is not broadcast. */
@@ -170,13 +223,17 @@ export async function checkSend(
   const { engine, privateKeys } = session
   await syncAndCheck(session, driver, reports)
 
-  const unsigned = await engine.makeSpend(spendInfo)
-  const signed = await engine.signTx(unsigned, privateKeys)
+  const signed = await checkRequests(session, async () => {
+    const unsigned = await engine.makeSpend(spendInfo)
+    return await engine.signTx(unsigned, privateKeys)
+  })
   assert.equal(signed.nativeAmount, expected.nativeAmount)
   assert.equal(signed.networkFee, expected.networkFee)
   assert.equal(signed.parentNetworkFee, expected.parentNetworkFee)
-  assert.deepEqual(await decode(signed), expected.signed)
-  assertNoUnexpectedRequests(session)
+  const decoded = await checkRequests(session, async () =>
+    decode(signed)
+  )
+  assert.deepEqual(decoded, expected.signed)
 }
 
 /** Opens a session that `closeSessions` closes. */
@@ -217,9 +274,18 @@ async function syncAndCheck(
   reports: EngineReports
 ): Promise<void> {
   await session.engine.startEngine()
-  await session.sync()
+  await runPass(session)
   assert.deepEqual(await readAssets(session, driver), driver.expected)
   assert.equal(reports.syncRatios[reports.syncRatios.length - 1], 1)
+  if (driver.reportsOldAsNew !== true) checkNothingNew(reports)
+}
+
+/** The app announces a transaction that is new, so an old one must not be. */
+function checkNothingNew(reports: EngineReports): void {
+  const announced = reports.transactions.filter(
+    ({ isNew, transaction }) => isNew && transaction.txid !== FALSE_TXID
+  )
+  assert.deepEqual(announced, [])
 }
 
 async function readAssets(
@@ -271,9 +337,11 @@ function makeFalseTransaction(
   engine: CurrencyEngine<any, any, any>,
   tokenId: EdgeTokenId
 ): EdgeTransaction {
+  const currencyCode = engine.getCurrencyCode(tokenId)
+  if (currencyCode == null) throw new Error(`Unknown tokenId ${tokenId}`)
   return {
     blockHeight: 1,
-    currencyCode: engine.getCurrencyCode(tokenId) ?? '',
+    currencyCode,
     date: 1,
     isSend: false,
     memos: [],
@@ -294,7 +362,29 @@ function clearReports(reports: EngineReports): void {
   reports.transactions = []
 }
 
-/** An engine can swallow a failed request, so the script's record decides. */
-function assertNoUnexpectedRequests(session: ChainSession): void {
-  assert.deepEqual(session.unexpectedRequests, [])
+/**
+ * Runs a part of a test, then fails if the server had no answer for a request.
+ * The engine can swallow that error or turn it into another one, so the
+ * server's record replaces any other failure.
+ */
+async function checkRequests<T>(
+  session: ChainSession,
+  run: () => Promise<T>
+): Promise<T> {
+  try {
+    return await run()
+  } finally {
+    assert.deepEqual(session.requests.unexpected, [])
+  }
+}
+
+/** Waits until the engine sends no more requests. */
+export async function waitForRequests({
+  requests
+}: ChainSession): Promise<void> {
+  let idleTurns = 0
+  await waitUntil(() => {
+    idleTurns = requests.open === 0 ? idleTurns + 1 : 0
+    return idleTurns > IDLE_TURNS
+  }, 'the engine has a reply to every request')
 }

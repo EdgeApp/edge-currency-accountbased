@@ -1880,6 +1880,15 @@ export const addressFixtures: AddressFixture[] = [
   }
 ]
 
+/** The receive address of one chain's wallet, from `addressFixtures`. */
+export function getFixtureAddress(
+  pluginId: AddressFixture['pluginId']
+): string {
+  const fixture = addressFixtures.find(row => row.pluginId === pluginId)
+  if (fixture == null) throw new Error(`No address fixture for ${pluginId}`)
+  return fixture.address
+}
+
 /** An Ethereum address, which Zano and Polkadot must reject. */
 export const ethereumRecipient = '0xCc17229B3f6D1D361a53551a76714922C6323113'
 
