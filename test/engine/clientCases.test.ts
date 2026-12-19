@@ -24,7 +24,7 @@ import {
   killAndWait,
   openSession,
   runPass,
-  waitForRequests
+  waitUntil
 } from './engineCases'
 
 /** An engine with its server, which the announcement test delays. */
@@ -201,8 +201,12 @@ describe('Client library engines', function () {
       body.includes('"Transfers"')
     )
     await engine.startEngine()
-    await waitForRequests(session)
-    assert.isTrue(history.isHolding())
+    await waitUntil(
+      () =>
+        history.isHolding() &&
+        engine.getBalance({ tokenId: null }) === '1999999999990000',
+      'Liberland has its balance and has asked for its history'
+    )
     history.release()
     await runPass(session)
     assert.deepEqual(

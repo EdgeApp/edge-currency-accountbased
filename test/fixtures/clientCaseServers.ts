@@ -618,9 +618,10 @@ const ripple: FakeChain = {
     const rippleTools = tools as RippleTools
 
     rippleTools.connectApi = async walletId => {
-      // This one is never connected:
+      // This one is never connected. All of its methods send their requests
+      // through `connection`:
       const client = new Client('wss://fake')
-      Object.assign(client, {
+      Object.assign(client.connection, {
         async request(request: { command: string }) {
           const result = await answerRequest(
             server.requests,
@@ -656,6 +657,8 @@ function answerRipple(
   switch (request.command) {
     case 'account_info':
       return { account_data: { Balance: balance, Sequence: 7 } }
+    case 'account_lines':
+      return { lines: [] }
     case 'account_tx': {
       if (request.forward !== true) return
       const rows = makeRippleTransactions(transfers)
