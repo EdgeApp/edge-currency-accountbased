@@ -76,6 +76,12 @@ export type FetchCasePluginId = keyof typeof chains
 interface FakeChain {
   /** Returns nothing for a request that it does not know. */
   answer: (server: FetchCaseServer, url: URL, body?: any) => unknown
+  /**
+   * The reply to a request that `answer` does not know, on a chain whose engine
+   * repeats a failed history request with no pause and no end:
+   * https://github.com/EdgeApp/edge-currency-accountbased/issues/1187
+   */
+  lastPage?: unknown
   /** Another wallet. */
   otherAddress: string
   /** The one wallet that the server knows. */
@@ -759,6 +765,7 @@ const tezos: FakeChain = {
 const ton: FakeChain = {
   walletAddress: getFixtureAddress('ton'),
   otherAddress: 'EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N',
+  lastPage: { ok: true, result: [] },
 
   async answer(server, url, body) {
     const { balance, transfers } = server
@@ -789,24 +796,13 @@ const ton: FakeChain = {
         return { ok: true, result: { exit_code: 0, stack } }
       }
       case '/api/v2/jsonRPC': {
-        // The engine repeats a failed request with no pause and no end, so an
-        // unexpected one gets an empty page too, and so does one that it repeats
-        // too often:
-        // https://github.com/EdgeApp/edge-currency-accountbased/issues/1187
-        const { address, lt } = body.params ?? {}
-        const request = `${url.href} ${JSON.stringify(body)}`
-        if (
-          body.method !== 'getTransactions' ||
-          address !== wallet.toString()
-        ) {
-          server.requests.unexpected.push(`${request}: Not in the script`)
-          return { ok: true, result: [] }
-        }
+        if (body.method !== 'getTransactions') return
+        const { address, lt } = body.params
+        if (address !== wallet.toString()) return
         const failure = failHistory(server)
         if (failure != null) return failure
-        if (await isEndlessRepeat(server.requests, request)) {
-          return { ok: true, result: [] }
-        }
+        const request = `${url.href} ${JSON.stringify(body)}`
+        if (await isEndlessRepeat(server.requests, request)) return ton.lastPage
 
         const rows = transfers
           .map(makeTonTransaction)
@@ -1015,6 +1011,7 @@ export function makeFetchCaseServer(
     'balance' | 'blockHeight' | 'tokenBalance' | 'transfers'
   >
 ): FetchCaseServer {
+  const { answer, lastPage } = chains[pluginId]
   const server: FetchCaseServer = {
     ...state,
     historyFailures: 0,
@@ -1028,9 +1025,12 @@ export function makeFetchCaseServer(
         `${uri} ${bodyText}`,
         () => {
           const body = bodyText === '' ? undefined : JSON.parse(bodyText)
-          return chains[pluginId].answer(server, new URL(uri), body)
+          return answer(server, new URL(uri), body)
         }
-      )
+      ).catch(error => {
+        if (lastPage == null) throw error
+        return lastPage
+      })
       return reply instanceof Response ? reply : jsonResponse(reply)
     }
   }
