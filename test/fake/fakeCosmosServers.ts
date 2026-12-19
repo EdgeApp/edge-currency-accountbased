@@ -50,6 +50,7 @@ export const ACCOUNT_NUMBER = 12
 /** The module account that collects a chain's fees. */
 const FEE_COLLECTOR = 'feeCollector'
 const GAS_USED = 100000
+const MIDGARD_LAST_PAGE = { actions: [], meta: { nextPageToken: '' } }
 const MIDGARD_NEXT_PAGE = '169417139000000051'
 
 /**
@@ -74,8 +75,7 @@ export function makeFakeCosmosServer(opts: {
     transfers: [],
 
     async fetch(uri, opts) {
-      const url = new URL(uri)
-      if (isMidgard(url) && server.historyFailures > 0) {
+      if (isMidgard(uri) && server.historyFailures > 0) {
         --server.historyFailures
         throw new Error('The fake Midgard server is down')
       }
@@ -86,19 +86,26 @@ export function makeFakeCosmosServer(opts: {
         () =>
           method === 'POST' && typeof body === 'string'
             ? answerArchiveNode(body)
-            : answerGet(url)
-      )
+            : answerGet(uri)
+      ).catch(error => {
+        // The engine repeats a failed history request with no pause and no end,
+        // so a request that the script refuses gets an empty page:
+        // https://github.com/EdgeApp/edge-currency-accountbased/issues/1187
+        if (midgardAsset == null) throw error
+        return MIDGARD_LAST_PAGE
+      })
       return jsonResponse(reply)
     }
   }
 
-  function isMidgard(url: URL): boolean {
-    return midgardAsset != null && url.pathname.endsWith('/v2/actions')
+  function isMidgard(uri: string): boolean {
+    return midgardAsset != null && uri.includes('/v2/actions?')
   }
 
-  function answerGet(url: URL): unknown {
+  function answerGet(uri: string): unknown {
+    const url = new URL(uri)
     if (midgardAsset == null) return
-    if (isMidgard(url)) return answerMidgard(url, midgardAsset)
+    if (isMidgard(uri)) return answerMidgard(url, midgardAsset)
     if (url.pathname.endsWith('/status')) {
       return { result: { node_info: { network: chainId } } }
     }
@@ -123,7 +130,7 @@ export function makeFakeCosmosServer(opts: {
     throw new Error('Not in the script')
   }
 
-  function checkWallet(address: string): void {
+  function checkWallet(address: string | null): void {
     if (address !== server.address) refuse()
   }
 
@@ -265,20 +272,16 @@ export function makeFakeCosmosServer(opts: {
   }
 
   /**
-   * Gives the actions newest first, then an empty page. The engine repeats a
-   * failed request with no pause and no end, so an unexpected one gets the empty
-   * page too, and so does one that it repeats too often.
-   * https://github.com/EdgeApp/edge-currency-accountbased/issues/1187
+   * Gives the actions newest first, then an empty page, which also ends an
+   * endless repeat.
    */
   async function answerMidgard(url: URL, asset: string): Promise<unknown> {
     const query = url.searchParams
-    const lastPage = { actions: [], meta: { nextPageToken: '' } }
-    if (query.get('address') !== server.address) {
-      server.requests.unexpected.push(`${url.href}: Not the wallet's address`)
-      return lastPage
+    checkWallet(query.get('address'))
+    if (await isEndlessRepeat(server.requests, url.href)) {
+      return MIDGARD_LAST_PAGE
     }
-    if (await isEndlessRepeat(server.requests, url.href)) return lastPage
-    if (query.get('nextPageToken') != null) return lastPage
+    if (query.get('nextPageToken') != null) return MIDGARD_LAST_PAGE
 
     const fromHeight = Number(query.get('fromHeight'))
     const actions = server.transfers
