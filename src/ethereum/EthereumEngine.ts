@@ -450,18 +450,38 @@ export class EthereumEngine extends CurrencyEngine<
     miningFees: EthereumMiningFees
     publicAddress: string
   }): Promise<string> {
-    const { estimateGasParams, miningFees } = context
-    const hasUserMemo = estimateGasParams[0].data != null
+    const { contractAddress, estimateGasParams, miningFees } = context
+    const { data } = estimateGasParams[0]
+    const hasUserMemo = data != null
+    const isPlainSend = contractAddress == null && (data ?? '0x') === '0x'
+    const { chargesNewAccountGas = false } = this.networkInfo
 
     let gasLimitReturn = miningFees.gasLimit
     try {
       // Determine if recipient is a normal or contract address
-      const getCodeResult = await this.ethNetwork.multicastRpc('eth_getCode', [
-        estimateGasParams[0].to,
-        'latest'
-      ])
+      const recipientCode: string | undefined = await this.ethNetwork
+        .multicastRpc('eth_getCode', [estimateGasParams[0].to, 'latest'])
+        .then(response => asRpcResultString(response.result).result)
+        .catch((error: unknown) => {
+          // A plain send can still be estimated without knowing the code:
+          if (chargesNewAccountGas && isPlainSend) return undefined
+          throw error
+        })
       // result === '0x' means we are sending to a plain address (no contract)
-      const sendingToContract = getCodeResult.result.result !== '0x'
+      const sendingToContract = recipientCode != null && recipientCode !== '0x'
+
+      // Only a plain send on a flagged chain gets here without a code:
+      if (
+        chargesNewAccountGas &&
+        contractAddress == null &&
+        !sendingToContract
+      ) {
+        return await this.estimateTransferGasLimit(
+          estimateGasParams,
+          isPlainSend,
+          recipientCode != null
+        )
+      }
 
       const tryEstimatingGasLimit = async (
         attempt: number = 0
@@ -540,6 +560,53 @@ export class EthereumEngine extends CurrencyEngine<
     }
 
     return gasLimitReturn
+  }
+
+  /**
+   * Returns the gas limit for a native transfer on a chain where creating the
+   * recipient's account costs extra (EIP-2780). Too low a limit burns the fee
+   * and moves nothing, so a failed lookup never falls back to the base cost.
+   */
+  private async estimateTransferGasLimit(
+    estimateGasParams: EthereumEstimateGasParams,
+    isPlainSend: boolean,
+    hasNoCode: boolean
+  ): Promise<string> {
+    const { regularTransaction = '21000', tokenTransaction = '300000' } =
+      this.networkInfo.networkFees.default.gasLimit ?? {}
+
+    // A balance proves the account exists:
+    if (isPlainSend && hasNoCode) {
+      try {
+        const response = await this.ethNetwork.multicastRpc('eth_getBalance', [
+          estimateGasParams[0].to,
+          'latest'
+        ])
+        const balance = hexToDecimal(asRpcResultString(response.result).result)
+        if (gt(balance, '0')) return regularTransaction
+      } catch (error: unknown) {
+        this.warn(`Recipient balance lookup failed: ${String(error)}`)
+      }
+    }
+
+    let estimate: string
+    try {
+      const response = await this.ethNetwork.multicastRpc(
+        'eth_estimateGas',
+        estimateGasParams
+      )
+      estimate = hexToDecimal(asRpcResultString(response.result).result)
+    } catch (error: unknown) {
+      this.warn(`Transfer gas estimate failed: ${String(error)}`)
+      return tokenTransaction
+    }
+
+    if (lte(estimate, regularTransaction)) return regularTransaction
+    if (!isPlainSend) return estimate
+
+    // Nodes disagree by a few thousand gas on account creation. Rounding up to
+    // the next 10,000 gives a max quote and its transaction the same limit:
+    return mul(div(add(estimate, '9999'), '10000'), '10000')
   }
 
   setOtherData(raw: any): void {
