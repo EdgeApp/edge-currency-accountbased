@@ -1568,6 +1568,12 @@ export class EthereumEngine extends CurrencyEngine<
       }
     }
 
+    // The chain takes this gas at the same price, so the fee includes it:
+    if (arbitrumFees != null) {
+      otherParams.gas = add(otherParams.gas, arbitrumFees.l1Gas)
+      otherParams.arbitrumL1Gas = arbitrumFees.l1Gas
+    }
+
     const nativeBalance = this.getBalance({ tokenId: null })
 
     let nativeNetworkFee = mul(miningFees.gasPrice, otherParams.gas)
@@ -1578,11 +1584,6 @@ export class EthereumEngine extends CurrencyEngine<
     // The cached max spend is good for one use:
     if (cachedMax != null && this.lastMaxSpendable === cachedMax) {
       this.lastMaxSpendable = undefined
-    }
-
-    if (arbitrumFees != null) {
-      otherParams.gas = add(otherParams.gas, arbitrumFees.l1Gas)
-      otherParams.arbitrumL1Gas = arbitrumFees.l1Gas
     }
 
     //

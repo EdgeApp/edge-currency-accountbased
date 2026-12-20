@@ -34,6 +34,7 @@ describe('EthereumEngine gas estimate', function () {
   /** A node's reply to `eth_estimateGas`, or undefined when it is down */
   let estimate: object | ((value: string) => object | undefined) = {}
   let methods: string[] = []
+  let l1Gas = '5000'
   let nodeBalance = '0xde0b6b3a7640000' // 1 ETH
 
   before(async function () {
@@ -56,7 +57,7 @@ describe('EthereumEngine gas estimate', function () {
           reply = {
             result: ethers.utils.defaultAbiCoder.encode(
               ['uint64', 'uint256', 'uint256'],
-              ['5000', '20000000', '30000000']
+              [l1Gas, '20000000', '30000000']
             )
           }
         }
@@ -88,6 +89,7 @@ describe('EthereumEngine gas estimate', function () {
     code = '0x6080'
     estimate = { error: { code: 3, message: 'execution reverted' } }
     methods = []
+    l1Gas = '5000'
     nodeBalance = '0xde0b6b3a7640000'
   })
 
@@ -308,6 +310,46 @@ describe('EthereumEngine gas estimate', function () {
       ]
     }
     const error = await gasLimit(spendInfo).catch((error: unknown) => error)
+    assert.strictEqual((error as Error).name, 'InsufficientFundsError')
+  })
+
+  it('counts the L1 gas of an Arbitrum chain in the fee', async function () {
+    estimate = { result: '0x186a0' } // 100,000
+    const engine = await makeGasEstimateEngine([rpcServer], {
+      arbitrumRollup: true
+    })
+    const coinSpend = await engine.makeSpend(ETH_SWAP)
+    const { gas, gasPrice } = coinSpend.otherParams ?? {}
+    assert.strictEqual(gas, '205000')
+    assert.strictEqual(coinSpend.networkFee, mul(gas, hexToDecimal(gasPrice)))
+
+    const tokenSpend = await engine.makeSpend({
+      tokenId: USDC_TOKEN_ID,
+      spendTargets: [{ nativeAmount: '1000000', publicAddress: ROUTER }]
+    })
+    assert.strictEqual(tokenSpend.otherParams?.gas, '205000')
+    assert.strictEqual(
+      tokenSpend.parentNetworkFee,
+      mul('205000', hexToDecimal(tokenSpend.otherParams?.gasPrice))
+    )
+  })
+
+  it('refuses an Arbitrum spend that cannot pay for its L1 gas', async function () {
+    estimate = { result: '0x30d40' } // 200,000
+    l1Gas = '200000'
+    const gasPrice = '20000000'
+    const engine = await makeGasEstimateEngine([rpcServer], {
+      arbitrumRollup: true,
+      gasPrice
+    })
+    // Leaves enough for twice the estimate, but not for the L1 gas as well:
+    const nativeAmount = sub('1000000000000000000', mul('420000', gasPrice))
+    const error = await engine
+      .makeSpend({
+        ...ETH_SWAP,
+        spendTargets: [{ nativeAmount, publicAddress: ROUTER }]
+      })
+      .catch((error: unknown) => error)
     assert.strictEqual((error as Error).name, 'InsufficientFundsError')
   })
 
