@@ -567,6 +567,159 @@ describe('SuiEngine balances and sends', function () {
     assert.include(requests, 'simulate')
   })
 
+  /** What `graphql.mainnet.sui.io` answered on 2026-12-20. */
+  const coinShortage = (): unknown => ({
+    data: {
+      simulateTransaction: {
+        effects: {
+          status: 'FAILURE',
+          executionError: {
+            message:
+              'Error in 1st command, Insufficient coin balance for operation.'
+          },
+          gasEffects: { gasSummary: GAS_SUMMARY }
+        }
+      }
+    }
+  })
+
+  it('reports a SUI send larger than the coins as insufficient funds', async function () {
+    const { engine } = await makeSendSui(sendNode({ simulate: coinShortage }))
+
+    const error = await rejectionOf(
+      engine.makeSpend({
+        tokenId: null,
+        spendTargets: [{ nativeAmount: '8999999999', publicAddress: OTHER }]
+      })
+    )
+
+    assert.equal((error as Error | undefined)?.name, 'InsufficientFundsError')
+    assert.isNull((error as { tokenId?: string | null }).tokenId)
+  })
+
+  it('reports a token send with no SUI for gas as insufficient SUI', async function () {
+    const node = sendNode()
+    const { engine } = await makeSendSui(body =>
+      body.query === COINS_QUERY &&
+      String(body.variables.type).includes('::sui::SUI')
+        ? coinPage([], null)
+        : node(body)
+    )
+
+    const error = await rejectionOf(
+      engine.makeSpend({
+        tokenId: USDC_ID,
+        spendTargets: [{ nativeAmount: '1000000', publicAddress: OTHER }]
+      })
+    )
+
+    assert.equal((error as Error | undefined)?.name, 'InsufficientFundsError')
+    assert.isNull((error as { tokenId?: string | null }).tokenId)
+  })
+
+  /** What the service answers when the gas coins hold less than the budget. */
+  const gasCoinShortage = (): unknown => ({
+    data: null,
+    errors: [
+      {
+        message:
+          'Error checking transaction input objects: Balance of gas object 6960769 is lower than the needed amount: 7960769'
+      }
+    ]
+  })
+
+  it('reports a token send with too little SUI for gas as insufficient SUI', async function () {
+    const { engine } = await makeSendSui(
+      sendNode({ simulate: gasCoinShortage })
+    )
+
+    const error = await rejectionOf(
+      engine.makeSpend({
+        tokenId: USDC_ID,
+        spendTargets: [{ nativeAmount: '1000000', publicAddress: OTHER }]
+      })
+    )
+
+    assert.equal((error as Error | undefined)?.name, 'InsufficientFundsError')
+    assert.isNull((error as { tokenId?: string | null }).tokenId)
+  })
+
+  it('keeps a shortage one node reports when the next node is down', async function () {
+    let simulations = 0
+    const node = sendNode({
+      simulate: () => {
+        if (++simulations > 1) throw new Error('Network request failed')
+        return coinShortage()
+      }
+    })
+    const { engine } = await makeFakeSui({
+      graphql: { [GRAPHQL_URL]: node, 'https://second.example/graphql': node },
+      tokens: TOKENS
+    })
+    await engine.queryBalance()
+
+    const error = await rejectionOf(
+      engine.makeSpend({
+        tokenId: null,
+        spendTargets: [{ nativeAmount: '8999999999', publicAddress: OTHER }]
+      })
+    )
+
+    assert.equal(simulations, 2)
+    assert.equal((error as Error | undefined)?.name, 'InsufficientFundsError')
+  })
+
+  /** Hands the engine a finished transaction, as the Sui swap providers do. */
+  const makeSwapTx = async (engine: SuiEngine): Promise<unknown> => {
+    const tx = new Transaction()
+    tx.setSender(ADDRESS)
+    tx.setGasPrice(750)
+    tx.setGasBudget(10000000)
+    tx.setGasPayment([{ objectId: GAS_COIN, version: 12, digest: DIGEST }])
+    tx.transferObjects([tx.splitCoins(tx.gas, ['1'])], OTHER)
+    return await rejectionOf(
+      engine.otherMethods.makeTx({
+        type: 'MakeTx',
+        unsignedTx: await tx.build()
+      })
+    )
+  }
+
+  it('reports a finished swap with too little SUI for gas as insufficient SUI', async function () {
+    const { engine } = await makeSendSui(
+      sendNode({ simulate: gasCoinShortage })
+    )
+    const error = await makeSwapTx(engine)
+
+    assert.equal((error as Error | undefined)?.name, 'InsufficientFundsError')
+    assert.isNull((error as { tokenId?: string | null }).tokenId)
+  })
+
+  it('does not blame SUI for a finished swap short of some coin', async function () {
+    const { engine } = await makeSendSui(sendNode({ simulate: coinShortage }))
+    assert.match(
+      String(await makeSwapTx(engine)),
+      /Insufficient coin balance for operation/
+    )
+  })
+
+  it('does not blame SUI for a token send short of coins', async function () {
+    const { engine } = await makeSendSui(sendNode({ simulate: coinShortage }))
+
+    const error = await rejectionOf(
+      engine.makeSpend({
+        tokenId: USDC_ID,
+        spendTargets: [{ nativeAmount: '1000000', publicAddress: OTHER }]
+      })
+    )
+
+    assert.notEqual(
+      (error as Error | undefined)?.name,
+      'InsufficientFundsError'
+    )
+    assert.match(String(error), /Insufficient coin balance for operation/)
+  })
+
   it('builds a send whose storage rebate beats its gas', async function () {
     const gasSummary = {
       computationCost: 1000,

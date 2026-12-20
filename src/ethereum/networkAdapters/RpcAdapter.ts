@@ -1,4 +1,5 @@
 import { add } from 'biggystring'
+import { asMaybe, asNumber, asObject, asString } from 'cleaners'
 import { EdgeTokenId, EdgeTransaction } from 'edge-core-js/types'
 import { ethers } from 'ethers'
 import parse from 'url-parse'
@@ -17,12 +18,36 @@ import { BroadcastResults, EthereumNetworkUpdate } from '../EthereumNetwork'
 import { asEtherscanGetBlockHeight } from '../ethereumSchema'
 import { asRpcResultString, RpcResultString } from '../ethereumTypes'
 import { resolveServerApiKey } from './apiKeyTemplate'
-import { NetworkAdapter } from './networkAdapterTypes'
+import { CallFailedError, NetworkAdapter } from './networkAdapterTypes'
 
 export interface RpcAdapterConfig {
   type: 'rpc'
   servers: string[]
   ethBalCheckerContract?: string
+}
+
+const asRpcError = asObject({
+  code: asMaybe(asNumber),
+  message: asString
+})
+
+/**
+ * Returns the reason in a JSON-RPC error that reports a failed call, or
+ * undefined for an error of the service, such as a missing API key. Code 3 is
+ * a failed execution and -32003 a rejected transaction. Some nodes send
+ * -32000 for these, which is also the code of most service errors.
+ */
+function getCallFailure(raw: unknown): string | undefined {
+  const error = asMaybe(asRpcError)(raw)
+  if (error == null) return
+  const { code, message } = error
+  const isFailure =
+    code === 3 ||
+    code === -32003 ||
+    /revert|insufficient (funds|balance)|gas required exceeds|VM execution/i.test(
+      message
+    )
+  return isFailure ? message : undefined
 }
 
 export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
@@ -141,20 +166,31 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
       chainParams: { chainId }
     } = this.ethEngine.networkInfo
 
+    // Once a node says why the call fails, that answer outranks the failures of
+    // the nodes tried after it:
+    let failedReason: string | undefined
     return await this.serialServers(async baseUrl => {
-      const result = await this.fetchPostRPC(method, params, chainId, baseUrl)
-      // Check if successful http response was actually an error
-      if (result.error != null) {
-        this.ethEngine.error(
-          `Successful ${method} response object from ${
-            parse(baseUrl).hostname
-          } included an error ${JSON.stringify(result.error)}`
-        )
-        throw new Error(
-          `Successful ${method} response object included an error: ${result.error.message}`
-        )
+      try {
+        const result = await this.fetchPostRPC(method, params, chainId, baseUrl)
+        // Check if successful http response was actually an error
+        if (result.error != null) {
+          this.ethEngine.error(
+            `Successful ${method} response object from ${
+              parse(baseUrl).hostname
+            } included an error ${JSON.stringify(result.error)}`
+          )
+          failedReason = failedReason ?? getCallFailure(result.error)
+          throw new Error(
+            `Successful ${method} response object included an error: ${result.error.message}`
+          )
+        }
+        return { server: parse(baseUrl).hostname, result }
+      } catch (error: unknown) {
+        if (failedReason != null) {
+          throw new CallFailedError(method, failedReason)
+        }
+        throw error
       }
-      return { server: parse(baseUrl).hostname, result }
     })
   }
 

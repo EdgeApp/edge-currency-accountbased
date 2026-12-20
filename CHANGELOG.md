@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- fixed: (Sui) Report a send the wallet's SUI coins cannot cover as insufficient funds
+- fixed: (EVM) Refuse a contract call, such as a swap, when its gas limit cannot be estimated
+- fixed: (EVM) Reserve the full network fee when swapping the maximum amount of a chain's native coin
+- fixed: (EVM) Include the L1 gas of Arbitrum and Robinhood Chain in the network fee a spend reports and checks against the balance
+
 ## 4.111.0 (2026-12-16)
 
 - added: (Zcash) Custom lightwalletd server setting for wallet sync; when enabled, wallets sync through the first custom server

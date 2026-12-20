@@ -195,12 +195,19 @@ export abstract class NetworkAdapter<
     } catch (error) {
       if (error instanceof RateLimitError) {
         this.ethEngine.warn(error.message)
-        return await exponentialBackoff(
-          async () => await callServers(),
+        const result = await exponentialBackoff(
+          async () =>
+            await callServers().catch((error: unknown) => {
+              // This is an answer, and a retry would only repeat it:
+              if (error instanceof CallFailedError) return error
+              throw error
+            }),
           1000,
           2,
           this.rateLimitRetries
         )
+        if (result instanceof CallFailedError) throw result
+        return result
       }
       throw error
     }
@@ -268,6 +275,21 @@ export class RateLimitError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'RateLimitError'
+  }
+}
+
+/**
+ * A node's answer that it ran a call and the call failed, such as a revert.
+ * The call fails the same way on every node and on every try.
+ */
+export class CallFailedError extends Error {
+  /** The node's reason */
+  readonly reason: string
+
+  constructor(method: string, reason: string) {
+    super(`Successful ${method} response object included an error: ${reason}`)
+    this.name = 'CallFailedError'
+    this.reason = reason
   }
 }
 

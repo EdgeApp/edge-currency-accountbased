@@ -1,6 +1,18 @@
 import { Common } from '@ethereumjs/common'
 import { TransactionFactory, TypedTxData } from '@ethereumjs/tx'
-import { add, ceil, div, gt, lt, lte, max, mul, sub } from 'biggystring'
+import {
+  add,
+  ceil,
+  div,
+  gt,
+  gte,
+  lt,
+  lte,
+  max,
+  min,
+  mul,
+  sub
+} from 'biggystring'
 import { asMaybe, asObject, asOptional, asString } from 'cleaners'
 import {
   EdgeCurrencyEngine,
@@ -104,11 +116,22 @@ import {
   FeeProviders,
   printFees
 } from './fees/feeProviders'
+import { CallFailedError } from './networkAdapters/networkAdapterTypes'
 import { RpcAdapter } from './networkAdapters/RpcAdapter'
 
 // How long to wait before the next scheduled sync
 const SYNC_NETWORK_INTERVAL = 20000
 const DECOY_ADDRESS_GEN_DELAY_MS = 10000
+
+/** The gas of a plain transfer, the least any EVM transaction can cost */
+const MIN_TX_GAS = '21000'
+
+/** The gas an estimate may use, the most that fits in three bytes */
+const MAX_ESTIMATE_GAS = '16777215'
+
+/** The least gas a contract call may carry, as a percent of its estimate */
+const MIN_CALL_GAS_PERCENT = '125'
+
 // Temporarily disable decoy address functionality
 const DECOY_ADDRESSES_ENABLED = false
 
@@ -442,22 +465,71 @@ export class EthereumEngine extends CurrencyEngine<
   }
 
   /**
-   * Returns the gasLimit from eth_estimateGas RPC call.
+   * Returns the gasLimit from eth_estimateGas RPC call, or the limit from
+   * `miningFees` when the call fails. With `requireCallEstimate`, a contract
+   * call whose only other limit is a plain transfer's throws instead, since
+   * every node refuses call data at that limit. An estimate below the chain's
+   * minimum is no failure: the minimum covers the call.
+   *
+   * A contract call gets twice its estimate, or down to `MIN_CALL_GAS_PERCENT`
+   * of it when `affordableGas` pays for no more. A max swap needs that room: it
+   * reserves gas for one quote and is built from the next, whose route can cost
+   * a third more.
+   *
+   * When the call fails with `value`, it is tried again with `retryValue`. If
+   * both fail, the error is the one for `value`.
    */
   async estimateGasLimit(context: {
     contractAddress: string | undefined
-    estimateGasParams: EthereumEstimateGasParams
+    data: string | undefined
     miningFees: EthereumMiningFees
     publicAddress: string
+    value: string | undefined
+    affordableGas?: string
+    requireCallEstimate?: boolean
+    retryValue?: string
   }): Promise<string> {
-    const { estimateGasParams, miningFees } = context
-    const hasUserMemo = estimateGasParams[0].data != null
+    const {
+      affordableGas,
+      contractAddress,
+      data,
+      miningFees,
+      publicAddress,
+      requireCallEstimate = false,
+      retryValue,
+      value
+    } = context
+    const hasUserMemo = data != null
+    const to = contractAddress ?? publicAddress
+
+    const fetchEstimate = async (
+      value: string | undefined
+    ): Promise<string> => {
+      const params: EthereumEstimateGasParams = [
+        {
+          to,
+          from: this.walletLocalData.publicKey,
+          gas: decimalToHex(MAX_ESTIMATE_GAS),
+          value,
+          data
+        },
+        'latest'
+      ]
+      const reply = await this.ethNetwork.multicastRpc(
+        'eth_estimateGas',
+        params
+      )
+      const gas = parseInt(reply.result.result, 16)
+      if (Number.isNaN(gas)) throw new Error('Invalid eth_estimateGas reply')
+      return gas.toString()
+    }
 
     let gasLimitReturn = miningFees.gasLimit
+    let hasEstimate = false
     try {
       // Determine if recipient is a normal or contract address
       const getCodeResult = await this.ethNetwork.multicastRpc('eth_getCode', [
-        estimateGasParams[0].to,
+        to,
         'latest'
       ])
       // result === '0x' means we are sending to a plain address (no contract)
@@ -479,20 +551,29 @@ export class EthereumEngine extends CurrencyEngine<
             // Easy case of sending plain mainnet token with no memo/data
             gasLimitReturn = defaultGasLimit.regularTransaction
           } else {
-            const estimateGasResult = await this.ethNetwork.multicastRpc(
-              'eth_estimateGas',
-              estimateGasParams
+            gasLimitReturn = await fetchEstimate(value).catch(
+              async (error: unknown) => {
+                if (retryValue == null) throw error
+                return await fetchEstimate(retryValue).catch(() => {
+                  throw error
+                })
+              }
             )
-            gasLimitReturn = add(
-              parseInt(estimateGasResult.result.result, 16).toString(),
-              '0'
-            )
+            // No EVM transaction costs less, so a lower figure is a bad reply:
+            hasEstimate = gte(gasLimitReturn, MIN_TX_GAS)
             if (sendingToContract) {
               // Overestimate (double) gas limit to reduce chance of failure when sending
               // to a contract. This includes sending any ERC20 token, sending ETH
               // to a contract, sending tokens to a contract, or any contract
               // execution (ie approvals, unstaking, etc)
+              const minCallGas = div(
+                mul(gasLimitReturn, MIN_CALL_GAS_PERCENT),
+                '100'
+              )
               gasLimitReturn = mul(gasLimitReturn, '2')
+              if (affordableGas != null && gte(affordableGas, minCallGas)) {
+                gasLimitReturn = min(gasLimitReturn, affordableGas)
+              }
             }
           }
         } catch (e: any) {
@@ -509,11 +590,7 @@ export class EthereumEngine extends CurrencyEngine<
           // assume this is a smart contract call that needs accurate gasLimit
           // estimation and fail if we weren't able to get estimates from an
           // RPC node.
-          if (hasUserMemo) {
-            throw new Error(
-              'Unable to estimate gas limit. Please try again later'
-            )
-          }
+          if (hasUserMemo) throw e
           // If we know the address is a contract but estimateGas fails use the default token gas limit
           if (defaultGasLimit.tokenTransaction != null)
             gasLimitReturn = defaultGasLimit.tokenTransaction
@@ -526,7 +603,8 @@ export class EthereumEngine extends CurrencyEngine<
       if (
         lt(
           gasLimitReturn,
-          this.networkInfo.networkFees.default.gasLimit?.minGasLimit ?? '21000'
+          this.networkInfo.networkFees.default.gasLimit?.minGasLimit ??
+            MIN_TX_GAS
         )
       ) {
         // Revert gasLimit back to the value from calcMiningFee
@@ -537,6 +615,23 @@ export class EthereumEngine extends CurrencyEngine<
       // BOB: Use RPC estimate as-is; amount computation will reserve extra.
     } catch (e: any) {
       this.error(`makeSpend Error determining gas limit `, e)
+
+      const { regularTransaction = MIN_TX_GAS } =
+        this.networkInfo.networkFees.default.gasLimit ?? {}
+      if (
+        requireCallEstimate &&
+        !hasEstimate &&
+        data != null &&
+        data !== '0x' &&
+        lte(gasLimitReturn, regularTransaction)
+      ) {
+        // Say why when the call itself fails, since it fails on every try:
+        throw new Error(
+          e instanceof CallFailedError
+            ? `Unable to estimate gas limit: ${e.reason}`
+            : 'Unable to estimate gas limit. Please try again later'
+        )
+      }
     }
 
     return gasLimitReturn
@@ -999,8 +1094,8 @@ export class EthereumEngine extends CurrencyEngine<
   }
 
   async getMaxSpendable(spendInfo: EdgeSpendInfo): Promise<string> {
-    const { edgeSpendInfo } = this.makeSpendCheck(spendInfo)
-    const { tokenId } = edgeSpendInfo
+    const { edgeSpendInfo, skipChecks } = this.makeSpendCheck(spendInfo)
+    const { pendingTxs = [], tokenId } = edgeSpendInfo
 
     const balance = this.getBalance({
       tokenId
@@ -1073,22 +1168,25 @@ export class EthereumEngine extends CurrencyEngine<
         // in order to avoid an insufficient funds error response from the RPC call.
         const preliminaryFee = mul(miningFees.gasPrice, miningFees.gasLimit)
         const preliminaryAmount = sub(balanceForMax, preliminaryFee)
+        if (lte(preliminaryAmount, '0')) {
+          throw new InsufficientFundsError({ tokenId })
+        }
+        const preliminaryValue = decimalToHex(preliminaryAmount)
+
+        // Swap call data names the amount it was quoted for, which for a max
+        // swap is the whole balance, and reverts with any other value. Most
+        // nodes accept the whole balance because the call sets no gas price.
+        const isCall = data != null && data !== '0x'
 
         // Estimate the gas limit:
         const estimatedGasLimit = await this.estimateGasLimit({
           contractAddress,
-          estimateGasParams: [
-            {
-              to: contractAddress ?? publicAddress,
-              from: this.walletLocalData.publicKey,
-              gas: '0xffffff',
-              value: decimalToHex(preliminaryAmount),
-              data
-            },
-            'latest'
-          ],
+          data,
           miningFees,
-          publicAddress
+          publicAddress,
+          requireCallEstimate: !skipChecks && pendingTxs.length === 0,
+          retryValue: isCall ? preliminaryValue : undefined,
+          value: isCall ? decimalToHex(balanceForMax) : preliminaryValue
         })
 
         // Update the gasLimit field in our miningFees object to use the
@@ -1306,10 +1404,14 @@ export class EthereumEngine extends CurrencyEngine<
     }
 
     const edgeToken = tokenId != null ? this.builtinTokens[tokenId] : null
-    const useCachedFees =
+    // The figures `getMaxSpendable` worked this amount out from, if it did. Read
+    // once, since another spend can replace them while this one waits:
+    const cachedMax =
       this.optimismRollupParams != null &&
       tokenId == null &&
       this.lastMaxSpendable?.nativeAmount === nativeAmount
+        ? this.lastMaxSpendable
+        : undefined
     const networkBaseFeeWeiHex = await this.ethNetwork.getBaseFeePerGas()
     const currentBaseFeeWei =
       networkBaseFeeWeiHex != null
@@ -1317,14 +1419,8 @@ export class EthereumEngine extends CurrencyEngine<
         : undefined
     const miningFees = calcMiningFees(
       this.networkInfo,
-      useCachedFees
-        ? {
-            ...edgeSpendInfo,
-            networkFeeOption: 'custom',
-            customNetworkFee: {
-              gasLimit: this.lastMaxSpendable?.gasLimit
-            }
-          }
+      cachedMax != null
+        ? { ...edgeSpendInfo, networkFeeOption: 'high' }
         : edgeSpendInfo,
       edgeToken,
       currentBaseFeeWei
@@ -1334,9 +1430,7 @@ export class EthereumEngine extends CurrencyEngine<
       miningFees.useEstimatedGasLimit = true
 
     // Lock gas price to the cached value when available
-    if (useCachedFees && this.lastMaxSpendable != null) {
-      miningFees.gasPrice = this.lastMaxSpendable.gasPrice
-    }
+    if (cachedMax != null) miningFees.gasPrice = cachedMax.gasPrice
 
     // Translate legacy transaction types to EIP-1559 transaction type
     const txType = this.networkInfo.supportsEIP1559 === true ? 2 : 0
@@ -1399,26 +1493,85 @@ export class EthereumEngine extends CurrencyEngine<
       }
     }
 
+    // Arbitrum-style L1 gas must be included in the transaction object.
+    const arbitrumFees =
+      this.networkInfo.arbitrumRollupParams == null
+        ? undefined
+        : await this.calcArbitrumRollupFees({
+            destinationAddress: publicAddress,
+            nodeInterfaceAddress:
+              this.networkInfo.arbitrumRollupParams.nodeInterfaceAddress,
+            rpcServers: this.getRpcServers(),
+            txData: data ?? '0x'
+          })
+
+    // Optimism-style L1 fees are deducted automatically from the account. A max
+    // spend keeps the fee its amount was worked out from:
+    const { optimismRollupParams } = this
+    const calcL1Fee = (gasLimit: string): string => {
+      if (cachedMax != null) return cachedMax.l1Fee
+      if (optimismRollupParams == null) return '0'
+      const { baseFee, baseFeeScalar, blobBaseFee, blobBaseFeeScalar } =
+        optimismRollupParams
+      return calcOptimismRollupFees({
+        baseFee,
+        baseFeeScalar,
+        blobBaseFee,
+        blobBaseFeeScalar,
+        nonce: nonceUsed,
+        gasLimit,
+        to: otherParams.to[0],
+        value,
+        data,
+        chainParams: this.networkInfo.chainParams
+      })
+    }
+
     if (miningFees.useEstimatedGasLimit) {
+      // The gas that the balance left over by a native-coin spend pays for:
+      let affordableGas: string | undefined
+      if (cachedMax != null) {
+        affordableGas = cachedMax.gasLimit
+      } else if (tokenId == null && gt(miningFees.gasPrice, '0')) {
+        const otherCosts = add(
+          calcL1Fee(MAX_ESTIMATE_GAS),
+          this.networkInfo.nativeSendPrechargeWei ?? '0'
+        )
+        const gasFunds = sub(
+          sub(this.getBalance({ tokenId }), nativeAmount),
+          otherCosts
+        )
+        affordableGas = sub(
+          div(gasFunds, miningFees.gasPrice),
+          arbitrumFees?.l1Gas ?? '0'
+        )
+      }
+
       otherParams.gas = await this.estimateGasLimit({
         contractAddress,
-        estimateGasParams: [
-          {
-            to: contractAddress ?? publicAddress,
-            from: this.walletLocalData.publicKey,
-            gas: '0xffffff',
-            value,
-            data
-          },
-          'latest'
-        ],
+        data,
         miningFees,
-        publicAddress
+        publicAddress,
+        value,
+        affordableGas,
+        // Token spends have a default limit that can cover a call. A call that
+        // follows an unmined transaction, such as an approval, can revert in
+        // the estimate and still succeed once that one is mined:
+        requireCallEstimate:
+          !skipChecks &&
+          tokenId == null &&
+          nonceUsed === this.otherData.nextNonce
       })
       // Ensure we never drop below cached gasLimit if present
-      if (useCachedFees && this.lastMaxSpendable?.gasLimit != null) {
-        otherParams.gas = max(otherParams.gas, this.lastMaxSpendable.gasLimit)
+      if (cachedMax != null) {
+        otherParams.gas = max(otherParams.gas, cachedMax.gasLimit)
       }
+    }
+
+    // The chain takes this gas at the same price, so the fee includes it:
+    if (arbitrumFees != null) {
+      otherParams.gas = add(otherParams.gas, arbitrumFees.l1Gas)
+      otherParams.arbitrumL1Gas = arbitrumFees.l1Gas
     }
 
     const nativeBalance = this.getBalance({ tokenId: null })
@@ -1426,43 +1579,11 @@ export class EthereumEngine extends CurrencyEngine<
     let nativeNetworkFee = mul(miningFees.gasPrice, otherParams.gas)
     let totalTxAmount = '0'
     let parentNetworkFee = null
-    let l1Fee = '0'
+    const l1Fee = calcL1Fee(otherParams.gas)
 
-    // Optimism-style L1 fees are deducted automatically from the account.
-    // Arbitrum-style L1 gas must be included in the transaction object.
-    if (this.optimismRollupParams != null) {
-      // Use cached L1 fee if this is the same max-spend amount to avoid
-      // re-pricing between getMaxSpendable and makeSpend.
-      if (tokenId == null && useCachedFees && this.lastMaxSpendable != null) {
-        l1Fee = this.lastMaxSpendable.l1Fee
-        // Use cached L1 fee matching prior max-spend calculation
-        // Clear after use
-        this.lastMaxSpendable = undefined
-      } else {
-        const txData: CalcOptimismRollupFeeParams = {
-          baseFee: this.optimismRollupParams.baseFee,
-          baseFeeScalar: this.optimismRollupParams.baseFeeScalar,
-          blobBaseFee: this.optimismRollupParams.blobBaseFee,
-          blobBaseFeeScalar: this.optimismRollupParams.blobBaseFeeScalar,
-          nonce: otherParams.nonceUsed,
-          gasLimit: otherParams.gas,
-          to: otherParams.to[0],
-          value: value,
-          data: otherParams.data,
-          chainParams: this.networkInfo.chainParams
-        }
-        l1Fee = calcOptimismRollupFees(txData)
-      }
-    } else if (this.networkInfo.arbitrumRollupParams != null) {
-      const arbitrumFees = await this.calcArbitrumRollupFees({
-        destinationAddress: publicAddress,
-        nodeInterfaceAddress:
-          this.networkInfo.arbitrumRollupParams.nodeInterfaceAddress,
-        rpcServers: this.getRpcServers(),
-        txData: data ?? '0x'
-      })
-      otherParams.gas = add(otherParams.gas, arbitrumFees.l1Gas)
-      otherParams.arbitrumL1Gas = arbitrumFees.l1Gas
+    // The cached max spend is good for one use:
+    if (cachedMax != null && this.lastMaxSpendable === cachedMax) {
+      this.lastMaxSpendable = undefined
     }
 
     //
@@ -1482,36 +1603,45 @@ export class EthereumEngine extends CurrencyEngine<
       if (
         this.optimismRollupParams != null &&
         tokenId == null &&
-        useCachedFees
+        cachedMax != null
       ) {
+        let rpcBal: string | undefined
         try {
           const resp = await this.ethNetwork.multicastRpc(
             'eth_getBalance' as RpcMethod,
             [this.walletLocalData.publicKey, 'latest']
           )
           const rpcBalHex = asRpcResultString(resp.result).result
-          const rpcBal = hexToDecimal(rpcBalHex)
-          // JIT clamp against node's precheck using effective gas + l1
-          if (tokenId == null) {
-            let required = add(
-              add(mul(miningFees.gasPrice, otherParams.gas), nativeAmount),
-              l1Fee
-            )
-            if (this.networkInfo.nativeSendPrechargeWei != null) {
-              required = add(required, this.networkInfo.nativeSendPrechargeWei)
-            }
-            if (gt(required, rpcBal)) {
-              const epsilon = '1000000000' // 1 gwei buffer
-              const excess = add(sub(required, rpcBal), epsilon)
-              const adjusted = gt(excess, nativeAmount)
-                ? '0'
-                : sub(nativeAmount, excess)
-              // Final trim to satisfy node-side balance precheck
-              nativeAmount = adjusted
-            }
-          }
+          rpcBal = hexToDecimal(rpcBalHex)
         } catch (e) {
           this.log.warn('eth_getBalance sanity check failed', e)
+        }
+        // JIT clamp against node's precheck using effective gas + l1
+        let required = add(
+          add(mul(miningFees.gasPrice, otherParams.gas), nativeAmount),
+          l1Fee
+        )
+        if (this.networkInfo.nativeSendPrechargeWei != null) {
+          required = add(required, this.networkInfo.nativeSendPrechargeWei)
+        }
+        if (rpcBal != null && gt(required, rpcBal)) {
+          // Swap call data reverts with a lower amount, so a call whose gas
+          // outgrew the reserve cannot be paid for:
+          if (
+            !skipChecks &&
+            data != null &&
+            data !== '0x' &&
+            gt(otherParams.gas, cachedMax.gasLimit)
+          ) {
+            throw new InsufficientFundsError({ tokenId })
+          }
+          const epsilon = '1000000000' // 1 gwei buffer
+          const excess = add(sub(required, rpcBal), epsilon)
+          const adjusted = gt(excess, nativeAmount)
+            ? '0'
+            : sub(nativeAmount, excess)
+          // Final trim to satisfy node-side balance precheck
+          nativeAmount = adjusted
         }
       }
       totalTxAmount = add(nativeNetworkFee, nativeAmount)
