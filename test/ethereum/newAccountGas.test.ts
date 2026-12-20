@@ -235,3 +235,26 @@ describe('Gas limit for a native transfer', function () {
     assert.strictEqual(errorName, 'InsufficientFundsError')
   })
 })
+
+describe('Gas limit for a BAT transfer', function () {
+  // Loading the inner plugin compiles it, which can outrun mocha's default:
+  this.timeout(30000)
+
+  it('covers a recipient that has never held BAT', async function () {
+    const tokenId = '0d8775f648430679a709e98d2b0cb6250d2887ef'
+    const engine = await makeEvmTestEngine({
+      fetch: new FakeNode().fetch,
+      nativeBalance: BALANCE,
+      pluginId: 'ethereum',
+      publicKey: WALLET
+    })
+    await engine.changeEnabledTokenIds([tokenId])
+    engine.walletLocalData.totalBalances[tokenId] = BALANCE
+    const transaction = await engine.makeSpend({
+      tokenId,
+      spendTargets: [{ publicAddress: RECIPIENT, nativeAmount: '1' }]
+    })
+    // Measured on Sepolia, which already charges the EIP-2780 prices:
+    assert.isAbove(Number(transaction.otherParams?.gas), 142191)
+  })
+})
