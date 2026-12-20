@@ -38,6 +38,7 @@ import {
   cleanGraphqlCoins,
   coinObjectType,
   COINS_QUERY,
+  GraphqlCaller,
   SuiGraphqlCoin
 } from './suiGraphql'
 import { SuiHistoryTxPage, SuiTools } from './SuiTools'
@@ -54,6 +55,10 @@ import {
 
 const ADDRESS_POLL_MILLISECONDS = getRandomDelayMs(20000)
 
+/** The message of anything thrown, including a plain object that has one. */
+const errorText = (error: unknown): string =>
+  String((error as Error | null)?.message ?? error)
+
 /**
  * GraphQL rejects a cursor it cannot decode this way. A saved cursor should
  * never hit it, but if one does, the only way forward is to start over. The
@@ -63,9 +68,23 @@ const ADDRESS_POLL_MILLISECONDS = getRandomDelayMs(20000)
  * Protobuf message: buffer underflow` for one that decodes to nothing usable.
  */
 const isInvalidCursorError = (error: unknown): boolean =>
-  /Failed to parse "String"|invalid cursor/i.test(
-    String((error as Error | null)?.message ?? error)
+  /Failed to parse "String"|invalid cursor/i.test(errorText(error))
+
+/**
+ * True when a build or simulation failed because the wallet's SUI coins cannot
+ * cover it. All of these arrive only as text: the SDK finds no coin to pay gas
+ * with, or the service finds the gas coins below the gas budget, or a split
+ * asks for more than the coins hold. The last can also name a token's coins,
+ * so it means SUI only when `isSuiSend` says that SUI is all that moves.
+ */
+const isSuiShortageError = (error: unknown, isSuiSend: boolean): boolean => {
+  const message = errorText(error)
+  return (
+    /No valid gas coins found/i.test(message) ||
+    /Balance of gas object .* is lower than the needed amount/i.test(message) ||
+    (isSuiSend && /Insufficient coin balance/i.test(message))
   )
+}
 
 export class SuiEngine extends CurrencyEngine<
   SuiTools,
@@ -102,7 +121,11 @@ export class SuiEngine extends CurrencyEngine<
           throw new Error('Unrecognized makeTx type')
         }
         const { unsignedTx, metadata } = makeTxParams
-        const { serialized, networkFee } = await this.buildAndDryRun(unsignedTx)
+        // A finished transaction does not say which coins it splits:
+        const { serialized, networkFee } = await this.buildAndDryRun(
+          unsignedTx,
+          false
+        )
 
         // For pre-built transactions, we can't determine the exact amount being sent
         // from the transaction data alone, so we set nativeAmount to '0'
@@ -155,12 +178,16 @@ export class SuiEngine extends CurrencyEngine<
    * Builds and simulates on a single node. The build resolves object versions
    * that the simulation then checks, so the pair has to see one node's view of
    * the chain. Each attempt deserializes its own `Transaction` so that a retry
-   * on the next node starts from the unresolved transaction.
+   * on the next node starts from the unresolved transaction. `isSuiSend` is
+   * true when the transaction moves no other coin than SUI.
    */
   async buildAndDryRun(
-    unsignedTx: string | Uint8Array
+    unsignedTx: string | Uint8Array,
+    isSuiSend: boolean
   ): Promise<{ serialized: Uint8Array; networkFee: string }> {
-    return await this.tools.withGraphqlNode(async call => {
+    const runOnNode = async (
+      call: GraphqlCaller
+    ): Promise<{ serialized: Uint8Array; networkFee: string }> => {
       const serialized = await Transaction.from(unsignedTx).build({
         client: makeSuiBuildClient(call)
       })
@@ -173,7 +200,20 @@ export class SuiEngine extends CurrencyEngine<
         )
       }
       return { serialized, networkFee: this.feeSum(simulation.gasUsed) }
-    })
+    }
+
+    // Once a node reports a shortage, that answer outranks the failures of the
+    // nodes tried after it:
+    let shortage: InsufficientFundsError | undefined
+    return await this.tools.withGraphqlNode(
+      async call =>
+        await runOnNode(call).catch((error: unknown) => {
+          if (isSuiShortageError(error, isSuiSend)) {
+            shortage = new InsufficientFundsError({ tokenId: null })
+          }
+          throw shortage ?? error
+        })
+    )
   }
 
   async queryBalance(): Promise<void> {
@@ -517,7 +557,8 @@ export class SuiEngine extends CurrencyEngine<
 
     tx.setSender(this.suiAddress)
     const { serialized, networkFee: estimatedFee } = await this.buildAndDryRun(
-      await tx.toJSON()
+      await tx.toJSON(),
+      tokenId == null
     )
     let networkFee = estimatedFee
 

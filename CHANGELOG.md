@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: (Sui) Report a send the wallet's SUI coins cannot cover as insufficient funds
+
 ## 4.111.0 (2026-12-16)
 
 - added: (Zcash) Custom lightwalletd server setting for wallet sync; when enabled, wallets sync through the first custom server
