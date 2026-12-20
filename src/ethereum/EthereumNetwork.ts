@@ -99,6 +99,7 @@ export type RpcMethod =
   | 'eth_call'
   | 'eth_getTransactionReceipt'
   | 'eth_estimateGas'
+  | 'eth_getBalance'
   | 'eth_getBlockByNumber'
   | 'eth_getCode'
   | 'eth_getTransactionCount'

@@ -1236,6 +1236,7 @@ const networkInfo: EthereumNetworkInfo = {
     maxTransactionCount: 100
   },
   supportsEIP1559: true,
+  chargesNewAccountGas: true,
   hdPathCoinType: 60,
   pluginMnemonicKeyName: 'ethereumMnemonic',
   pluginRegularKeyName: 'ethereumKey',
