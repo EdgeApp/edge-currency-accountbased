@@ -1,9 +1,4 @@
-import {
-  EdgeCurrencyEngineCallbacks,
-  EdgeCurrencyEngineOptions,
-  EdgeIo,
-  makeFakeIo
-} from 'edge-core-js'
+import { EdgeCurrencyEngineOptions, EdgeIo, makeFakeIo } from 'edge-core-js'
 import fetch from 'node-fetch'
 
 import { PluginEnvironment } from '../../src/common/innerPlugin'
@@ -11,6 +6,7 @@ import { EthereumEngine } from '../../src/ethereum/EthereumEngine'
 import type { EthereumTools } from '../../src/ethereum/EthereumTools'
 import { EthereumNetworkInfo } from '../../src/ethereum/ethereumTypes'
 import { currencyInfo } from '../../src/ethereum/info/ethereumInfo'
+import { fakeEngineCallbacks } from '../fake/fakeEngineCallbacks'
 import { fakeLog } from '../fake/fakeLog'
 
 export const TEST_WALLET = '0x0000000000000000000000000000000000000001'
@@ -18,37 +14,35 @@ export const USDC_TOKEN_ID = 'a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
 
 /**
  * An Ethereum engine that talks only to `servers` and holds 1 ETH and 1 USDC.
- * `plainGasLimit` is the chain's limit for a plain transfer.
+ * `plainGasLimit` is the chain's limit for a plain transfer, and
+ * `tokenGasLimit` its default for a token transfer. `gasPrice` replaces every
+ * fee level, in wei.
  */
 export async function makeGasEstimateEngine(
   servers: string[],
-  opts: { optimismRollup?: boolean; plainGasLimit?: string } = {}
+  opts: {
+    arbitrumRollup?: boolean
+    gasPrice?: string
+    nativeSendPrechargeWei?: string
+    optimismRollup?: boolean
+    plainGasLimit?: string
+    tokenGasLimit?: string
+  } = {}
 ): Promise<EthereumEngine> {
-  const { optimismRollup, plainGasLimit = '21000' } = opts
+  const {
+    arbitrumRollup,
+    gasPrice,
+    nativeSendPrechargeWei,
+    optimismRollup,
+    plainGasLimit = '21000',
+    tokenGasLimit = '300000'
+  } = opts
   const io: EdgeIo = {
     ...makeFakeIo(),
     fetch: fetch as unknown as EdgeIo['fetch']
   }
-  const noop = (): void => {}
-  const callbacks: EdgeCurrencyEngineCallbacks = {
-    onAddressChanged: noop,
-    onAddressesChecked: noop,
-    onBalanceChanged: noop,
-    onBlockHeightChanged: noop,
-    onNewTokens: noop,
-    onSeenTxCheckpoint: noop,
-    onStakingStatusChanged: noop,
-    onSubscribeAddresses: noop,
-    onSyncStatusChanged: noop,
-    onTokenBalanceChanged: noop,
-    onTransactions: noop,
-    onTransactionsChanged: noop,
-    onTxidsChanged: noop,
-    onUnactivatedTokenIdsChanged: noop,
-    onWcNewContractCall: noop
-  }
   const engineOpts: EdgeCurrencyEngineOptions = {
-    callbacks,
+    callbacks: fakeEngineCallbacks,
     customTokens: {},
     enabledTokenIds: [USDC_TOKEN_ID],
     log: fakeLog,
@@ -68,6 +62,11 @@ export async function makeGasEstimateEngine(
     pluginMnemonicKeyName: 'ethereumMnemonic',
     pluginRegularKeyName: 'ethereumKey',
     evmGasStationUrl: null,
+    arbitrumRollupParams:
+      arbitrumRollup === true
+        ? { nodeInterfaceAddress: '0x00000000000000000000000000000000000000C8' }
+        : undefined,
+    nativeSendPrechargeWei,
     optimismRollup,
     networkFees: {
       default: {
@@ -75,17 +74,17 @@ export async function makeGasEstimateEngine(
         baseFeeMultiplier: undefined,
         gasLimit: {
           regularTransaction: plainGasLimit,
-          tokenTransaction: '300000',
+          tokenTransaction: tokenGasLimit,
           minGasLimit: plainGasLimit
         },
         gasPrice: {
-          lowFee: '1000000001',
-          standardFeeLow: '40000000001',
-          standardFeeHigh: '300000000001',
+          lowFee: gasPrice ?? '1000000001',
+          standardFeeLow: gasPrice ?? '40000000001',
+          standardFeeHigh: gasPrice ?? '300000000001',
           standardFeeLowAmount: '100000000000000000',
           standardFeeHighAmount: '10000000000000000000',
-          highFee: '40000000001',
-          minGasPrice: '1000000000'
+          highFee: gasPrice ?? '40000000001',
+          minGasPrice: gasPrice ?? '1000000000'
         },
         minPriorityFee: '2000000000'
       }

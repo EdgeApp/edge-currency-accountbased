@@ -4,8 +4,9 @@
  * keyless ones from `ethereumInfo.ts`. Every call is a read: nothing is
  * signed or broadcast.
  *
- * Pins this odd-input catalog entry:
+ * Pins these odd-input catalog entries:
  * - EVM JSON-RPC eth_estimateGas: a swap route that reverts has no estimate
+ * - EVM JSON-RPC eth_estimateGas: a max swap reverts below the whole balance
  */
 import { assert } from 'chai'
 import { EdgeSpendInfo } from 'edge-core-js'
@@ -37,21 +38,28 @@ function wethCall(data: string): EdgeSpendInfo {
   }
 }
 
-async function estimateGas(server: string, data: string): Promise<any> {
+async function rpc(
+  server: string,
+  method: string,
+  params: unknown[]
+): Promise<any> {
   const response = await fetch(server, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      id: 1,
-      jsonrpc: '2.0',
-      method: 'eth_estimateGas',
-      params: [
-        { data, from: TEST_WALLET, gas: '0xffffff', to: WETH, value: '0x1' },
-        'latest'
-      ]
-    })
+    body: JSON.stringify({ id: 1, jsonrpc: '2.0', method, params })
   })
   return await response.json()
+}
+
+async function estimateGas(
+  server: string,
+  data: string,
+  value: string = '0x1'
+): Promise<any> {
+  return await rpc(server, 'eth_estimateGas', [
+    { data, from: TEST_WALLET, gas: '0xffffff', to: WETH, value },
+    'latest'
+  ])
 }
 
 describe('eth_estimateGas for a contract call', function () {
@@ -77,15 +85,27 @@ describe('eth_estimateGas for a contract call', function () {
       tx => `quoted with a gas limit of ${String(tx.otherParams?.gas)}`,
       (error: unknown) => (error instanceof Error ? error.message : 'unknown')
     )
-    assert.strictEqual(
-      outcome,
-      'Unable to estimate gas limit. Please try again later'
-    )
+    assert.match(outcome, /^Unable to estimate gas limit: .*revert/i)
   })
 
   it('estimates the working call above a plain transfer', async function () {
     const engine = await makeGasEstimateEngine(SERVERS)
     const tx = await engine.makeSpend(wethCall(DEPOSIT))
     assert.isAbove(Number(tx.otherParams?.gas), 42000)
+  })
+
+  it('estimates a call that sends the whole balance', async function () {
+    const replies = await Promise.all(
+      SERVERS.map(async server => {
+        const balance = await rpc(server, 'eth_getBalance', [
+          TEST_WALLET,
+          'latest'
+        ])
+        assert.isAbove(Number(balance.result), 0)
+        return await estimateGas(server, DEPOSIT, balance.result)
+      }).map(async reply => await reply.catch(() => undefined))
+    )
+    const estimates = replies.filter(reply => Number(reply?.result) > 21000)
+    assert.isAbove(estimates.length, 0, JSON.stringify(replies))
   })
 })
