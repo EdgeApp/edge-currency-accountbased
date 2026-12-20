@@ -224,7 +224,6 @@ export const builtinTokens: EdgeTokenMap = {
     displayName: 'Basic Attention Token',
     denominations: [{ name: 'BAT', multiplier: '1000000000000000000' }],
     networkLocation: {
-      overrideGasLimit: '75000',
       contractAddress: '0x0D8775F648430679A709E98d2b0Cb6250d2887EF'
     }
   },

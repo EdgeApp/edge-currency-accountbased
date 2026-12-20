@@ -283,3 +283,36 @@ describe('Gas limit for a native transfer', function () {
     }
   })
 })
+
+describe('Gas limit for a BAT transfer', function () {
+  // Loading the inner plugin compiles it, which can outrun mocha's default:
+  this.timeout(30000)
+
+  it('follows the estimate for the recipient', async function () {
+    const tokenId = '0d8775f648430679a709e98d2b0cb6250d2887ef'
+    const node = new FakeNode()
+    node.replies.eth_getCode = '0x6001'
+    const engine = await makeEvmTestEngine({
+      fetch: node.fetch,
+      nativeBalance: BALANCE,
+      pluginId: 'ethereum',
+      publicKey: WALLET
+    })
+    await engine.changeEnabledTokenIds([tokenId])
+    engine.walletLocalData.totalBalances[tokenId] = BALANCE
+
+    // A first-time holder, measured on Sepolia, which already charges the
+    // EIP-2780 prices, then a recipient that already holds BAT:
+    for (const estimate of [142191, 35000]) {
+      node.replies.eth_estimateGas = decimalToHex(estimate.toString())
+      const transaction = await engine.makeSpend({
+        tokenId,
+        spendTargets: [{ publicAddress: RECIPIENT, nativeAmount: '1' }]
+      })
+      assert.strictEqual(
+        transaction.otherParams?.gas,
+        (2 * estimate).toString()
+      )
+    }
+  })
+})
