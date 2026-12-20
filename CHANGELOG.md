@@ -3,6 +3,7 @@
 ## Unreleased
 
 - fixed: (Sui) Report a send the wallet's SUI coins cannot cover as insufficient funds
+- fixed: (EVM) Refuse a contract call, such as a swap, when its gas limit cannot be estimated
 
 ## 4.111.0 (2026-12-16)
 

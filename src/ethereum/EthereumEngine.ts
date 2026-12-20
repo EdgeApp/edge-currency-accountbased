@@ -1,6 +1,6 @@
 import { Common } from '@ethereumjs/common'
 import { TransactionFactory, TypedTxData } from '@ethereumjs/tx'
-import { add, ceil, div, gt, lt, lte, max, mul, sub } from 'biggystring'
+import { add, ceil, div, gt, gte, lt, lte, max, mul, sub } from 'biggystring'
 import { asMaybe, asObject, asOptional, asString } from 'cleaners'
 import {
   EdgeCurrencyEngine,
@@ -442,18 +442,29 @@ export class EthereumEngine extends CurrencyEngine<
   }
 
   /**
-   * Returns the gasLimit from eth_estimateGas RPC call.
+   * Returns the gasLimit from eth_estimateGas RPC call, or the limit from
+   * `miningFees` when the call fails. With `requireCallEstimate`, a contract
+   * call whose only other limit is a plain transfer's throws instead, since
+   * every node refuses call data at that limit. An estimate below the chain's
+   * minimum is no failure: the minimum covers the call.
    */
   async estimateGasLimit(context: {
     contractAddress: string | undefined
     estimateGasParams: EthereumEstimateGasParams
     miningFees: EthereumMiningFees
     publicAddress: string
+    requireCallEstimate?: boolean
   }): Promise<string> {
-    const { estimateGasParams, miningFees } = context
-    const hasUserMemo = estimateGasParams[0].data != null
+    const {
+      estimateGasParams,
+      miningFees,
+      requireCallEstimate = false
+    } = context
+    const { data } = estimateGasParams[0]
+    const hasUserMemo = data != null
 
     let gasLimitReturn = miningFees.gasLimit
+    let hasEstimate = false
     try {
       // Determine if recipient is a normal or contract address
       const getCodeResult = await this.ethNetwork.multicastRpc('eth_getCode', [
@@ -487,6 +498,8 @@ export class EthereumEngine extends CurrencyEngine<
               parseInt(estimateGasResult.result.result, 16).toString(),
               '0'
             )
+            // No EVM transaction costs less, so a lower figure is a bad reply:
+            hasEstimate = gte(gasLimitReturn, '21000')
             if (sendingToContract) {
               // Overestimate (double) gas limit to reduce chance of failure when sending
               // to a contract. This includes sending any ERC20 token, sending ETH
@@ -537,6 +550,18 @@ export class EthereumEngine extends CurrencyEngine<
       // BOB: Use RPC estimate as-is; amount computation will reserve extra.
     } catch (e: any) {
       this.error(`makeSpend Error determining gas limit `, e)
+
+      const { regularTransaction = '21000' } =
+        this.networkInfo.networkFees.default.gasLimit ?? {}
+      if (
+        requireCallEstimate &&
+        !hasEstimate &&
+        data != null &&
+        data !== '0x' &&
+        lte(gasLimitReturn, regularTransaction)
+      ) {
+        throw new Error('Unable to estimate gas limit. Please try again later')
+      }
     }
 
     return gasLimitReturn
@@ -1413,7 +1438,10 @@ export class EthereumEngine extends CurrencyEngine<
           'latest'
         ],
         miningFees,
-        publicAddress
+        publicAddress,
+        // A call that follows a pending transaction, such as an approval, can
+        // revert in the estimate and still succeed once that one is mined:
+        requireCallEstimate: !skipChecks && pendingTxs.length === 0
       })
       // Ensure we never drop below cached gasLimit if present
       if (useCachedFees && this.lastMaxSpendable?.gasLimit != null) {
