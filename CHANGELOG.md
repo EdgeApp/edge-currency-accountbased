@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- fixed: (Ethereum) Gas limit for ETH sends to new addresses after the Glamsterdam upgrade
+- fixed: (Ethereum) Gas limit for BAT sends to new holders after the Glamsterdam upgrade
+
 ## 4.111.0 (2026-12-16)
 
 - added: (Zcash) Custom lightwalletd server setting for wallet sync; when enabled, wallets sync through the first custom server

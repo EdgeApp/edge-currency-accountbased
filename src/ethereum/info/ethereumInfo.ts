@@ -224,7 +224,8 @@ export const builtinTokens: EdgeTokenMap = {
     displayName: 'Basic Attention Token',
     denominations: [{ name: 'BAT', multiplier: '1000000000000000000' }],
     networkLocation: {
-      overrideGasLimit: '75000',
+      // A first-time holder costs 142,191 gas under EIP-2780:
+      overrideGasLimit: '200000',
       contractAddress: '0x0D8775F648430679A709E98d2b0Cb6250d2887EF'
     }
   },
@@ -1236,6 +1237,7 @@ const networkInfo: EthereumNetworkInfo = {
     maxTransactionCount: 100
   },
   supportsEIP1559: true,
+  chargesNewAccountGas: true,
   hdPathCoinType: 60,
   pluginMnemonicKeyName: 'ethereumMnemonic',
   pluginRegularKeyName: 'ethereumKey',
