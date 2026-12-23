@@ -1364,6 +1364,18 @@ export class EthereumEngine extends CurrencyEngine<
       // this is the only supported way for the EVM plugin to handle more than
       // one pending transaction broadcast.
       nonceUsed = add(this.otherData.nextNonce, pendingTxs.length.toString())
+      // The count falls short when a dropped transaction, which is not in
+      // `pendingTxs`, still sits between the mined nonces and theirs. Go past
+      // every nonce they hold, so this spend cannot replace one of them.
+      // A nonce the caller named is not checked and may not be a number, so such
+      // a transaction is only counted.
+      for (const pendingTx of pendingTxs) {
+        const pendingNonce: string | undefined =
+          pendingTx.otherParams?.nonceUsed
+        if (pendingNonce != null && /^\d+$/.test(pendingNonce)) {
+          nonceUsed = max(nonceUsed, add(pendingNonce, '1'))
+        }
+      }
     }
 
     const { contractAddress, data, value } = this.getTxParameterInformation(
@@ -1821,8 +1833,14 @@ export class EthereumEngine extends CurrencyEngine<
     )
 
     // Transaction checks:
-    // The transaction must be found and not confirmed or dropped.
-    if (replacedTx == null || replacedTx.blockHeight !== 0) {
+    // The transaction must be found and not confirmed or dropped. A newer
+    // send may have taken a dropped transaction's nonce, so accelerating the
+    // dropped one could replace that newer payment.
+    if (
+      replacedTx == null ||
+      replacedTx.blockHeight !== 0 ||
+      replacedTx.confirmations === 'dropped'
+    ) {
       return null
     }
     // Other params checks:

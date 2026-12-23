@@ -14,7 +14,11 @@ import { EdgeTokenId, EdgeTransaction, JsonObject } from 'edge-core-js/types'
 import parse from 'url-parse'
 
 import { asMaybeContractLocation } from '../../common/tokenHelpers'
-import { decimalToHex, hexToDecimal } from '../../common/utils'
+import {
+  decimalToHex,
+  hexToDecimal,
+  normalizeAddress
+} from '../../common/utils'
 import { EthereumEngine } from '../EthereumEngine'
 import {
   EdgeTransactionsBlockHeightTuple,
@@ -431,28 +435,76 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
    * back from `fetchTxs` and its unconfirmed row would keep blocking further
    * sends. The wallet's own still-unconfirmed rows are looked up by receipt
    * and the failed ones reported with their fee.
+   *
+   * A dropped row blocks nothing, but is still looked up so that one that
+   * reverted shows as failed with its fee. Its lookups end once its nonce is
+   * settled, so dropped rows do not add to every later sync. One without a
+   * nonce is skipped, since nothing could end its lookups.
    */
   private async fetchFailedSends(
     baseUrl: string,
     tokenId: EdgeTokenId
   ): Promise<EdgeTransaction[]> {
-    const pending = (
+    const unminedSends = (
       this.ethEngine.transactionList[tokenId ?? ''] ?? []
     ).filter(tx => tx.blockHeight === 0 && tx.isSend)
-    if (pending.length === 0) return []
+    const settledNonces = unminedSends.some(
+      tx => tx.confirmations === 'dropped'
+    )
+      ? this.getSettledNonces()
+      : new Map<string, string>()
+    const sendsToLookUp = unminedSends.filter(tx => {
+      if (tx.confirmations !== 'dropped') return true
+      const nonceUsed: string | undefined = tx.otherParams?.nonceUsed
+      if (nonceUsed == null) return false
+      // The same transaction in another asset's list does not settle its own
+      // nonce, since this asset's row still needs the receipt:
+      const minedTxid = settledNonces.get(nonceUsed)
+      return minedTxid == null || minedTxid === normalizeAddress(tx.txid)
+    })
+    if (sendsToLookUp.length === 0) return []
 
     const txDetails = await this.fetchTxDetails(
       baseUrl,
-      pending.map(tx => tx.txid)
+      sendsToLookUp.map(tx => tx.txid)
     )
     const failed: EdgeTransaction[] = []
-    for (const tx of pending) {
+    for (const tx of sendsToLookUp) {
       const details = txDetails.get(tx.txid.toLowerCase())
       // Not mined yet, or mined fine (asset transfers report those):
       if (details == null || details.succeeded !== false) continue
       failed.push(makeFailedSend(tx, details))
     }
     return failed
+  }
+
+  /**
+   * The nonces of the wallet's own mined transactions, across every token,
+   * each with the normalized txid that used it.
+   *
+   * Only rows whose `from` is the wallet count, since any other row carries
+   * another account's nonce. One kind still gets through: a token transfer
+   * pulled by another account (its `transferFrom` spent an allowance), when
+   * the row came from the `evmscan` or `blockscout` history fallback. Those
+   * store the transfer's `from`, the wallet, beside the other account's nonce.
+   * Such a row can settle a nonce early, and the only cost is that a dropped
+   * send that reverted stays `dropped` instead of `failed`.
+   */
+  private getSettledNonces(): Map<string, string> {
+    const { transactionList, walletLocalData } = this.ethEngine
+    const address = walletLocalData.publicKey.toLowerCase()
+    const settledNonces = new Map<string, string>()
+    for (const txs of Object.values(transactionList)) {
+      for (const tx of txs) {
+        if (tx.blockHeight <= 0) continue
+        const { from, nonceUsed }: Partial<EthereumTxOtherParams> =
+          tx.otherParams ?? {}
+        if (nonceUsed != null && from?.[0]?.toLowerCase() === address) {
+          settledNonces.set(nonceUsed, normalizeAddress(tx.txid))
+        }
+      }
+    }
+    return settledNonces
   }
 
   /**

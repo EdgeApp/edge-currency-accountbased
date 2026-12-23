@@ -627,11 +627,16 @@ export class CurrencyEngine<
     this.txIdList[safeTokenId] = txIdList
   }
 
+  /**
+   * The transactions that still count as pending, across every token.
+   * A dropped one is left out: it could still be mined, but it may never get
+   * a block height, and would then block `makeSpend` for good.
+   */
   protected getUnconfirmedTxs(): EdgeTransaction[] {
     const transactions: EdgeTransaction[] = []
     for (const tokenId of Object.keys(this.transactionList)) {
       for (const tx of this.transactionList[tokenId]) {
-        if (tx.blockHeight === 0) {
+        if (tx.blockHeight === 0 && tx.confirmations !== 'dropped') {
           transactions.push(tx)
         }
       }
