@@ -3,6 +3,7 @@
 ## Unreleased
 
 - fixed: (EVM) Allow new sends when an earlier transaction was dropped
+- fixed: (EVM) Mark a transaction as dropped once an accelerated transaction replaces it
 
 ## 4.111.0 (2026-12-16)
 

@@ -2,13 +2,17 @@ import { assert } from 'chai'
 import {
   EdgeFetchFunction,
   EdgeFetchResponse,
+  EdgeIo,
   EdgeSpendInfo,
   EdgeTokenId,
   EdgeTransaction,
+  EdgeTransactionEvent,
   makeFakeIo
 } from 'edge-core-js'
 import { describe, it } from 'mocha'
 
+import { MAX_TRANSACTIONS } from '../../src/common/CurrencyEngine'
+import { TRANSACTION_STORE_FILE } from '../../src/common/types'
 import { EthereumEngine } from '../../src/ethereum/EthereumEngine'
 import {
   EthereumNetworkInfo,
@@ -20,6 +24,7 @@ import {
   networkInfo
 } from '../../src/ethereum/info/ethereumInfo'
 import { expectRejection } from '../expectRejection'
+import { fakeEngineCallbacks } from '../fake/fakeEngineCallbacks'
 import { makeFakeEthereumEngine } from '../fake/fakeEthereumEngine'
 
 const WALLET = '0x1a642f0E3c3aF545E7AcBD38b07251B3990914F1'
@@ -75,15 +80,30 @@ const fakeFetch: EdgeFetchFunction = async (_uri, opts) => {
   return response as EdgeFetchResponse
 }
 
-async function makeEngine(): Promise<EthereumEngine> {
+interface EngineOpts {
+  /** Collects each `onTransactions` call. */
+  calls?: EdgeTransactionEvent[][]
+  /** Defaults to an empty one. */
+  disklet?: EdgeIo['disklet']
+  /** Set once a wallet has synced; the stored history then loads on demand. */
+  seenTxCheckpoint?: string
+}
+
+async function makeEngine(opts: EngineOpts = {}): Promise<EthereumEngine> {
+  const { calls = [], disklet = makeFakeIo().disklet, seenTxCheckpoint } = opts
   const engine = await makeFakeEthereumEngine({
     address: WALLET,
     balance: BALANCE,
     builtinTokens,
+    callbacks: {
+      ...fakeEngineCallbacks,
+      onTransactions: events => calls.push(events)
+    },
     currencyInfo,
     enabledTokenIds: [USDC],
-    io: { ...makeFakeIo(), fetch: fakeFetch, fetchCors: fakeFetch },
-    networkInfo: testNetworkInfo
+    io: { ...makeFakeIo(), disklet, fetch: fakeFetch, fetchCors: fakeFetch },
+    networkInfo: testNetworkInfo,
+    seenTxCheckpoint
   })
   engine.otherData.nextNonce = NEXT_NONCE
   return engine
@@ -148,6 +168,39 @@ function storeSend(
     lastSeenTime: Date.now() / 1000 - hours * HOUR
   }
   return tx
+}
+
+/** The same send once a server reports it in a block */
+function makeMinedSend(txid?: string): EdgeTransaction {
+  return { ...makeSend(txid), blockHeight: BLOCK_HEIGHT - 10 }
+}
+
+/** Fills the native list with mined rows until only `room` more fit. */
+function fillList(engine: EthereumEngine, room: number): void {
+  engine.transactionList[''] = Array.from(
+    { length: MAX_TRANSACTIONS - room },
+    (_, i) => makeMinedSend(`0x${i.toString(16).padStart(64, '0')}`)
+  )
+}
+
+/** Accelerates a stored send, up to the point where the app saves the result. */
+async function replaceSend(
+  engine: EthereumEngine,
+  old: EdgeTransaction,
+  txid: string = NEW_TXID
+): Promise<EdgeTransaction> {
+  const faster = await engine.accelerate(old)
+  if (faster == null) throw new Error('The send cannot be accelerated')
+  return { ...faster, txid }
+}
+
+/** What the user sees of each transaction, by txid */
+function summarize(txs: EdgeTransaction[]): { [txid: string]: string } {
+  const out: { [txid: string]: string } = {}
+  for (const tx of txs) {
+    out[tx.txid] = `${String(tx.confirmations)} ${tx.nativeAmount}`
+  }
+  return out
 }
 
 describe('EthereumEngine with a dropped transaction', function () {
@@ -309,5 +362,207 @@ describe('EthereumEngine with a dropped transaction', function () {
     engine.updateBlockHeight(BLOCK_HEIGHT + 1)
     assert.strictEqual(old.confirmations, 'dropped')
     assert.isNull(await engine.accelerate(offer))
+  })
+})
+
+describe('EthereumEngine with a replaced transaction', function () {
+  it('marks the replaced transaction dropped and sends it to the core', async function () {
+    const calls: EdgeTransactionEvent[][] = []
+    const engine = await makeEngine({ calls })
+    const old = storeSend(engine, 1)
+    const lastSeenTime: number = old.otherParams?.lastSeenTime
+    const metadata = { name: 'Alice' }
+    const replacement = { ...(await replaceSend(engine, old)), metadata }
+    engine.sendTransactionEvents()
+    calls.length = 0
+
+    await engine.saveTx(replacement)
+    const expected = {
+      [OLD_TXID]: 'dropped 0',
+      [NEW_TXID]: `unconfirmed ${replacement.nativeAmount}`
+    }
+    assert.notStrictEqual(replacement.nativeAmount, '0')
+    assert.deepEqual(summarize(engine.transactionList['']), expected)
+    assert.lengthOf(calls, 1)
+    assert.lengthOf(calls[0], 2)
+    assert.deepEqual(
+      summarize(calls[0].map(event => event.transaction)),
+      expected
+    )
+
+    // The old row takes the new metadata, but was not just seen:
+    const dropped = engine.transactionList[''].find(tx => tx.txid === OLD_TXID)
+    assert.deepEqual(dropped?.metadata, metadata)
+    assert.strictEqual(dropped?.otherParams?.lastSeenTime, lastSeenTime)
+  })
+
+  it('writes the mark to disk', async function () {
+    const { disklet } = makeFakeIo()
+    const engine = await makeEngine({ disklet })
+    const old = storeSend(engine, 1)
+    // The pending row is already on disk when the replacement is saved:
+    // eslint-disable-next-line @typescript-eslint/dot-notation
+    await engine['saveWalletLoop']()
+    await engine.saveTx(await replaceSend(engine, old))
+    // eslint-disable-next-line @typescript-eslint/dot-notation
+    await engine['saveWalletLoop']()
+
+    const saved = JSON.parse(await disklet.getText(TRANSACTION_STORE_FILE))
+    assert.strictEqual(summarize(saved[''])[OLD_TXID], 'dropped 0')
+
+    const reloaded = await makeEngine({ disklet })
+    assert.strictEqual(
+      summarize(reloaded.transactionList[''])[OLD_TXID],
+      'dropped 0'
+    )
+  })
+
+  it('marks a replaced token transaction', async function () {
+    const engine = await makeEngine()
+    const old = storeSend(engine, 1, makeSend(OLD_TXID, USDC))
+
+    await engine.saveTx(await replaceSend(engine, old))
+    assert.deepEqual(summarize(engine.transactionList[USDC]), {
+      [OLD_TXID]: 'dropped 0',
+      [NEW_TXID]: 'unconfirmed -1000000'
+    })
+  })
+
+  for (const tokenId of [null, USDC]) {
+    const asset = tokenId == null ? 'native' : 'token'
+    it(`saves a ${asset} replacement whose original is gone`, async function () {
+      const engine = await makeEngine()
+      const old = storeSend(engine, 1, makeSend(OLD_TXID, tokenId))
+      const replacement = await replaceSend(engine, old)
+
+      // A resync between accelerating and saving empties the stored rows:
+      await engine.clearBlockchainCache()
+      await engine.saveTx(replacement)
+      assert.deepEqual(summarize(engine.transactionList[tokenId ?? '']), {
+        [NEW_TXID]: `unconfirmed ${replacement.nativeAmount}`
+      })
+    })
+  }
+
+  it('keeps the original pending when the list has no room for the replacement', async function () {
+    const engine = await makeEngine()
+    fillList(engine, 1)
+    const old = storeSend(engine, 1)
+    await engine.saveTx(await replaceSend(engine, old))
+
+    const rows = summarize(engine.transactionList[''])
+    assert.strictEqual(rows[OLD_TXID], 'unconfirmed -1021000')
+    assert.notProperty(rows, NEW_TXID)
+    await expectRejection(engine.makeSpend(nativeSpend), PENDING_ERROR)
+  })
+
+  it('marks the original in a full list that already holds the replacement', async function () {
+    const engine = await makeEngine()
+    fillList(engine, 2)
+    const replacement = await replaceSend(engine, storeSend(engine, 1))
+    // A server reports the replacement before the app saves it:
+    engine.addTransaction(null, { ...replacement })
+    await engine.saveTx(replacement)
+
+    const rows = summarize(engine.transactionList[''])
+    assert.strictEqual(rows[OLD_TXID], 'dropped 0')
+    assert.strictEqual(
+      rows[NEW_TXID],
+      `unconfirmed ${replacement.nativeAmount}`
+    )
+  })
+
+  it('spends on top of the replacement', async function () {
+    const engine = await makeEngine()
+    const replacement = await replaceSend(engine, storeSend(engine, 1))
+    await engine.saveTx(replacement)
+
+    const tx = await engine.makeSpend({
+      ...nativeSpend,
+      pendingTxs: [replacement]
+    })
+    assert.strictEqual(tx.otherParams?.nonceUsed, '8')
+  })
+
+  it('replaces a replacement', async function () {
+    const engine = await makeEngine()
+    const first = await replaceSend(engine, storeSend(engine, 1))
+    await engine.saveTx(first)
+    const second = await replaceSend(engine, first, OTHER_TXID)
+    await engine.saveTx(second)
+
+    assert.strictEqual(second.otherParams?.nonceUsed, NEXT_NONCE)
+    assert.deepEqual(summarize(engine.transactionList['']), {
+      [OLD_TXID]: 'dropped 0',
+      [NEW_TXID]: 'dropped 0',
+      [OTHER_TXID]: `unconfirmed ${second.nativeAmount}`
+    })
+    const tx = await engine.makeSpend({ ...nativeSpend, pendingTxs: [second] })
+    assert.strictEqual(tx.otherParams?.nonceUsed, '8')
+  })
+
+  it('keeps the mark when the history loads after a sync', async function () {
+    const { disklet } = makeFakeIo()
+    const engine = await makeEngine({ disklet })
+    const replacement = await replaceSend(engine, storeSend(engine, 1))
+    await engine.saveTx(replacement)
+    // eslint-disable-next-line @typescript-eslint/dot-notation
+    await engine['saveWalletLoop']()
+
+    // A server reports the mined replacement before the stored rows load:
+    const reloaded = await makeEngine({ disklet, seenTxCheckpoint: '1' })
+    reloaded.updateBlockHeight(BLOCK_HEIGHT)
+    assert.isEmpty(reloaded.transactionList[''])
+    reloaded.addTransaction(null, {
+      ...replacement,
+      blockHeight: BLOCK_HEIGHT - 10,
+      confirmations: undefined
+    })
+    await reloaded.getTransactions({ tokenId: null })
+
+    assert.deepEqual(summarize(reloaded.transactionList['']), {
+      [OLD_TXID]: 'dropped 0',
+      [NEW_TXID]: `confirmed ${replacement.nativeAmount}`
+    })
+    await reloaded.makeSpend(nativeSpend)
+  })
+
+  it('keeps a mined transaction confirmed', async function () {
+    const calls: EdgeTransactionEvent[][] = []
+    const engine = await makeEngine({ calls })
+    engine.updateBlockHeight(BLOCK_HEIGHT)
+    const replacement = await replaceSend(engine, storeSend(engine, 1))
+    engine.addTransaction(null, makeMinedSend())
+    engine.sendTransactionEvents()
+    calls.length = 0
+
+    await engine.saveTx(replacement)
+    assert.strictEqual(
+      summarize(engine.transactionList[''])[OLD_TXID],
+      'confirmed -1021000'
+    )
+    assert.deepEqual(
+      calls.flat().map(event => event.transaction.txid),
+      [NEW_TXID]
+    )
+  })
+
+  it('confirms a replaced transaction that is mined after all', async function () {
+    const calls: EdgeTransactionEvent[][] = []
+    const engine = await makeEngine({ calls })
+    engine.updateBlockHeight(BLOCK_HEIGHT)
+    await engine.saveTx(await replaceSend(engine, storeSend(engine, 1)))
+    calls.length = 0
+
+    engine.addTransaction(null, makeMinedSend())
+    engine.sendTransactionEvents()
+    const expected = 'confirmed -1021000'
+    assert.strictEqual(
+      summarize(engine.transactionList[''])[OLD_TXID],
+      expected
+    )
+    assert.deepEqual(summarize(calls.flat().map(event => event.transaction)), {
+      [OLD_TXID]: expected
+    })
   })
 })
