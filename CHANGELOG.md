@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- changed: (Filecoin) Show a wallet's private and public keys without waiting for its engine to load
 - fixed: (EOS, Telos, WAX) Stop showing "undefined" as the owner key in the private key display of a wallet that has no owner key
 
 ## 4.111.0 (2026-12-16)

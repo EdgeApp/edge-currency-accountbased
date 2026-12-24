@@ -308,17 +308,6 @@ export class FilecoinEngine extends CurrencyEngine<
     return edgeTransaction
   }
 
-  getDisplayPrivateSeed(privateKeys: JsonObject): string {
-    const filecoinPrivateKeys = asFilecoinPrivateKeys(this.pluginId)(
-      privateKeys
-    )
-    return filecoinPrivateKeys.mnemonic
-  }
-
-  getDisplayPublicSeed(): string {
-    return this.walletInfo.keys.publicKey
-  }
-
   //
   // Filecoin Engine Specific
   //

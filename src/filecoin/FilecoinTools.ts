@@ -29,6 +29,7 @@ import { getLegacyDenomination, mergeDeeply } from '../common/utils'
 import {
   asFilecoinPrivateKeys,
   asFilPublicKey,
+  asSafeFilecoinWalletInfo,
   FilecoinInfoPayload,
   FilecoinNetworkInfo
 } from './filecoinTypes'
@@ -49,6 +50,19 @@ export class FilecoinTools implements EdgeCurrencyTools {
     this.io = io
     this.networkInfo = networkInfo
     this.derivationPath = `m/44'/${this.networkInfo.hdPathCoinType}'/0'/0/0`
+  }
+
+  async getDisplayPrivateKey(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<string> {
+    const { pluginId } = this.currencyInfo
+    const keys = asFilecoinPrivateKeys(pluginId)(privateWalletInfo.keys)
+    return keys.mnemonic
+  }
+
+  async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {
+    const { keys } = asSafeFilecoinWalletInfo(publicWalletInfo)
+    return keys.publicKey
   }
 
   isValidAddress(addressString: string): boolean {
