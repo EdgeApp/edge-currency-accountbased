@@ -4,6 +4,7 @@ import { Buffer } from 'buffer'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeGetTokenDetailsFilter,
   EdgeIo,
@@ -17,6 +18,7 @@ import EthereumUtil from 'ethereumjs-util'
 import hdKey from 'ethereumjs-wallet/hdkey'
 import { ethers } from 'ethers'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { asMaybeContractLocation, validateToken } from '../common/tokenHelpers'
 import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
@@ -73,9 +75,30 @@ export class EthereumTools implements EdgeCurrencyTools {
     return `Seed Phrase:\n${keys.mnemonic}\n\nPrivate Key:\n${keys.privateKey}`
   }
 
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { pluginId } = this.currencyInfo
+    const keys = asEthereumPrivateKeys(pluginId)(privateWalletInfo.keys)
+    return makeKeyParts([
+      { name: 'mnemonic', value: keys.mnemonic, secret: true },
+      { name: 'privateKey', value: keys.privateKey, secret: true },
+      { name: 'derivationPath', value: keys.derivationPath, secret: false }
+    ])
+  }
+
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {
     const { keys } = asSafeEthWalletInfo(publicWalletInfo)
     return keys.publicKey
+  }
+
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeEthWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.publicKey, secret: false }
+    ])
   }
 
   async importPrivateKey(userInput: string): Promise<Object> {

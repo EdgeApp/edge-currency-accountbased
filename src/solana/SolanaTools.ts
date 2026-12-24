@@ -15,6 +15,7 @@ import * as ed25519 from 'ed25519-hd-key'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeFetchFunction,
   EdgeGetTokenDetailsFilter,
@@ -29,6 +30,7 @@ import {
 } from 'edge-core-js/types'
 import { base16 } from 'rfc4648'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { asyncWaterfall } from '../common/promiseUtils'
 import { validateToken } from '../common/tokenHelpers'
@@ -92,9 +94,31 @@ export class SolanaTools implements EdgeCurrencyTools {
     return keys.mnemonic ?? keys.base58Key ?? keys.privateKey
   }
 
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { pluginId } = this.currencyInfo
+    const keys = asSolanaPrivateKeys(pluginId)(privateWalletInfo.keys)
+    // The hex key matters only when there is no phrase or base58 key:
+    const hexKey = keys.mnemonic == null ? keys.privateKey : undefined
+    return makeKeyParts([
+      { name: 'mnemonic', value: keys.mnemonic, secret: true },
+      { name: 'privateKey', value: keys.base58Key ?? hexKey, secret: true }
+    ])
+  }
+
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {
     const { keys } = asSafeSolanaWalletInfo(publicWalletInfo)
     return keys.publicKey
+  }
+
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeSolanaWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.publicKey, secret: false }
+    ])
   }
 
   async importPrivateKey(input: string): Promise<JsonObject> {

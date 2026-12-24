@@ -2,6 +2,7 @@ import { mul, toFixed } from 'biggystring'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeFetchFunction,
   EdgeIo,
@@ -15,6 +16,7 @@ import {
 import { CppBridge } from 'react-native-monero/lib/src/CppBridge'
 import { base64 } from 'rfc4648'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { parseUriCommon } from '../common/uriHelpers'
 import {
@@ -238,9 +240,40 @@ export class MoneroTools implements EdgeCurrencyTools {
     return `Seed Phrase:\n${moneroKey}${birthdayHeightString}`
   }
 
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { pluginId } = this.currencyInfo
+    const keys = asMoneroPrivateKeys(pluginId)(privateWalletInfo.keys)
+    return makeKeyParts([
+      { name: 'mnemonic', value: keys.moneroKey, secret: true },
+      { name: 'birthdayHeight', value: keys.birthdayHeight, secret: false }
+    ])
+  }
+
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {
     const { keys } = asSafeMoneroWalletInfo(publicWalletInfo)
     return keys.moneroViewKeyPrivate
+  }
+
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeMoneroWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.moneroAddress, secret: false },
+      {
+        name: 'privateViewKey',
+        value: keys.moneroViewKeyPrivate,
+        secret: true
+      },
+      { name: 'publicViewKey', value: keys.moneroViewKeyPublic, secret: false },
+      {
+        name: 'publicSpendKey',
+        value: keys.moneroSpendKeyPublic,
+        secret: false
+      }
+    ])
   }
 
   async importPrivateKey(

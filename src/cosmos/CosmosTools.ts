@@ -8,6 +8,7 @@ import { chains } from 'chain-registry'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeFetchFunction,
   EdgeIo,
@@ -20,6 +21,7 @@ import {
 } from 'edge-core-js/types'
 import { base16 } from 'rfc4648'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import {
   asMaybeContractLocation,
@@ -103,9 +105,29 @@ export class CosmosTools implements EdgeCurrencyTools {
     return keys.mnemonic
   }
 
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { pluginId } = this.currencyInfo
+    const keys = asCosmosPrivateKeys(pluginId)(privateWalletInfo.keys)
+    return makeKeyParts([
+      { name: 'mnemonic', value: keys.mnemonic, secret: true }
+    ])
+  }
+
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {
     const { keys } = asSafeCosmosWalletInfo(publicWalletInfo)
     return keys.publicKey
+  }
+
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeCosmosWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.bech32Address, secret: false },
+      { name: 'publicKey', value: keys.publicKey, secret: false }
+    ])
   }
 
   async importPrivateKey(input: string): Promise<JsonObject> {
