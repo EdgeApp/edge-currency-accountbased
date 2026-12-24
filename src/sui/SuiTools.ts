@@ -10,6 +10,7 @@ import { entropyToMnemonic, validateMnemonic } from 'bip39'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeIo,
   EdgeMetaToken,
@@ -21,6 +22,7 @@ import {
 } from 'edge-core-js/types'
 import { base16, base64 } from 'rfc4648'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { promiseAny, timeout } from '../common/promiseUtils'
 import { asMaybeContractLocation, validateToken } from '../common/tokenHelpers'
@@ -286,6 +288,21 @@ export class SuiTools implements EdgeCurrencyTools {
     if (keys.displayKey != null) return keys.displayKey
     if (keys.privateKey != null) return keys.privateKey
     throw new Error('NoPrivateKey')
+  }
+
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { pluginId } = this.currencyInfo
+    const keys = asSuiPrivateKeys(pluginId)(privateWalletInfo.keys)
+    // The hex key matters only when there is no phrase or display key:
+    const hexKey = keys.mnemonic == null ? keys.privateKey : undefined
+    const parts = makeKeyParts([
+      { name: 'mnemonic', value: keys.mnemonic, secret: true },
+      { name: 'privateKey', value: keys.displayKey ?? hexKey, secret: true }
+    ])
+    if (parts.length === 0) throw new Error('NoPrivateKey')
+    return parts
   }
 
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {

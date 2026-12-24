@@ -3,6 +3,7 @@ import { entropyToMnemonic, mnemonicToSeed, validateMnemonic } from 'bip39'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeIo,
   EdgeLog,
@@ -16,6 +17,7 @@ import EthereumUtil from 'ethereumjs-util'
 import hdKey from 'ethereumjs-wallet/hdkey'
 import TronWeb from 'tronweb'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { parsePixKey } from '../common/smartPay'
 import { asMaybeContractLocation, validateToken } from '../common/tokenHelpers'
@@ -61,6 +63,18 @@ export class TronTools implements EdgeCurrencyTools {
   ): Promise<string> {
     const keys = asTronPrivateKeys(privateWalletInfo.keys)
     return keys.tronMnemonic ?? keys.tronKey
+  }
+
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const keys = asTronPrivateKeys(privateWalletInfo.keys)
+    // TronLink imports the hex form:
+    return makeKeyParts([
+      { name: 'mnemonic', value: keys.tronMnemonic, secret: true },
+      { name: 'privateKey', value: keys.tronKey, secret: true },
+      { name: 'derivationPath', value: keys.derivationPath, secret: false }
+    ])
   }
 
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {

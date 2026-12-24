@@ -3,6 +3,7 @@ import { entropyToMnemonic, validateMnemonic } from 'bip39'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeIo,
   EdgeMetaToken,
@@ -21,6 +22,7 @@ import {
   xAddressToClassicAddress
 } from 'xrpl'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { asyncWaterfall } from '../common/promiseUtils'
 import { makeMetaTokens, validateToken } from '../common/tokenHelpers'
@@ -83,6 +85,17 @@ export class RippleTools implements EdgeCurrencyTools {
     } else {
       return keys.rippleKey
     }
+  }
+
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const keys = asRipplePrivateKeys(privateWalletInfo.keys)
+    return makeKeyParts([
+      'rippleMnemonic' in keys
+        ? { name: 'mnemonic', value: keys.rippleMnemonic, secret: true }
+        : { name: 'privateKey', value: keys.rippleKey, secret: true }
+    ])
   }
 
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {

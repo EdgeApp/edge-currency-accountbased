@@ -12,6 +12,7 @@ import { div, toFixed } from 'biggystring'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeFetchFunction,
   EdgeIo,
@@ -23,6 +24,7 @@ import {
   EdgeWalletInfo
 } from 'edge-core-js/types'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { asyncWaterfall } from '../common/promiseUtils'
 import {
@@ -89,6 +91,16 @@ export class EosTools implements EdgeCurrencyTools {
     }
     out += 'active key\n' + keys.eosKey + '\n\n'
     return out
+  }
+
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const keys = asEosPrivateKeys(privateWalletInfo.keys)
+    return makeKeyParts([
+      { name: 'ownerKey', value: keys.eosOwnerKey, secret: true },
+      { name: 'activeKey', value: keys.eosKey, secret: true }
+    ])
   }
 
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {

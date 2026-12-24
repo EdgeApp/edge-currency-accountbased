@@ -4,6 +4,7 @@ import { entropyToMnemonic, validateMnemonic } from 'bip39'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeIo,
   EdgeParsedUri,
@@ -12,6 +13,7 @@ import {
 } from 'edge-core-js/types'
 import { decodeMainnet, encodeMainnet } from 'tezos-uri'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { parseUriCommon } from '../common/uriHelpers'
 import { mergeDeeply } from '../common/utils'
@@ -48,6 +50,15 @@ export class TezosTools implements EdgeCurrencyTools {
   ): Promise<string> {
     const keys = asTezosPrivateKeys(privateWalletInfo.keys)
     return keys.mnemonic
+  }
+
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const keys = asTezosPrivateKeys(privateWalletInfo.keys)
+    return makeKeyParts([
+      { name: 'mnemonic', value: keys.mnemonic, secret: true }
+    ])
   }
 
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {

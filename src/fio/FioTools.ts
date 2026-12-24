@@ -7,6 +7,7 @@ import { validateMnemonic } from 'bip39'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeFetchFunction,
   EdgeIo,
@@ -16,6 +17,7 @@ import {
   EdgeWalletInfo
 } from 'edge-core-js/types'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { asyncWaterfall, promisesAgree, timeout } from '../common/promiseUtils'
 import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
@@ -96,6 +98,17 @@ export class FioTools implements EdgeCurrencyTools {
     // Wallets imported from a raw private key have no mnemonic, so the FIO
     // key remains the fallback:
     return keys.mnemonic ?? keys.fioKey
+  }
+
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const keys = asFioPrivateKeys(privateWalletInfo.keys)
+    // Anchor imports the WIF form:
+    return makeKeyParts([
+      { name: 'mnemonic', value: keys.mnemonic, secret: true },
+      { name: 'privateKey', value: keys.fioKey, secret: true }
+    ])
   }
 
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {

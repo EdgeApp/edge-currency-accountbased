@@ -5,6 +5,7 @@ import { asMaybe, asString } from 'cleaners'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeGetTokenDetailsFilter,
   EdgeIo,
@@ -20,6 +21,7 @@ import type { NativeZanoModule } from 'react-native-zano'
 import { CppBridge } from 'react-native-zano/lib/src/CppBridge'
 import { base16 } from 'rfc4648'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { asMaybeContractLocation, validateToken } from '../common/tokenHelpers'
 import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
@@ -70,6 +72,17 @@ export class ZanoTools implements EdgeCurrencyTools {
     const passphraseStr =
       keys.passphrase != null ? `\n\nPassphrase:\n${keys.passphrase}` : ''
     return `Seed Phrase:\n${keys.mnemonic}${passphraseStr}`
+  }
+
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { pluginId } = this.currencyInfo
+    const keys = asZanoPrivateKeys(pluginId)(privateWalletInfo.keys)
+    return makeKeyParts([
+      { name: 'mnemonic', value: keys.mnemonic, secret: true },
+      { name: 'passphrase', value: keys.passphrase, secret: true }
+    ])
   }
 
   /**

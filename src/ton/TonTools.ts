@@ -7,6 +7,7 @@ import { entropyToMnemonic, validateMnemonic } from 'bip39'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeIo,
   EdgeLog,
@@ -19,6 +20,7 @@ import {
 } from 'edge-core-js/types'
 import { base16 } from 'rfc4648'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { asyncStaggeredRace } from '../common/promiseUtils'
 import { asSafeCommonWalletInfo } from '../common/types'
@@ -122,6 +124,17 @@ export class TonTools implements EdgeCurrencyTools {
     const { pluginId } = this.currencyInfo
     const keys = asTonPrivateKeys(pluginId)(privateWalletInfo.keys)
     return `${keys.mnemonic}\n\nVersion: ${keys.walletContract}`
+  }
+
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { pluginId } = this.currencyInfo
+    const keys = asTonPrivateKeys(pluginId)(privateWalletInfo.keys)
+    return makeKeyParts([
+      { name: 'mnemonic', value: keys.mnemonic, secret: true },
+      { name: 'walletContract', value: keys.walletContract, secret: false }
+    ])
   }
 
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {
