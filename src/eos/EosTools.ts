@@ -83,10 +83,11 @@ export class EosTools implements EdgeCurrencyTools {
   ): Promise<string> {
     const keys = asEosPrivateKeys(privateWalletInfo.keys)
     let out = ''
-    // usage of eosOwnerKey must be protected by conditional
-    // checking for its existence
-    out += 'owner key\n' + String(keys.eosOwnerKey) + '\n\n'
-    out += 'active key\n' + String(keys.eosKey) + '\n\n'
+    // Imported wallets only have an active key:
+    if (keys.eosOwnerKey != null) {
+      out += 'owner key\n' + keys.eosOwnerKey + '\n\n'
+    }
+    out += 'active key\n' + keys.eosKey + '\n\n'
     return out
   }
 

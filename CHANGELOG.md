@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: (EOS, Telos, WAX) Stop showing "undefined" as the owner key in the private key display of a wallet that has no owner key
+
 ## 4.111.0 (2026-12-16)
 
 - added: (Zcash) Custom lightwalletd server setting for wallet sync; when enabled, wallets sync through the first custom server
