@@ -77,6 +77,16 @@ export class FilecoinTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeFilecoinWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.address, secret: false },
+      { name: 'accountXpub', value: keys.publicKey, secret: true }
+    ])
+  }
+
   isValidAddress(addressString: string): boolean {
     try {
       const address = this.normalizeAddress(addressString)

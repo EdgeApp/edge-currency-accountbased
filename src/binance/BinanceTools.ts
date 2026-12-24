@@ -67,6 +67,15 @@ export class BinanceTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeBnbWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.publicKey, secret: false }
+    ])
+  }
+
   // will actually use MNEMONIC version of private key
   async importPrivateKey(binanceMnemonic: string): Promise<Object> {
     const isValid = validateMnemonic(binanceMnemonic)

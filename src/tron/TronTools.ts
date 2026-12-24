@@ -82,6 +82,15 @@ export class TronTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeTronWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.publicKey, secret: false }
+    ])
+  }
+
   async importPrivateKey(
     userInput: string,
     opts?: { derivationPath?: string }

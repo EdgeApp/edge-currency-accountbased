@@ -116,6 +116,16 @@ export class EosTools implements EdgeCurrencyTools {
     return out
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeEosWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'activePublicKey', value: keys.publicKey, secret: false },
+      { name: 'ownerPublicKey', value: keys.ownerPublicKey, secret: false }
+    ])
+  }
+
   async importPrivateKey(privateKey: string): Promise<Object> {
     const strippedPrivateKey = privateKey.replace(/ /g, '') // should be in WIF format
     if (strippedPrivateKey.length !== 51) {

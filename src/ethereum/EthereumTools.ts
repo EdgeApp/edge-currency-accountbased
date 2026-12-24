@@ -92,6 +92,15 @@ export class EthereumTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeEthWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.publicKey, secret: false }
+    ])
+  }
+
   async importPrivateKey(userInput: string): Promise<Object> {
     const { pluginId } = this.currencyInfo
     const { pluginMnemonicKeyName, pluginRegularKeyName } = this.networkInfo

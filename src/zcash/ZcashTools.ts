@@ -85,6 +85,16 @@ export class ZcashTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeZcashWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'viewingKey', value: keys.publicKey, secret: true },
+      { name: 'birthdayHeight', value: keys.birthdayHeight, secret: false }
+    ])
+  }
+
   async getNewWalletBirthdayBlockheight(): Promise<number> {
     // Always the default server: tools never see the user's settings. The
     // custom lightwalletd server setting applies to engine sync only.

@@ -115,6 +115,16 @@ export class CardanoTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeCardanoWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.bech32Address, secret: false },
+      { name: 'rootPublicKey', value: keys.publicKey, secret: true }
+    ])
+  }
+
   async importPrivateKey(mnemonic: string): Promise<JsonObject> {
     const { pluginId } = this.currencyInfo
     const isValid = validateMnemonic(mnemonic)

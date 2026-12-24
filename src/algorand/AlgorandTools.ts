@@ -64,6 +64,15 @@ export class AlgorandTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeAlgorandWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.publicKey, secret: false }
+    ])
+  }
+
   async importPrivateKey(input: string): Promise<JsonObject> {
     const { pluginId } = this.currencyInfo
 

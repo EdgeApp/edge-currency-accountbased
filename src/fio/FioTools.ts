@@ -116,6 +116,15 @@ export class FioTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeFioWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'publicKey', value: keys.publicKey, secret: false }
+    ])
+  }
+
   async importPrivateKey(userInput: string): Promise<Object> {
     const { pluginId } = this.currencyInfo
     const keys = {}

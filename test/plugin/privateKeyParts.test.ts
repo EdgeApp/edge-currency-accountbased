@@ -1,16 +1,13 @@
 import { assert } from 'chai'
-import {
-  EdgeCurrencyTools,
-  EdgeDisplayKeyPart,
-  JsonObject,
-  makeFakeIo
-} from 'edge-core-js'
+import { EdgeCurrencyTools, EdgeDisplayKeyPart, JsonObject } from 'edge-core-js'
 import { describe, it } from 'mocha'
 
 import edgeCorePlugins from '../../src/index'
-import { fakeLog } from '../fake/fakeLog'
-
-type PluginId = keyof typeof edgeCorePlugins
+import {
+  fakeNetworkHeight,
+  makeFakeTools,
+  PluginId
+} from '../fake/makeFakeTools'
 
 interface Fixture {
   pluginId: PluginId
@@ -497,32 +494,6 @@ const fixtures: Fixture[] = [
   }
 ]
 
-const currentHeight = 3000000
-
-async function makeTools(pluginId: PluginId): Promise<EdgeCurrencyTools> {
-  const fakeIo = makeFakeIo()
-  const plugin = edgeCorePlugins[pluginId]({
-    infoPayload: {},
-    initOptions: {},
-    io: fakeIo,
-    log: fakeLog,
-    nativeIo: {
-      monero: {
-        callMonero: async () =>
-          JSON.stringify({
-            publicSpendKey: 'fakeSpendKeyPublic',
-            secretSpendKey: 'fakeSpendKeyPrivate'
-          })
-      },
-      piratechain: { getLatestNetworkHeight: async () => currentHeight },
-      zano: { documentDirectory: '/fake/documents' },
-      zcash: { Tools: { getBirthdayHeight: async () => currentHeight } }
-    },
-    pluginDisklet: fakeIo.disklet
-  })
-  return await plugin.makeCurrencyTools()
-}
-
 async function getParts(
   tools: EdgeCurrencyTools,
   pluginId: string,
@@ -552,7 +523,7 @@ describe('getDisplayPrivateKeyParts', function () {
 
   it('exists for every plugin', async function () {
     for (const pluginId of Object.keys(edgeCorePlugins) as PluginId[]) {
-      const tools = await makeTools(pluginId)
+      const tools = await makeFakeTools(pluginId)
       assert.isFunction(tools.getDisplayPrivateKeyParts, pluginId)
     }
   })
@@ -566,7 +537,7 @@ describe('getDisplayPrivateKeyParts', function () {
       address.startsWith('0x') ? address.toLowerCase() : address
 
     it(`${pluginId} (${label}) returns bare named values`, async function () {
-      const tools = await makeTools(pluginId)
+      const tools = await makeFakeTools(pluginId)
       const parts = await getParts(tools, pluginId, keys)
 
       assert.deepEqual(
@@ -581,7 +552,7 @@ describe('getDisplayPrivateKeyParts', function () {
 
     if (publicKey != null) {
       it(`${pluginId} (${label}) has the expected address`, async function () {
-        const tools = await makeTools(pluginId)
+        const tools = await makeFakeTools(pluginId)
         const publicKeys = await tools.derivePublicKey({
           id: 'fakeId',
           type,
@@ -593,7 +564,7 @@ describe('getDisplayPrivateKeyParts', function () {
 
     for (const name of Object.keys(imports)) {
       it(`${pluginId} (${label}) imports its ${name}`, async function () {
-        const tools = await makeTools(pluginId)
+        const tools = await makeFakeTools(pluginId)
         const parts = await getParts(tools, pluginId, keys)
         const value = parts.find(part => part.name === name)?.value ?? ''
 
@@ -609,7 +580,7 @@ describe('getDisplayPrivateKeyParts', function () {
   }
 
   it('rejects a Sui wallet with no keys', async function () {
-    const tools = await makeTools('sui')
+    const tools = await makeFakeTools('sui')
     const error = await getParts(tools, 'sui', {}).catch(
       (error: unknown) => error
     )
@@ -623,10 +594,10 @@ describe('getDisplayPrivateKeyParts', function () {
     it(`${pluginId} imports its phrase and birthday`, async function () {
       const fixture = fixtures.find(item => item.pluginId === pluginId)
       if (fixture == null) throw new Error('No fixture')
-      const tools = await makeTools(pluginId)
+      const tools = await makeFakeTools(pluginId)
       // Monero asks a server for the height:
       if (pluginId === 'monero') {
-        Object.assign(tools, { getBlockCount: async () => currentHeight })
+        Object.assign(tools, { getBlockCount: async () => fakeNetworkHeight })
       }
 
       const [mnemonic, birthday] = await getParts(tools, pluginId, fixture.keys)
@@ -640,7 +611,7 @@ describe('getDisplayPrivateKeyParts', function () {
 
   it('zano imports its phrase and passphrase', async function () {
     const calls: string[][] = []
-    const tools = await makeTools('zano')
+    const tools = await makeFakeTools('zano')
     Object.assign(tools, {
       zano: {
         init: async () => {},

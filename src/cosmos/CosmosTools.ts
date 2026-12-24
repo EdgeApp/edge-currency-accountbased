@@ -120,6 +120,16 @@ export class CosmosTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeCosmosWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.bech32Address, secret: false },
+      { name: 'publicKey', value: keys.publicKey, secret: false }
+    ])
+  }
+
   async importPrivateKey(input: string): Promise<JsonObject> {
     const isValid = validateMnemonic(input)
     if (!isValid) throw new Error('Invalid mnemonic')

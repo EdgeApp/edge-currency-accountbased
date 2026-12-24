@@ -256,6 +256,26 @@ export class MoneroTools implements EdgeCurrencyTools {
     return keys.moneroViewKeyPrivate
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeMoneroWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.moneroAddress, secret: false },
+      {
+        name: 'privateViewKey',
+        value: keys.moneroViewKeyPrivate,
+        secret: true
+      },
+      { name: 'publicViewKey', value: keys.moneroViewKeyPublic, secret: false },
+      {
+        name: 'publicSpendKey',
+        value: keys.moneroSpendKeyPublic,
+        secret: false
+      }
+    ])
+  }
+
   async importPrivateKey(
     input: string,
     opts?: JsonObject

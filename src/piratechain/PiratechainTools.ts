@@ -77,6 +77,16 @@ export class PiratechainTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafePiratechainWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'viewingKey', value: keys.publicKey, secret: true },
+      { name: 'birthdayHeight', value: keys.birthdayHeight, secret: false }
+    ])
+  }
+
   async getNewWalletBirthdayBlockheight(): Promise<number> {
     return await this.piratechainIo.getLatestNetworkHeight(
       this.networkInfo.lightwalletdUrl

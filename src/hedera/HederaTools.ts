@@ -79,6 +79,15 @@ export class HederaTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeHederaWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'publicKey', value: keys.publicKey, secret: false }
+    ])
+  }
+
   async createPrivateKey(walletType: string): Promise<JsonObject> {
     if (walletType !== this.currencyInfo.walletType) {
       throw new Error('InvalidWalletType')

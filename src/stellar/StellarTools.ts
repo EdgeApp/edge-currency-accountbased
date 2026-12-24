@@ -83,6 +83,15 @@ export class StellarTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeStellarWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.publicKey, secret: false }
+    ])
+  }
+
   /**
    * Accepts accounts (G addresses) and muxed accounts (M addresses),
    * which add a routing ID to an account. Contract addresses (C and W)

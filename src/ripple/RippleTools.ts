@@ -103,6 +103,15 @@ export class RippleTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeRippleWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.publicKey, secret: false }
+    ])
+  }
+
   async connectApi(walletId: string): Promise<void> {
     if (Object.keys(this.rippleApiSubscribers).length === 0) {
       this.rippleApiSubscribers[walletId] = true

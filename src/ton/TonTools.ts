@@ -142,6 +142,15 @@ export class TonTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeCommonWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'publicKey', value: keys.publicKey, secret: false }
+    ])
+  }
+
   async importPrivateKey(input: string): Promise<JsonObject> {
     const isValid = validateMnemonic(input)
     if (!isValid) throw new Error('Invalid mnemonic')

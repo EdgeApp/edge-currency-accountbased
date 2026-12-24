@@ -66,6 +66,16 @@ export class TezosTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeTezosWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.publicKey, secret: false },
+      { name: 'publicKey', value: keys.publicKeyEd, secret: false }
+    ])
+  }
+
   checkAddress(address: string): boolean {
     return validateAddress(address) === ValidationResult.VALID
   }
