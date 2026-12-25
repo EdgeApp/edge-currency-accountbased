@@ -33,12 +33,15 @@ export class AmberdataAdapter extends NetworkAdapter<AmberdataAdapterConfig> {
     }
   }
 
-  fetchNonce = async (): Promise<EthereumNetworkUpdate> => {
+  fetchNonce = async (
+    rateLimitRetries?: number
+  ): Promise<EthereumNetworkUpdate> => {
     const address = this.ethEngine.walletLocalData.publicKey
     try {
       const jsonObj = await this.fetchPostAmberdataRpc(
         'eth_getTransactionCount',
-        [address, 'latest']
+        [address, 'latest'],
+        rateLimitRetries
       )
       const newNonce = `${parseInt(asRpcResultString(jsonObj).result, 16)}`
       return { newNonce, server: 'amberdata' }
@@ -51,7 +54,8 @@ export class AmberdataAdapter extends NetworkAdapter<AmberdataAdapterConfig> {
   // TODO: Clean return type
   private async fetchPostAmberdataRpc(
     method: string,
-    params: string[] = []
+    params: string[] = [],
+    rateLimitRetries?: number
   ): Promise<any> {
     const { amberdataApiKey = '' } = this.ethEngine.initOptions
 
@@ -78,7 +82,7 @@ export class AmberdataAdapter extends NetworkAdapter<AmberdataAdapterConfig> {
       }
       const jsonObj = await response.json()
       return jsonObj
-    })
+    }, rateLimitRetries)
   }
 
   // TODO: Clean return type

@@ -116,8 +116,8 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
     }
   }
 
-  fetchTokenBalances: (() => Promise<EthereumNetworkUpdate>) | null =
-    async () => {
+  fetchTokenBalances: NetworkAdapter['fetchTokenBalances'] =
+    async rateLimitRetries => {
       const { allTokensMap, walletLocalData } = this.ethEngine
       const address = walletLocalData.publicKey
 
@@ -152,7 +152,7 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
                 : asTokenBalancesResult(rawTokenBalances).tokenBalances
           }
         }
-      })
+      }, rateLimitRetries)
 
       const tokenBal: EthereumNetworkUpdate['tokenBal'] = new Map()
       const detectedTokenIds: string[] = []

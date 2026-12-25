@@ -3,6 +3,7 @@
 ## Unreleased
 
 - added: Most non-EVM engines have a `refresh` method that rechecks balances without refetching history
+- added: EVM engines have a `refresh` method that rechecks balances and the nonce without refetching history
 - fixed: Transactions asked for while the stored history was still loading came back empty
 
 ## 4.111.0 (2026-12-16)

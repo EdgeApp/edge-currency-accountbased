@@ -8,6 +8,8 @@ import { NetworkAdapter } from '../../../src/ethereum/networkAdapters/networkAda
 
 interface Calls {
   batch: number
+  /** Each single balance and history request, in the order they were made */
+  order: string[]
   single: EdgeTokenId[]
   txs: EdgeTokenId[]
   warnings: string[]
@@ -24,7 +26,13 @@ function makeNetwork(
   network: EthereumNetwork
   calls: Calls
 } {
-  const calls: Calls = { batch: 0, single: [], txs: [], warnings: [] }
+  const calls: Calls = {
+    batch: 0,
+    order: [],
+    single: [],
+    txs: [],
+    warnings: []
+  }
   const engine = {
     enabledTokenIds: ['token1'],
     networkInfo: { networkAdapterConfigs: [] },
@@ -43,10 +51,12 @@ function makeNetwork(
     if (batchFails) throw new Error('call revert exception')
   }
   network.acquireTokenBalance = async tokenId => {
+    calls.order.push(`balance ${String(tokenId)}`)
     calls.single.push(tokenId)
     if (singleFails) throw new Error('single balance failed')
   }
   network.acquireTxs = async tokenId => {
+    calls.order.push(`txs ${String(tokenId)}`)
     calls.txs.push(tokenId)
   }
   return { network, calls }
@@ -73,6 +83,19 @@ describe('EthereumNetwork.acquireUpdates balance queries', function () {
     assert.deepEqual(calls.txs, [null, 'token1'])
     assert.strictEqual(calls.warnings.length, 1)
     assert.include(calls.warnings[0], 'call revert exception')
+  })
+
+  it('asks for each balance before the history of the same asset', async function () {
+    const { network, calls } = makeNetwork(true)
+
+    await network.acquireUpdates()
+
+    assert.deepEqual(calls.order, [
+      'balance null',
+      'txs null',
+      'balance token1',
+      'txs token1'
+    ])
   })
 
   it('still rejects when the batch and individual queries both fail', async function () {

@@ -29,6 +29,7 @@ import ethWallet from 'ethereumjs-wallet'
 
 import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
+import { makeEngineRefresh, runRefreshChecks } from '../common/refresh'
 import {
   RetryCancelledError,
   retryWithBackoff
@@ -53,6 +54,7 @@ import {
 } from '../common/utils'
 import {
   NETWORK_FEES_POLL_MILLISECONDS,
+  REFRESH_RATE_LIMIT_RETRIES,
   ROLLUP_FEE_PARAMS,
   WEI_MULTIPLIER
 } from './ethereumConsts'
@@ -141,6 +143,15 @@ export class EthereumEngine extends CurrencyEngine<
   externalFeeProviders: FeeProviderFunction[]
   optimismRollupParams?: OptimismRollupParams
   private syncNetworkAbortController?: AbortController
+
+  readonly refresh = makeEngineRefresh(this, async stopped => {
+    await runRefreshChecks(this.log, {
+      refreshBalances: async () =>
+        await this.ethNetwork.refreshBalances(stopped),
+      refreshNonce: async () =>
+        await this.ethNetwork.refreshNonce(REFRESH_RATE_LIMIT_RETRIES)
+    })
+  })
 
   constructor(
     env: PluginEnvironment<EthereumNetworkInfo>,

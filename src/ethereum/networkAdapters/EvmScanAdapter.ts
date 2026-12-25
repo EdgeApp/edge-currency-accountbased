@@ -157,7 +157,9 @@ export class EvmScanAdapter<
     }, 'Broadcast failed:')
   }
 
-  fetchNonce = async (): Promise<EthereumNetworkUpdate> => {
+  fetchNonce = async (
+    rateLimitRetries?: number
+  ): Promise<EthereumNetworkUpdate> => {
     const address = this.ethEngine.walletLocalData.publicKey
 
     const url = `?module=proxy&action=eth_getTransactionCount&address=${address}&tag=latest`
@@ -177,14 +179,15 @@ export class EvmScanAdapter<
         )
       }
       return { server, result: response }
-    })
+    }, rateLimitRetries)
 
     const clean = asEtherscanGetAccountNonce(response.result)
     return { newNonce: clean.result, server: response.server }
   }
 
   fetchTokenBalance = async (
-    tokenId: EdgeTokenId
+    tokenId: EdgeTokenId,
+    rateLimitRetries?: number
   ): Promise<EthereumNetworkUpdate> => {
     const address = this.ethEngine.walletLocalData.publicKey
     let response
@@ -201,7 +204,7 @@ export class EvmScanAdapter<
           }
           asIntegerString(response.result)
           return { server, result: response }
-        })
+        }, rateLimitRetries)
 
         jsonObj = response.result
         server = response.server
@@ -224,7 +227,7 @@ export class EvmScanAdapter<
               )
             }
             return { server, result: response }
-          })
+          }, rateLimitRetries)
 
           jsonObj = response.result
           server = response.server
