@@ -27,6 +27,7 @@ import { base16, base64 } from 'rfc4648'
 import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { getRandomDelayMs } from '../common/network'
+import { makeEngineRefresh } from '../common/refresh'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import { utf8 } from '../common/utf8'
 import { makeEngineFetch } from '../common/utils'
@@ -58,6 +59,14 @@ export class HederaEngine extends CurrencyEngine<
   mirrorNodes: [string]
   maxFee: number
   otherData!: HederaWalletOtherData
+
+  readonly refresh = makeEngineRefresh(this, async () => {
+    if (this.otherData.hederaAccount == null) {
+      await this.checkAccountCreationStatus()
+    } else {
+      await this.queryBalance()
+    }
+  })
 
   constructor(
     env: PluginEnvironment<HederaNetworkInfo>,

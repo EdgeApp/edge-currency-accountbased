@@ -35,6 +35,7 @@ import {
   formatAggregateError,
   promiseAny
 } from '../common/promiseUtils'
+import { makeEngineRefresh } from '../common/refresh'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import { cleanTxLogs, getOtherParams, makeEngineFetch } from '../common/utils'
 import { StellarTools } from './StellarTools'
@@ -77,6 +78,10 @@ export class StellarEngine extends CurrencyEngine<
   activatedAccountsCache: { [publicAddress: string]: boolean }
   fees: { low: number; standard: number; high: number }
   otherData!: StellarWalletOtherData
+
+  readonly refresh = makeEngineRefresh(this, async () => {
+    await this.checkAccountInnerLoop()
+  })
 
   constructor(
     env: PluginEnvironment<StellarNetworkInfo>,

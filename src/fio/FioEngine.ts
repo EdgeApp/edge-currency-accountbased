@@ -41,6 +41,7 @@ import {
   promisesAgree,
   timeout
 } from '../common/promiseUtils'
+import { makeEngineRefresh } from '../common/refresh'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import {
   cleanTxLogs,
@@ -186,6 +187,10 @@ export class FioEngine extends CurrencyEngine<
       encrypt_public_key: this.walletInfo.keys.publicKey // Use the public key as a fallback
     }
   }
+
+  readonly refresh = makeEngineRefresh(this, async () => {
+    await this.checkAccountInnerLoop()
+  })
 
   constructor(
     env: PluginEnvironment<FioNetworkInfo>,

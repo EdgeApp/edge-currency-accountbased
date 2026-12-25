@@ -7,7 +7,8 @@ import { EthereumNetwork } from '../../../src/ethereum/EthereumNetwork'
 import { EvmScanAdapter } from '../../../src/ethereum/networkAdapters/EvmScanAdapter'
 import {
   BroadcastRejection,
-  findBroadcastRejections
+  findBroadcastRejections,
+  isAlreadyBroadcast
 } from '../../../src/ethereum/networkAdapters/networkAdapterTypes'
 
 type EngineFetch = EthereumEngine['engineFetch']
@@ -108,6 +109,32 @@ describe('findBroadcastRejections', function () {
 
   it('finds nothing in a plain error', function () {
     assert.deepEqual(findBroadcastRejections(new Error('offline')), [])
+  })
+})
+
+describe('isAlreadyBroadcast', function () {
+  const cases: Array<[string, boolean]> = [
+    ['already known', true],
+    ['AlreadyKnown', true],
+    ['Known transaction', true],
+    ['Transaction with the same hash was already imported.', true],
+    ['unknown transaction type', false],
+    ['nonce too low', false],
+    ['replacement transaction underpriced', false]
+  ]
+  for (const [message, expected] of cases) {
+    it(`${message}: ${String(expected)}`, function () {
+      const refusal = new BroadcastRejection('a', 'gas too low', '{}')
+      const rejection = new BroadcastRejection('b', message, '{}')
+      assert.equal(
+        isAlreadyBroadcast({ errors: [refusal, { errors: [rejection] }] }),
+        expected
+      )
+    })
+  }
+
+  it('does not take the word of an error that is no refusal', function () {
+    assert.isFalse(isAlreadyBroadcast(new Error('already known')))
   })
 })
 

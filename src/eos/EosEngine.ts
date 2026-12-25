@@ -29,6 +29,7 @@ import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { getRandomDelayMs } from '../common/network'
 import { asyncWaterfall } from '../common/promiseUtils'
+import { makeEngineRefresh } from '../common/refresh'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import { asMaybeContractLocation } from '../common/tokenHelpers'
 import {
@@ -104,6 +105,10 @@ export class EosEngine extends CurrencyEngine<
   accountResources: AccountResources
   accountNameChecked: boolean
   getResourcesMutex: boolean
+
+  readonly refresh = makeEngineRefresh(this, async stopped => {
+    await this.checkAccountInnerLoop(stopped)
+  })
 
   constructor(
     env: PluginEnvironment<EosNetworkInfo>,
@@ -757,8 +762,13 @@ export class EosEngine extends CurrencyEngine<
     return out.result
   }
 
-  // Check all account balance and other relevant info
-  async checkAccountInnerLoop(): Promise<void> {
+  /**
+   * Checks all account balances and other relevant info.
+   * Makes no further balance or resource request once `stopped` returns true.
+   */
+  async checkAccountInnerLoop(
+    stopped: () => boolean = () => false
+  ): Promise<void> {
     const publicKey = this.walletLocalData.publicKey
     try {
       if (bogusAccounts[this.otherData.accountName ?? '']) {
@@ -799,6 +809,7 @@ export class EosEngine extends CurrencyEngine<
 
       // Check balance on account
       for (const tokenId of [null, ...this.enabledTokenIds]) {
+        if (stopped()) return
         const results: Asset[] = await this.multicastServers(
           'getCurrencyBalance',
           tokenId ?? 'eosio.token'
@@ -808,6 +819,7 @@ export class EosEngine extends CurrencyEngine<
       }
 
       // Check available resources on account
+      if (stopped()) return
       const accountStats: API.v1.AccountObject = await this.multicastServers(
         'getAccount'
       )

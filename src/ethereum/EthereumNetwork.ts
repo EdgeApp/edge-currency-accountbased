@@ -1,4 +1,4 @@
-import { add, div } from 'biggystring'
+import { add, div, max } from 'biggystring'
 import {
   asArray,
   asMaybe,
@@ -18,7 +18,7 @@ import {
   promiseAny
 } from '../common/promiseUtils'
 import { cleanTxLogs, normalizeAddress } from '../common/utils'
-import { WEI_MULTIPLIER } from './ethereumConsts'
+import { REFRESH_RATE_LIMIT_RETRIES, WEI_MULTIPLIER } from './ethereumConsts'
 import { EthereumEngine } from './EthereumEngine'
 import { DecoyAddressConfig, EthereumNetworkInfo } from './ethereumTypes'
 import { AlchemyAdapter } from './networkAdapters/AlchemyAdapter'
@@ -97,6 +97,7 @@ export interface EthereumNetworkUpdate {
 
 export type RpcMethod =
   | 'eth_call'
+  | 'eth_getTransactionByHash'
   | 'eth_getTransactionReceipt'
   | 'eth_estimateGas'
   | 'eth_getBlockByNumber'
@@ -268,10 +269,14 @@ export class EthereumNetwork {
     return broadcastResults
   }
 
-  multicastRpc = async (method: RpcMethod, params: any[]): Promise<any> => {
+  multicastRpc = async (
+    method: RpcMethod,
+    params: any[],
+    rateLimitRetries?: number
+  ): Promise<any> => {
     const funcs = this.qualifyNetworkAdapters('multicastRpc').map(
       adapter => async () => {
-        return await adapter.multicastRpc(method, params)
+        return await adapter.multicastRpc(method, params, rateLimitRetries)
       }
     )
 
@@ -280,11 +285,12 @@ export class EthereumNetwork {
   }
 
   batchMulticastRpc = async (
-    requests: Array<{ method: RpcMethod; params: any[] }>
+    requests: Array<{ method: RpcMethod; params: any[] }>,
+    rateLimitRetries?: number
   ): Promise<any> => {
     const funcs = this.qualifyNetworkAdapters('batchMulticastRpc').map(
       adapter => async () => {
-        return await adapter.batchMulticastRpc(requests)
+        return await adapter.batchMulticastRpc(requests, rateLimitRetries)
       }
     )
 
@@ -336,19 +342,29 @@ export class EthereumNetwork {
 
   acquireNonce = makeThrottledFunction(
     NONCE_POLL_MILLISECONDS,
-    async (): Promise<void> => {
-      const update = await this.check('fetchNonce')
-      return this.processEthereumNetworkUpdate(update)
-    }
+    async (): Promise<void> => await this.refreshNonce()
   )
 
-  acquireTokenBalance = async (tokenId: EdgeTokenId): Promise<void> => {
-    const update = await this.check('fetchTokenBalance', tokenId)
+  /** Checks the nonce now, unlike the throttled `acquireNonce`. */
+  refreshNonce = async (rateLimitRetries?: number): Promise<void> => {
+    const update = await this.check('fetchNonce', rateLimitRetries)
     return this.processEthereumNetworkUpdate(update)
   }
 
-  acquireTokenBalances = async (): Promise<void> => {
-    const update = await this.check('fetchTokenBalances')
+  acquireTokenBalance = async (
+    tokenId: EdgeTokenId,
+    rateLimitRetries?: number
+  ): Promise<void> => {
+    const update = await this.check(
+      'fetchTokenBalance',
+      tokenId,
+      rateLimitRetries
+    )
+    return this.processEthereumNetworkUpdate(update)
+  }
+
+  acquireTokenBalances = async (rateLimitRetries?: number): Promise<void> => {
+    const update = await this.check('fetchTokenBalances', rateLimitRetries)
     return this.processEthereumNetworkUpdate(update)
   }
 
@@ -463,7 +479,34 @@ export class EthereumNetwork {
    * This function gets the balance and transaction updates from the network.
    */
   acquireUpdates = async (): Promise<void> => {
-    const updateFuncs = []
+    await this.acquireAssets({ withTxs: true })
+  }
+
+  /**
+   * Checks the balance of the native asset and every enabled token, without
+   * asking for transactions. Asks about no further asset once `stopped` is
+   * true.
+   */
+  refreshBalances = async (stopped: () => boolean): Promise<void> => {
+    await this.acquireAssets({
+      rateLimitRetries: REFRESH_RATE_LIMIT_RETRIES,
+      stopped,
+      withTxs: false
+    })
+  }
+
+  /**
+   * Gets balances for every asset, and transactions too when `withTxs` is set.
+   * One asset's failure does not stop the others.
+   */
+  private async acquireAssets(opts: {
+    /** Defaults to each adapter's own limit */
+    rateLimitRetries?: number
+    /** Checked before each asset */
+    stopped?: () => boolean
+    withTxs: boolean
+  }): Promise<void> {
+    const { rateLimitRetries, stopped = () => false, withTxs } = opts
 
     // The engine supports token balances batch queries if an adapter provides
     // the functionality.
@@ -474,7 +517,7 @@ export class EthereumNetwork {
 
     if (hasBatchBalances) {
       try {
-        await this.acquireTokenBalances()
+        await this.acquireTokenBalances(rateLimitRetries)
       } catch (error: unknown) {
         // A batch source that cannot answer (such as a balance-checker
         // contract with no code on this chain) must not freeze balances, so
@@ -490,30 +533,29 @@ export class EthereumNetwork {
       }
     }
 
-    const tokenIds: EdgeTokenId[] = [null, ...this.ethEngine.enabledTokenIds]
-    for (const tokenId of tokenIds) {
-      if (
-        // Only check each code individually if the batch token balance query
-        // is unsupported or just failed.
-        !hasBatchBalances
-      ) {
-        updateFuncs.push(async () => await this.acquireTokenBalance(tokenId))
-      }
-
-      updateFuncs.push(async () => await this.acquireTxs(tokenId))
-    }
-
     let hasError = false
     let firstError: unknown
-    for (const func of updateFuncs) {
+    const attempt = async (promise: Promise<void>): Promise<void> => {
       try {
-        await func()
+        await promise
       } catch (error: unknown) {
         if (!hasError) {
           firstError = error
           hasError = true
         }
       }
+    }
+
+    const tokenIds: EdgeTokenId[] = [null, ...this.ethEngine.enabledTokenIds]
+    for (const tokenId of tokenIds) {
+      if (stopped()) return
+
+      // Only check each token individually if the batch token balance query
+      // is unsupported or just failed:
+      if (!hasBatchBalances) {
+        await attempt(this.acquireTokenBalance(tokenId, rateLimitRetries))
+      }
+      if (withTxs) await attempt(this.acquireTxs(tokenId))
     }
     if (hasError) throw firstError
   }
@@ -552,7 +594,10 @@ export class EthereumNetwork {
           ethereumNetworkUpdate.server ?? 'no server'
         } won`
       )
-      this.ethEngine.otherData.nextNonce = ethereumNetworkUpdate.newNonce
+      this.ethEngine.otherData.nextNonce = max(
+        ethereumNetworkUpdate.newNonce,
+        this.ethEngine.settledNonce
+      )
       this.ethEngine.walletLocalDataDirty = true
     }
 

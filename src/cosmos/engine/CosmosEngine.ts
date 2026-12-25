@@ -61,6 +61,7 @@ import { base16, base64 } from 'rfc4648'
 import { CurrencyEngine } from '../../common/CurrencyEngine'
 import { PluginEnvironment } from '../../common/innerPlugin'
 import { getRandomDelayMs } from '../../common/network'
+import { makeEngineRefresh } from '../../common/refresh'
 import {
   makeTokenSyncTracker,
   TokenSyncTracker
@@ -180,6 +181,10 @@ export class CosmosEngine extends CurrencyEngine<
   stakingSupported: boolean
   chainId: string
   declare currentSettings: CosmosUserSettings
+
+  readonly refresh = makeEngineRefresh(this, async () => {
+    await this.queryBalance()
+  })
 
   constructor(
     env: PluginEnvironment<CosmosNetworkInfo>,

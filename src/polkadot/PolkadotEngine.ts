@@ -26,6 +26,7 @@ import { base16 } from 'rfc4648'
 import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { getRandomDelayMs } from '../common/network'
+import { makeEngineRefresh } from '../common/refresh'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import { asMaybeContractLocation } from '../common/tokenHelpers'
 import {
@@ -81,6 +82,10 @@ export class PolkadotEngine extends CurrencyEngine<
   lightMode: boolean
   nonce: number
   private readonly queryTxMutex = makeMutex()
+
+  readonly refresh = makeEngineRefresh(this, async stopped => {
+    await this.queryBalance(stopped)
+  })
 
   constructor(
     env: PluginEnvironment<PolkadotNetworkInfo>,
@@ -164,7 +169,8 @@ export class PolkadotEngine extends CurrencyEngine<
     return asSubscanResponse(out)
   }
 
-  async queryBalance(): Promise<void> {
+  /** Asks for no further token once `stopped` returns true. */
+  async queryBalance(stopped: () => boolean = () => false): Promise<void> {
     const accountBalanceRes = await this.api.query.system.account(
       this.walletInfo.keys.publicKey
     )
@@ -176,6 +182,7 @@ export class PolkadotEngine extends CurrencyEngine<
       if (token == null) continue
       const networkLocation = asMaybeContractLocation(token.networkLocation)
       if (networkLocation == null) continue
+      if (stopped()) return
 
       const tokenBalanceRes = await this.api.query.assets.account<
         Option<PalletAssetsAssetAccount>
