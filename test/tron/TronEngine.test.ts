@@ -26,6 +26,7 @@ import rangoTronSwaps from './rangoTronSwaps.json'
 // The wallet that made the Rango swaps below, in both address formats
 const WALLET_ADDRESS = 'THQKiAwHBgZ3M63ZYkJaSvzt3fT4MTGywi'
 const WALLET_HEX = '415188e13a382d3562b6023996340cc52b6f6a0c16'
+const RECIPIENT_ADDRESS = 'TGnC7LMji8hBpyvZt1TTEJhVpAZ5HFyJ3r'
 const SUN_SWAP_ROUTER_HEX = '414ab38f7ae7eadad03981b2a7d7883760aa63e564'
 const OTHER_OWNER_HEX = '416c4d3cb629599f55e634bcbe08c9ffc560373d77'
 
@@ -54,14 +55,40 @@ const ENERGY_USED = 65000
 const ENERGY_FEE_SUN = String(ENERGY_USED * 280)
 
 interface TestEngineOpts {
+  /** What the node returns for the wallet's balance. The read fails without it. */
+  account?: JsonObject
+  /**
+   * What the node returns for the wallet's own resources. Without it every
+   * resource read fails, so a recipient counts as not on chain.
+   */
+  accountResource?: JsonObject
   /** Makes the dry run fail, as it does before an approval is broadcast */
   dryRunFails?: boolean
+  /**
+   * What the nodes return, in the order the engine asks. The engine then makes
+   * its own server calls, with two nodes to try, and no other option here that
+   * describes an answer applies.
+   */
+  nodeAnswers?: JsonObject[]
+  /**
+   * What the node returns for a recipient when `accountResource` is set. One
+   * that exists by default.
+   */
+  recipientResource?: JsonObject
   trxBalance: string
   usdtBalance?: string
 }
 
 async function makeEngine(opts: TestEngineOpts): Promise<TronEngine> {
-  const { dryRunFails = false, trxBalance, usdtBalance = '0' } = opts
+  const {
+    account,
+    accountResource,
+    dryRunFails = false,
+    nodeAnswers,
+    recipientResource = { freeNetLimit: 600 },
+    trxBalance,
+    usdtBalance = '0'
+  } = opts
   const fakeIo = makeFakeIo()
 
   const callbacks: EdgeCurrencyEngineCallbacks = {
@@ -133,13 +160,37 @@ async function makeEngine(opts: TestEngineOpts): Promise<TronEngine> {
     timestamp: 1789495650000
   })
   // Staked bandwidth covers every call here, so the fee is the energy alone
-  engine.accountResources = { BANDWIDTH: 5000, ENERGY: 0 }
+  engine.accountResources = {
+    freeBandwidth: { available: 0, total: 600 },
+    stakedBandwidth: { available: 5000, total: 5000 },
+    energy: { available: 0, total: 0 }
+  }
+
+  if (nodeAnswers != null) {
+    const answers = [...nodeAnswers]
+    engine.networkInfo = {
+      ...networkInfo,
+      tronNodeServers: ['https://node1.test', 'https://node2.test']
+    }
+    engine.fetch = async (server, path) => {
+      const result = answers.shift()
+      if (result == null) throw new Error(`Unexpected ${server}${path}`)
+      return { server, result }
+    }
+    return engine
+  }
 
   engine.multicastServers = async (
     func: string,
     path: string,
     body: JsonObject = {}
   ): Promise<unknown> => {
+    if (func === 'trx_getBalance' && account != null) return account
+    if (func === 'trx_getAccountResource' && accountResource != null) {
+      return body.address.toLowerCase() === WALLET_HEX
+        ? accountResource
+        : recipientResource
+    }
     if (func !== 'trx_estimateEnergy') {
       throw new Error(`Unexpected ${func} ${path}`)
     }
@@ -176,7 +227,7 @@ function trxSwapSpend(
     spendTargets: [
       {
         nativeAmount: rangoTronSwaps.trxToUsdt.amount,
-        publicAddress: 'TGnC7LMji8hBpyvZt1TTEJhVpAZ5HFyJ3r'
+        publicAddress: RECIPIENT_ADDRESS
       }
     ],
     otherParams: { contractJson, feeLimit: trxSwap.fee_limit }
@@ -191,7 +242,7 @@ function usdtSwapSpend(
     spendTargets: [
       {
         nativeAmount: rangoTronSwaps.usdtToTrx.amount,
-        publicAddress: 'TGnC7LMji8hBpyvZt1TTEJhVpAZ5HFyJ3r'
+        publicAddress: RECIPIENT_ADDRESS
       }
     ],
     otherParams: { contractJson, feeLimit: usdtSwap.fee_limit }
@@ -558,5 +609,199 @@ describe('TronEngine confirmed contract calls', function () {
     assert.equal(tx?.networkFee, '0')
     assert.equal(tx?.isSend, true)
     assert.notEqual(tx?.confirmations, 'dropped')
+  })
+})
+
+describe('TronEngine account resources', function () {
+  // A plain TRX send to an existing account. Its size in bandwidth, and what
+  // it burns at the engine's default price of 1000 sun when nothing covers it.
+  const SEND_BANDWIDTH = 267
+  const SEND_FEE_SUN = String(SEND_BANDWIDTH * 1000)
+
+  const spendTargets = [
+    { nativeAmount: '1000000', publicAddress: RECIPIENT_ADDRESS }
+  ]
+
+  // How a node refuses a request, with status 200
+  const busyNode = { Error: 'request rate exceeded' }
+
+  async function quoteSend(
+    accountResource: JsonObject,
+    recipientResource?: JsonObject
+  ): Promise<string> {
+    const engine = await makeEngine({
+      accountResource,
+      recipientResource,
+      trxBalance: '100000000'
+    })
+    await engine.updateAccountResources()
+    const tx = await engine.makeSpend({ tokenId: null, spendTargets })
+    return tx.networkFee
+  }
+
+  it('reads the resources when it polls the account', async function () {
+    const engine = await makeEngine({
+      account: {
+        balance: 100000000,
+        account_resource: {},
+        frozenV2: [{}, { type: 'ENERGY' }, { type: 'TRON_POWER' }]
+      },
+      accountResource: {
+        freeNetLimit: 600,
+        NetLimit: 4000,
+        EnergyLimit: 90000
+      },
+      trxBalance: '0'
+    })
+    await engine.checkAccountInnerLoop()
+
+    assert.deepEqual(engine.accountResources, {
+      freeBandwidth: { available: 600, total: 600 },
+      stakedBandwidth: { available: 4000, total: 4000 },
+      energy: { available: 90000, total: 90000 }
+    })
+  })
+
+  it('burns TRX for a send bigger than what is left', async function () {
+    const free = { freeNetUsed: 400, freeNetLimit: 600 }
+    assert.equal(await quoteSend(free), SEND_FEE_SUN)
+
+    // 400 is left in all, but neither pool covers the send alone
+    const both = { ...free, NetUsed: 300, NetLimit: 500 }
+    assert.equal(await quoteSend(both), SEND_FEE_SUN)
+  })
+
+  it('sends for free when a pool holds exactly enough', async function () {
+    const enough = SEND_BANDWIDTH
+    const short = SEND_BANDWIDTH - 1
+
+    assert.equal(await quoteSend({ freeNetLimit: enough }), '0')
+    assert.equal(await quoteSend({ freeNetLimit: short }), SEND_FEE_SUN)
+
+    assert.equal(await quoteSend({ freeNetLimit: 0, NetLimit: enough }), '0')
+    assert.equal(
+      await quoteSend({ freeNetLimit: 0, NetLimit: short }),
+      SEND_FEE_SUN
+    )
+  })
+
+  it('charges only for the energy the account is missing', async function () {
+    // 40000 is left, 25000 less than the dry run reports, at 280 sun each
+    const engine = await makeEngine({
+      accountResource: {
+        freeNetLimit: 600,
+        NetLimit: 5000,
+        EnergyUsed: 50000,
+        EnergyLimit: 90000
+      },
+      trxBalance: '100000000',
+      usdtBalance: '5000000'
+    })
+    await engine.updateAccountResources()
+
+    const send = await engine.makeSpend({
+      tokenId: USDT_TOKEN_ID,
+      spendTargets
+    })
+    assert.equal(send.parentNetworkFee, '7000000')
+
+    const swap = await engine.makeSpend(trxSwapSpend())
+    assert.equal(swap.networkFee, '7000000')
+  })
+
+  it('counts usage above the limit as nothing left', async function () {
+    // Unstaking drops the limit at once, while usage takes a day to recover
+    const engine = await makeEngine({
+      accountResource: {
+        freeNetLimit: 600,
+        NetUsed: 900,
+        NetLimit: 100,
+        EnergyUsed: 50000
+      },
+      trxBalance: '100000000',
+      usdtBalance: '5000000'
+    })
+
+    assert.deepEqual(await engine.updateAccountResources(), {
+      freeBandwidth: { available: 600, total: 600 },
+      stakedBandwidth: { available: 0, total: 100 },
+      energy: { available: 0, total: 0 }
+    })
+    const tx = await engine.makeSpend({ tokenId: USDT_TOKEN_ID, spendTargets })
+    assert.equal(tx.parentNetworkFee, ENERGY_FEE_SUN)
+  })
+
+  it('asks the next node when one refuses the read', async function () {
+    const engine = await makeEngine({
+      nodeAnswers: [busyNode, { freeNetLimit: 600 }],
+      trxBalance: '0'
+    })
+
+    assert.deepEqual(await engine.updateAccountResources(), {
+      freeBandwidth: { available: 600, total: 600 },
+      stakedBandwidth: { available: 0, total: 0 },
+      energy: { available: 0, total: 0 }
+    })
+  })
+
+  it('fails with the reason when every node refuses the read', async function () {
+    const engine = await makeEngine({
+      nodeAnswers: [busyNode, busyNode],
+      trxBalance: '0'
+    })
+    const { accountResources } = engine
+
+    await expectRejection(
+      engine.updateAccountResources(),
+      'Error: Cannot read Tron account resources: request rate exceeded'
+    )
+    assert.deepEqual(engine.accountResources, accountResources)
+  })
+
+  it('does not remember a refused read as a new account', async function () {
+    const engine = await makeEngine({
+      nodeAnswers: [busyNode, busyNode, { freeNetLimit: 600 }],
+      trxBalance: '100000000'
+    })
+
+    // Nothing is known about the recipient, so the fee is the higher one
+    const refused = await engine.makeSpend({ tokenId: null, spendTargets })
+    assert.equal(refused.networkFee, '1100000')
+
+    const read = await engine.makeSpend({ tokenId: null, spendTargets })
+    assert.equal(read.networkFee, '0')
+  })
+
+  it('fails instead of reporting a malformed answer as empty', async function () {
+    const cases: Array<[JsonObject, string]> = [
+      [
+        { NetLimit: 4000 },
+        'TypeError: Expected a number, got undefined at .freeNetLimit'
+      ],
+      [
+        { freeNetLimit: 600, NetUsed: '900', NetLimit: 1000 },
+        'TypeError: Expected a number, got "900" at .NetUsed'
+      ]
+    ]
+    for (const [accountResource, message] of cases) {
+      const engine = await makeEngine({ accountResource, trxBalance: '0' })
+      const { accountResources } = engine
+
+      await expectRejection(engine.updateAccountResources(), message)
+      assert.deepEqual(engine.accountResources, accountResources)
+    }
+  })
+
+  it('counts staked bandwidth for a send to a new account', async function () {
+    // This send needs 100 bandwidth, one more than the free pool has left
+    const free = { freeNetUsed: 501, freeNetLimit: 600 }
+    const newRecipient = {}
+
+    // Only the charge for creating the account is left
+    const staked = { ...free, NetUsed: 1000, NetLimit: 4000 }
+    assert.equal(await quoteSend(staked, newRecipient), '1100000')
+
+    const neither = { ...free, NetUsed: 401, NetLimit: 500 }
+    assert.equal(await quoteSend(neither, newRecipient), '1200000')
   })
 })

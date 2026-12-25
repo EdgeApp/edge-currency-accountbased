@@ -33,6 +33,7 @@ import {
   asAccountResources,
   asBroadcastResponse,
   asChainParams,
+  asErrorResponse,
   asEstimateEnergy,
   asFreezeBalanceContract,
   asFreezeV2BalanceContract,
@@ -66,6 +67,7 @@ import {
   TronFreezeV2Action,
   TronNetworkFees,
   TronNetworkInfo,
+  TronResource,
   TronTransaction,
   TronTransferParams,
   TronUnfreezeAction,
@@ -98,6 +100,12 @@ const BLOCKCHAIN_POLL_MILLISECONDS = getRandomDelayMs(20000)
 const TRANSACTION_POLL_MILLISECONDS = getRandomDelayMs(20000)
 const NETWORKFEES_POLL_MILLISECONDS = getRandomDelayMs(60 * 60 * 1000) // 1 hour
 const DEFAULT_ENERGY_NO_BALANCE = 130000
+
+const NO_RESOURCES: TronAccountResources = {
+  freeBandwidth: { available: 0, total: 0 },
+  stakedBandwidth: { available: 0, total: 0 },
+  energy: { available: 0, total: 0 }
+}
 
 type TronFunction =
   | 'trx_blockNumber'
@@ -140,10 +148,7 @@ export class TronEngine extends CurrencyEngine<
       number: 0,
       timestamp: 0
     }
-    this.accountResources = {
-      BANDWIDTH: 0,
-      ENERGY: 0
-    }
+    this.accountResources = NO_RESOURCES
     this.networkFees = {
       // network defaults
       getCreateAccountFee: 100000,
@@ -275,12 +280,11 @@ export class TronEngine extends CurrencyEngine<
   }
 
   async checkAccountInnerLoop(): Promise<void> {
-    const body = { address: base58ToHexAddress(this.walletLocalData.publicKey) }
     try {
       const res = await this.multicastServers(
         'trx_getBalance',
         '/wallet/getaccount',
-        body
+        { address: base58ToHexAddress(this.walletLocalData.publicKey) }
       )
 
       const balances = asMaybe(asTRXBalance)(res)
@@ -364,20 +368,29 @@ export class TronEngine extends CurrencyEngine<
     }
 
     try {
-      const res = await this.multicastServers(
-        'trx_getAccountResource',
-        '/wallet/getaccountresource',
-        body
-      )
-      const resources = asAccountResources(res)
-
-      this.accountResources = {
-        BANDWIDTH: resources.freeNetLimit - resources.freeNetUsed,
-        ENERGY: resources.EnergyLimit - resources.EnergyUsed
-      }
+      await this.updateAccountResources()
     } catch (e: any) {
       this.log.error('Error checking TRX address resources: ', e)
     }
+  }
+
+  async updateAccountResources(): Promise<TronAccountResources> {
+    const res = await this.multicastServers(
+      'trx_getAccountResource',
+      '/wallet/getaccountresource',
+      { address: base58ToHexAddress(this.walletLocalData.publicKey) }
+    )
+
+    const resources = asAccountResources(res)
+    this.accountResources = {
+      freeBandwidth: makeResource(
+        resources.freeNetLimit,
+        resources.freeNetUsed
+      ),
+      stakedBandwidth: makeResource(resources.NetLimit, resources.NetUsed),
+      energy: makeResource(resources.EnergyLimit, resources.EnergyUsed)
+    }
+    return this.accountResources
   }
 
   async queryTransactions(): Promise<void> {
@@ -974,7 +987,18 @@ export class TronEngine extends CurrencyEngine<
               },
               body: JSON.stringify(body)
             }
-            return await this.fetch(server, path, opts)
+            const response = await this.fetch(server, path, opts)
+
+            // Fail here, so the next server is tried when one is too busy
+            if (func === 'trx_getAccountResource') {
+              const refusal = asMaybe(asErrorResponse)(response.result)
+              if (refusal != null) {
+                throw new Error(
+                  `Cannot read Tron account resources: ${refusal.Error}`
+                )
+              }
+            }
+            return response
           }
         )
         break
@@ -1023,14 +1047,14 @@ export class TronEngine extends CurrencyEngine<
 
     // #region ========== Energy Estimation ==========
 
-    let energyNeeded = 0
+    let adjustedEnergy = 0
 
     if (contractCallOpts != null) {
       const { callValue, contractAddress, data } = contractCallOpts
 
       // Every prebuilt call carries different data, so there is nothing worth
       // caching here the way the TRC20 transfer estimate does.
-      let adjustedEnergy = DEFAULT_ENERGY_NO_BALANCE
+      adjustedEnergy = DEFAULT_ENERGY_NO_BALANCE
       try {
         const res = await this.multicastServers(
           'trx_estimateEnergy',
@@ -1069,17 +1093,12 @@ export class TronEngine extends CurrencyEngine<
           e
         )
       }
-
-      energyNeeded = Math.max(
-        Math.ceil(adjustedEnergy - this.accountResources.ENERGY),
-        0
-      )
     } else if (tokenOpts != null && receiverAddress != null) {
       const { contractAddress } = tokenOpts
 
       const cacheKey = `${receiverAddress}:${contractAddress}`
 
-      let adjustedEnergy = DEFAULT_ENERGY_NO_BALANCE
+      adjustedEnergy = DEFAULT_ENERGY_NO_BALANCE
       if (this.energyEstimateCache[cacheKey] == null) {
         const dryRunBody = {
           owner_address: base58ToHexAddress(this.walletLocalData.publicKey),
@@ -1119,12 +1138,12 @@ export class TronEngine extends CurrencyEngine<
       } else {
         adjustedEnergy = this.energyEstimateCache[cacheKey]
       }
-
-      energyNeeded = Math.max(
-        Math.ceil(adjustedEnergy - this.accountResources.ENERGY),
-        0
-      )
     }
+
+    const energyNeeded = Math.max(
+      Math.ceil(adjustedEnergy - this.accountResources.energy.available),
+      0
+    )
 
     // #endregion
 
@@ -1175,8 +1194,17 @@ export class TronEngine extends CurrencyEngine<
       bandwidthNeeded = 100
     }
 
-    // Bandwidth is paid with bandwidth or TRX (unlike energy)
-    if (bandwidthNeeded < this.accountResources.BANDWIDTH) {
+    // Unlike energy, bandwidth cannot be paid partly with TRX. One pool has to
+    // cover the whole transaction, or all of it burns TRX.
+    //
+    // The chain never uses free bandwidth for a send that creates an account.
+    // Counting it here is safe, because the charge for creating the account
+    // below already includes the flat fee the chain takes instead.
+    const { freeBandwidth, stakedBandwidth } = this.accountResources
+    if (
+      bandwidthNeeded <= stakedBandwidth.available ||
+      bandwidthNeeded <= freeBandwidth.available
+    ) {
       bandwidthNeeded = 0
     }
 
@@ -1219,9 +1247,10 @@ export class TronEngine extends CurrencyEngine<
 
     // #endregion
 
-    this.log('Account energy: ', this.accountResources.ENERGY)
+    this.log('Account energy: ', this.accountResources.energy.available)
     this.log('Energy needed: ', energyNeeded)
-    this.log('Account bandwidth: ', this.accountResources.BANDWIDTH)
+    this.log('Account staked bandwidth: ', stakedBandwidth.available)
+    this.log('Account free bandwidth: ', freeBandwidth.available)
     this.log('Bandwidth needed: ', bandwidthNeeded)
     this.log('Create account fee: ', createNewAccountFee)
     this.log('Transaction note fee: ', transactionNoteFee)
@@ -1939,6 +1968,15 @@ export class TronEngine extends CurrencyEngine<
     return edgeTransaction
   }
 }
+
+/**
+ * Usage can exceed the limit, since it takes a day to recover but the limit
+ * drops as soon as TRX is unstaked. The chain counts that as nothing left.
+ */
+const makeResource = (limit: number, used: number): TronResource => ({
+  available: Math.max(limit - used, 0),
+  total: limit
+})
 
 export async function makeCurrencyEngine(
   env: PluginEnvironment<TronNetworkInfo>,
