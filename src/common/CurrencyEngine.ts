@@ -96,6 +96,7 @@ export class CurrencyEngine<
 
   transactionListDirty: boolean
   transactionsLoaded: boolean
+  private transactionsLoading: Promise<void> | undefined
   transactionList: TransactionList
   txIdMap: TxidMap // Maps txid to index of tx in
   txIdList: TxidList // Map of array of txids in chronological order
@@ -355,13 +356,23 @@ export class CurrencyEngine<
     return migrated
   }
 
+  /**
+   * Reads the stored transactions into memory, once. Every caller during a
+   * load waits for that load. A stored file that cannot be read is logged and
+   * counts as empty. Only a load that rejects runs again on the next call.
+   */
   protected async loadTransactions(): Promise<void> {
     if (this.transactionsLoaded) {
       this.log('Transactions already loaded')
       return
     }
-    this.transactionsLoaded = true
+    this.transactionsLoading ??= this.readTransactions().finally(() => {
+      this.transactionsLoading = undefined
+    })
+    await this.transactionsLoading
+  }
 
+  private async readTransactions(): Promise<void> {
     const disklet = this.walletLocalDisklet
 
     let txIdList: TxidList | undefined
@@ -463,6 +474,7 @@ export class CurrencyEngine<
       this.walletLocalData.numTransactions[tokenId] =
         this.transactionList[tokenId].length
     }
+    this.transactionsLoaded = true
   }
 
   // Called by engine startup code
