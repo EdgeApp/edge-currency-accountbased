@@ -16,6 +16,7 @@ import {
 import { expectRejection } from '../expectRejection'
 import { fakeEngineCallbacks } from '../fake/fakeEngineCallbacks'
 import { makeRecordingLog } from '../fake/fakeLog'
+import { holdBackoffTimers, waitUntil } from '../holdBackoffTimers'
 
 const MNEMONIC = 'fake mnemonic words'
 const BIRTHDAY = 2000000
@@ -38,14 +39,6 @@ function makeDeferred<T>(): Deferred<T> {
     deferred.reject = reject
   })
   return deferred as Deferred<T>
-}
-
-async function waitUntil(check: () => boolean): Promise<void> {
-  for (let i = 0; i < 100; ++i) {
-    if (check()) return
-    await new Promise(resolve => setTimeout(resolve, 0))
-  }
-  throw new Error('waitUntil timed out')
 }
 
 interface FakeSynchronizer {
@@ -160,37 +153,6 @@ async function makeEngine(
 function stubStartEngine(engine: ZcashEngine): void {
   engine.startEngine = async () => {
     engine.engineOn = true
-  }
-}
-
-interface BackoffTimer {
-  delays: number[]
-  /** Ends the backoff waits started so far, as their timers would. */
-  fire: () => void
-  restore: () => void
-}
-
-/**
- * Holds every setTimeout of a second or more (the backoff waits) until
- * `fire`, so a test ends a wait without waiting it out. Shorter timers,
- * such as waitUntil's, run as usual.
- */
-function holdBackoffTimers(): BackoffTimer {
-  const delays: number[] = []
-  const held: Array<() => void> = []
-  const realSetTimeout = global.setTimeout
-  global.setTimeout = ((callback: () => void, delay: number = 0) => {
-    if (delay < 1000) return realSetTimeout(callback, delay)
-    delays.push(delay)
-    held.push(callback)
-    return realSetTimeout(() => {}, 0)
-  }) as typeof global.setTimeout
-  return {
-    delays,
-    fire: () => held.splice(0).forEach(callback => callback()),
-    restore: () => {
-      global.setTimeout = realSetTimeout
-    }
   }
 }
 

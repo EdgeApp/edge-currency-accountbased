@@ -30,6 +30,7 @@ import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { getRandomDelayMs } from '../common/network'
 import { asyncWaterfall } from '../common/promiseUtils'
+import { makeEngineRefresh } from '../common/refresh'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import { utf8 } from '../common/utf8'
 import {
@@ -85,6 +86,10 @@ export class AlgorandEngine extends CurrencyEngine<
   minimumAddressBalance: string
   totalReserve: string
   otherMethods: AlgorandOtherMethods
+
+  readonly refresh = makeEngineRefresh(this, async () => {
+    await this.queryBalance()
+  })
 
   constructor(
     env: PluginEnvironment<AlgorandNetworkInfo>,

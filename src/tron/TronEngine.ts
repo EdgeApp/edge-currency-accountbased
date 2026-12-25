@@ -20,6 +20,7 @@ import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { getRandomDelayMs } from '../common/network'
 import { asyncWaterfall } from '../common/promiseUtils'
+import { makeEngineRefresh, runRefreshChecks } from '../common/refresh'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import {
   getOtherParams,
@@ -124,6 +125,13 @@ export class TronEngine extends CurrencyEngine<
   otherData!: TronWalletOtherData
   stakingStatus: EdgeStakingStatus
   getUnfreezeDelayDays: number
+
+  readonly refresh = makeEngineRefresh(this, async () => {
+    await runRefreshChecks(this.log, {
+      checkAccountInnerLoop: async () => await this.checkAccountInnerLoop(),
+      checkTokenBalances: async () => await this.checkTokenBalances()
+    })
+  })
 
   constructor(
     env: PluginEnvironment<TronNetworkInfo>,
