@@ -639,6 +639,39 @@ describe('TronEngine account resources', function () {
     return tx.networkFee
   }
 
+  it('reports an account with only free bandwidth', async function () {
+    // The node leaves out everything that is zero
+    const accountResource = { freeNetLimit: 600 }
+    const engine = await makeEngine({ accountResource, trxBalance: '0' })
+
+    assert.deepEqual(await engine.otherMethods.getAccountResources(), {
+      freeBandwidth: { available: 600, total: 600 },
+      stakedBandwidth: { available: 0, total: 0 },
+      energy: { available: 0, total: 0 }
+    })
+    assert.equal(await quoteSend(accountResource), '0')
+  })
+
+  it('reports an account with staked resources', async function () {
+    const accountResource = {
+      freeNetUsed: 500,
+      freeNetLimit: 600,
+      NetUsed: 1000,
+      NetLimit: 4000,
+      EnergyUsed: 20000,
+      EnergyLimit: 90000
+    }
+    const engine = await makeEngine({ accountResource, trxBalance: '0' })
+
+    assert.deepEqual(await engine.otherMethods.getAccountResources(), {
+      freeBandwidth: { available: 100, total: 600 },
+      stakedBandwidth: { available: 3000, total: 4000 },
+      energy: { available: 70000, total: 90000 }
+    })
+    // Only the staked bandwidth is enough for the send
+    assert.equal(await quoteSend(accountResource), '0')
+  })
+
   it('reads the resources when it polls the account', async function () {
     const engine = await makeEngine({
       account: {
@@ -668,6 +701,12 @@ describe('TronEngine account resources', function () {
 
     // 400 is left in all, but neither pool covers the send alone
     const both = { ...free, NetUsed: 300, NetLimit: 500 }
+    const engine = await makeEngine({ accountResource: both, trxBalance: '0' })
+    assert.deepEqual(await engine.otherMethods.getAccountResources(), {
+      freeBandwidth: { available: 200, total: 600 },
+      stakedBandwidth: { available: 200, total: 500 },
+      energy: { available: 0, total: 0 }
+    })
     assert.equal(await quoteSend(both), SEND_FEE_SUN)
   })
 
@@ -722,7 +761,7 @@ describe('TronEngine account resources', function () {
       usdtBalance: '5000000'
     })
 
-    assert.deepEqual(await engine.updateAccountResources(), {
+    assert.deepEqual(await engine.otherMethods.getAccountResources(), {
       freeBandwidth: { available: 600, total: 600 },
       stakedBandwidth: { available: 0, total: 100 },
       energy: { available: 0, total: 0 }
@@ -731,13 +770,23 @@ describe('TronEngine account resources', function () {
     assert.equal(tx.parentNetworkFee, ENERGY_FEE_SUN)
   })
 
+  it('reports an account that is not on chain yet as empty', async function () {
+    const engine = await makeEngine({ accountResource: {}, trxBalance: '0' })
+
+    assert.deepEqual(await engine.otherMethods.getAccountResources(), {
+      freeBandwidth: { available: 0, total: 0 },
+      stakedBandwidth: { available: 0, total: 0 },
+      energy: { available: 0, total: 0 }
+    })
+  })
+
   it('asks the next node when one refuses the read', async function () {
     const engine = await makeEngine({
       nodeAnswers: [busyNode, { freeNetLimit: 600 }],
       trxBalance: '0'
     })
 
-    assert.deepEqual(await engine.updateAccountResources(), {
+    assert.deepEqual(await engine.otherMethods.getAccountResources(), {
       freeBandwidth: { available: 600, total: 600 },
       stakedBandwidth: { available: 0, total: 0 },
       energy: { available: 0, total: 0 }
@@ -752,7 +801,7 @@ describe('TronEngine account resources', function () {
     const { accountResources } = engine
 
     await expectRejection(
-      engine.updateAccountResources(),
+      engine.otherMethods.getAccountResources(),
       'Error: Cannot read Tron account resources: request rate exceeded'
     )
     assert.deepEqual(engine.accountResources, accountResources)
@@ -787,7 +836,7 @@ describe('TronEngine account resources', function () {
       const engine = await makeEngine({ accountResource, trxBalance: '0' })
       const { accountResources } = engine
 
-      await expectRejection(engine.updateAccountResources(), message)
+      await expectRejection(engine.otherMethods.getAccountResources(), message)
       assert.deepEqual(engine.accountResources, accountResources)
     }
   })

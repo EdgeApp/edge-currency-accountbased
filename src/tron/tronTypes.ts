@@ -8,6 +8,7 @@ import {
   asOptional,
   asString,
   asTuple,
+  asUndefined,
   asUnknown,
   asValue,
   Cleaner
@@ -63,6 +64,17 @@ export interface TronAccountResources {
   freeBandwidth: TronResource
   stakedBandwidth: TronResource
   energy: TronResource
+}
+
+export interface TronOtherMethods {
+  /**
+   * Queries what the account has left to spend, and its limits. Rejects if the
+   * read fails. An account that is not on chain yet has zeros.
+   *
+   * Add the two bandwidth pools only to show one number. The sum does not say
+   * whether a send is free, because one pool has to cover all of it.
+   */
+  getAccountResources: () => Promise<TronAccountResources>
 }
 
 export interface TronNetworkFees {
@@ -277,6 +289,12 @@ export const asTronBlockHeight = asObject({
     })
   })
 })
+
+/**
+ * The node returns an empty `{}` for an account that is not on chain yet. Any
+ * field with a value fails this cleaner.
+ */
+export const asMissingAccount = asObject(asUndefined)
 
 /** What the node returns, with status 200, for a request it refused */
 export const asErrorResponse = asObject({ Error: asString })

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- added: (Tron) `otherMethods.getAccountResources` to read energy, free bandwidth, and staked bandwidth, each as available and total
 - fixed: (Tron) Count staked bandwidth when quoting fees
 - fixed: (Tron) Stop overstating token send fees after unstaking energy that was already used
 

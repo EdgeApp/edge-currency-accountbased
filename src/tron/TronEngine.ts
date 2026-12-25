@@ -37,6 +37,7 @@ import {
   asEstimateEnergy,
   asFreezeBalanceContract,
   asFreezeV2BalanceContract,
+  asMissingAccount,
   asSafeTronWalletInfo,
   asTransaction,
   asTRC20Balance,
@@ -67,6 +68,7 @@ import {
   TronFreezeV2Action,
   TronNetworkFees,
   TronNetworkInfo,
+  TronOtherMethods,
   TronResource,
   TronTransaction,
   TronTransferParams,
@@ -380,6 +382,11 @@ export class TronEngine extends CurrencyEngine<
       '/wallet/getaccountresource',
       { address: base58ToHexAddress(this.walletLocalData.publicKey) }
     )
+
+    if (asMaybe(asMissingAccount)(res) != null) {
+      this.accountResources = NO_RESOURCES
+      return this.accountResources
+    }
 
     const resources = asAccountResources(res)
     this.accountResources = {
@@ -1966,6 +1973,10 @@ export class TronEngine extends CurrencyEngine<
     this.energyEstimateCache = {}
 
     return edgeTransaction
+  }
+
+  otherMethods: TronOtherMethods = {
+    getAccountResources: async () => await this.updateAccountResources()
   }
 }
 
