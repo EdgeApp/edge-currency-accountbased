@@ -327,6 +327,17 @@ export const asEthereumTxOtherParams = asObject<EthereumTxOtherParams>({
   arbitrumL1Gas: asOptional(asString)
 })
 
+/** The parts we use of an `eth_getTransactionReceipt` result. */
+export const asEvmReceipt = asObject({
+  blockNumber: asString,
+  gasUsed: asString,
+  effectiveGasPrice: asOptional(asString),
+  /** What an OP-stack chain charges on top of the gas */
+  l1Fee: asOptional(asString),
+  /** `0x1` success, `0x0` reverted; absent before Byzantium */
+  status: asOptional(asString)
+})
+
 const asDecoyAddress = asObject({
   address: asString,
   checkpoint: asString

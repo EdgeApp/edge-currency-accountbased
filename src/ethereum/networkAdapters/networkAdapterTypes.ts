@@ -311,6 +311,17 @@ export function findBroadcastRejections(error: unknown): BroadcastRejection[] {
 }
 
 /**
+ * Whether at least one node refused the broadcast because it has the
+ * transaction already, whatever the other servers answered. The words are
+ * those of Geth, Nethermind, Besu and Parity.
+ */
+export function isAlreadyBroadcast(error: unknown): boolean {
+  return findBroadcastRejections(error).some(({ message }) =>
+    /already ?known|\bknown transaction|already imported/i.test(message)
+  )
+}
+
+/**
  * Detects if an RPC error response indicates a rate limit error
  */
 function isRateLimitError(error: any): boolean {

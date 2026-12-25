@@ -4,7 +4,9 @@
 
 - added: Most non-EVM engines have a `refresh` method that rechecks balances without refetching history
 - added: EVM engines have a `refresh` method that rechecks balances and the nonce without refetching history
+- added: An EVM `refresh` settles pending sends, and broadcasts again the ones the node lost within a day
 - fixed: Transactions asked for while the stored history was still loading came back empty
+- fixed: Restarting the app no longer keeps an old pending transaction alive for another day
 
 ## 4.111.0 (2026-12-16)
 

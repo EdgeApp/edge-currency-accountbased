@@ -21,7 +21,11 @@ import {
   EthereumNetworkUpdate,
   getFeeRateUsed
 } from '../EthereumNetwork'
-import { EthereumNetworkInfo, EthereumTxOtherParams } from '../ethereumTypes'
+import {
+  asEvmReceipt,
+  EthereumNetworkInfo,
+  EthereumTxOtherParams
+} from '../ethereumTypes'
 import { resolveServerApiKey } from './apiKeyTemplate'
 import { TransactionProcessingContext } from './EvmScanAdapter'
 import { GetTxsParams, NetworkAdapter } from './networkAdapterTypes'
@@ -406,7 +410,7 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
         // details out (the transfer still lists, without fee or nonce)
         // rather than failing the whole page.
         const tx = asMaybe(asAlchemyTransaction)(results[i * 2])
-        const receipt = asMaybe(asAlchemyReceipt)(results[i * 2 + 1])
+        const receipt = asMaybe(asEvmReceipt)(results[i * 2 + 1])
         if (tx == null || receipt == null) continue
         const gasPrice = receipt.effectiveGasPrice ?? tx.gasPrice ?? '0x0'
         txDetails.set(batch[i].toLowerCase(), {
@@ -416,6 +420,8 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
           gas: hexToDecimal(tx.gas),
           gasPrice: hexToDecimal(gasPrice),
           gasUsed: hexToDecimal(receipt.gasUsed),
+          l1Fee:
+            receipt.l1Fee == null ? undefined : hexToDecimal(receipt.l1Fee),
           blockHeight: parseInt(receipt.blockNumber, 16),
           succeeded:
             receipt.status == null ? undefined : receipt.status !== '0x0'
@@ -509,18 +515,33 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
   }
 }
 
+/** What a failed send's row shows about its gas, as decimal strings. */
+export interface FailedSendDetails {
+  /** The transaction's gas limit, which its receipt does not have */
+  gas: string
+  gasPrice: string
+  gasUsed: string
+  /** What an OP-stack chain charges on top of the gas */
+  l1Fee?: string
+  blockHeight: number
+}
+
+/** What a mined transaction cost, in the native asset's smallest unit. */
+export function getPaidFee(
+  details: Pick<FailedSendDetails, 'gasPrice' | 'gasUsed' | 'l1Fee'>
+): string {
+  const { gasPrice, gasUsed, l1Fee = '0' } = details
+  return add(mul(gasPrice, gasUsed), l1Fee)
+}
+
 /**
  * Sender, nonce and gas figures for one of the wallet's own transactions,
  * as decimal strings.
  */
-export interface AlchemyTxDetails {
+export interface AlchemyTxDetails extends FailedSendDetails {
   from: string
   to: string | null
   nonce: string
-  gas: string
-  gasPrice: string
-  gasUsed: string
-  blockHeight: number
   /** From the receipt status; undefined on a pre-Byzantium receipt */
   succeeded: boolean | undefined
 }
@@ -531,9 +552,9 @@ export interface AlchemyTxDetails {
  */
 export function makeFailedSend(
   pending: EdgeTransaction,
-  details: AlchemyTxDetails
+  details: FailedSendDetails
 ): EdgeTransaction {
-  const fee = mul(details.gasPrice, details.gasUsed)
+  const fee = getPaidFee(details)
   const tokenTx = pending.tokenId != null
   return {
     ...pending,
@@ -612,7 +633,7 @@ export function processAlchemyTransfers(
     const details = txDetails.get(txid)
     const paidFee =
       fromUs && details != null && details.from.toLowerCase() === ourAddress
-    const fee = paidFee ? mul(details.gasPrice, details.gasUsed) : '0'
+    const fee = paidFee ? getPaidFee(details) : '0'
 
     const netAmount = sub(received, sent)
     let nativeAmount: string
@@ -725,14 +746,6 @@ const asAlchemyTransaction = asObject({
   nonce: asString,
   gas: asString,
   gasPrice: asOptional(asString)
-})
-
-const asAlchemyReceipt = asObject({
-  blockNumber: asString,
-  gasUsed: asString,
-  effectiveGasPrice: asOptional(asString),
-  /** `0x1` success, `0x0` reverted; absent before Byzantium */
-  status: asOptional(asString)
 })
 
 const asRpcResponse = asObject({

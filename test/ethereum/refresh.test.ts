@@ -1,8 +1,11 @@
 import { assert } from 'chai'
+import { Disklet } from 'disklet'
 import {
   EdgeCurrencyEngineOptions,
   EdgeTokenId,
   EdgeTokenMap,
+  EdgeTransaction,
+  EdgeTransactionEvent,
   makeFakeIo
 } from 'edge-core-js'
 import { ethers } from 'ethers'
@@ -12,6 +15,11 @@ import { AddressInfo } from 'net'
 import fetch from 'node-fetch'
 
 import { PluginEnvironment } from '../../src/common/innerPlugin'
+import {
+  TRANSACTION_STORE_FILE,
+  TXID_LIST_FILE,
+  TXID_MAP_FILE
+} from '../../src/common/types'
 import { EthereumEngine } from '../../src/ethereum/EthereumEngine'
 import type { EthereumTools } from '../../src/ethereum/EthereumTools'
 import { EthereumNetworkInfo } from '../../src/ethereum/ethereumTypes'
@@ -45,13 +53,24 @@ interface RpcRequest {
   params: any[]
 }
 
-/** What the server saw: a method, or a token's or the checker's address. */
+/** What the server says about one transaction. */
+interface Lookup {
+  receipt: object | null
+  tx: object | null
+}
+
+/**
+ * What the server saw: a method, a token's or the checker's address,
+ * `blockbook`, or `batch` for the pending-send lookup.
+ */
 type Ask = string
 
 interface TestEngine {
   engine: EthereumEngine
   balances: Array<[EdgeTokenId, string]>
+  blockHeights: number[]
   syncRatios: number[]
+  transactions: EdgeTransactionEvent[]
   warnings: string[]
 }
 
@@ -90,7 +109,13 @@ describe('EthereumEngine refresh', function () {
   let nonce: string
   let nativeBalance: string
   let tokenBalance: string
+  /** What the pending-send lookup is told, by txid. */
+  let lookups: Map<string, Lookup>
+  let lookupNonce: string
+  let broadcasts: string[]
   let failing: Set<Ask>
+  /** The message of a failing reply */
+  let failure: string
   /** Answers 429 while this is true. */
   let refuses: (ask: Ask) => boolean
   /** Holds the reply until the promise resolves. */
@@ -112,6 +137,8 @@ describe('EthereumEngine refresh', function () {
         return ethers.utils.hexValue(CHAIN_ID)
       case 'eth_getBalance':
         return nativeBalance
+      case 'eth_getCode':
+        return '0x'
       case 'eth_getTransactionCount':
         return nonce
       case BALANCE_CHECKER:
@@ -125,11 +152,37 @@ describe('EthereumEngine refresh', function () {
     }
   }
 
+  function getLookupResult({ method, params }: RpcRequest): unknown {
+    const lookup = lookups.get(params[0])
+    switch (method) {
+      case 'eth_getTransactionCount':
+        return lookupNonce
+      case 'eth_getTransactionReceipt':
+        return lookup?.receipt ?? null
+      case 'eth_getTransactionByHash':
+        return lookup?.tx ?? null
+    }
+  }
+
   async function answer(
     request: IncomingMessage,
     response: ServerResponse
   ): Promise<void> {
-    // Only the explorer is asked with a GET:
+    // Only Blockbook and the explorer are asked with a GET:
+    if (request.url?.startsWith('/blockbook/') === true) {
+      asks.push('blockbook')
+      // It lags behind the other servers:
+      const reply = {
+        balance: '100',
+        nonce: '5',
+        tokens: [],
+        unconfirmedBalance: '0',
+        unconfirmedTxs: 0
+      }
+      await holds('blockbook')
+      response.end(JSON.stringify(reply))
+      return
+    }
     if (request.method === 'GET') {
       historyAsks.push(request.url ?? '')
       response.end(JSON.stringify({ status: '1', message: 'OK', result: [] }))
@@ -138,8 +191,8 @@ describe('EthereumEngine refresh', function () {
 
     let body = ''
     for await (const chunk of request) body += String(chunk)
-    const rpcRequest: RpcRequest = JSON.parse(body)
-    const ask = getAsk(rpcRequest)
+    const parsed: RpcRequest | RpcRequest[] = JSON.parse(body)
+    const ask = Array.isArray(parsed) ? 'batch' : getAsk(parsed)
     asks.push(ask)
 
     if (refuses(ask)) {
@@ -148,12 +201,25 @@ describe('EthereumEngine refresh', function () {
       return
     }
     await holds(ask)
-    const { id } = rpcRequest
     response.writeHead(200, { 'Content-Type': 'application/json' })
+    if (Array.isArray(parsed)) {
+      response.end(
+        JSON.stringify(
+          parsed.map(request => ({
+            id: request.id,
+            jsonrpc: '2.0',
+            result: getLookupResult(request)
+          }))
+        )
+      )
+      return
+    }
+    const { id, method, params } = parsed
+    if (method === 'eth_sendRawTransaction') broadcasts.push(params[0])
     response.end(
       JSON.stringify(
         failing.has(ask)
-          ? { id, jsonrpc: '2.0', error: { code: -32000, message: 'broken' } }
+          ? { id, jsonrpc: '2.0', error: { code: -32000, message: failure } }
           : { id, jsonrpc: '2.0', result: getResult(ask) }
       )
     )
@@ -182,7 +248,11 @@ describe('EthereumEngine refresh', function () {
     nonce = '0x5'
     nativeBalance = '0x64'
     tokenBalance = '0x7'
+    lookups = new Map()
+    lookupNonce = '0x5'
+    broadcasts = []
     failing = new Set()
+    failure = 'broken'
     refuses = () => false
     holds = () => undefined
     timers = holdBackoffTimers()
@@ -195,20 +265,31 @@ describe('EthereumEngine refresh', function () {
   /** Builds an engine that is on, but whose polling is not started. */
   async function makeEngine(
     opts: {
+      /** The wallet's local files */
+      disklet?: Disklet
       hasBalanceChecker?: boolean
+      /** Adds a server that reports nonce 5 along with the balance */
+      hasBlockbook?: boolean
       hasExplorer?: boolean
+      /** Set for a wallet that has synced. Its history loads on demand. */
+      seenTxCheckpoint?: string
       tokens?: EdgeTokenMap
     } = {}
   ): Promise<TestEngine> {
+    const fakeIo = makeFakeIo()
     const {
+      disklet = fakeIo.disklet,
       hasBalanceChecker = false,
+      hasBlockbook = false,
       hasExplorer = false,
+      seenTxCheckpoint,
       tokens = ONE_TOKEN
     } = opts
-    const fakeIo = makeFakeIo()
     const { log, warnings } = makeRecordingLog()
     const balances: TestEngine['balances'] = []
+    const blockHeights: number[] = []
     const syncRatios: number[] = []
+    const transactions: EdgeTransactionEvent[] = []
 
     const networkAdapterConfigs: NetworkAdapterConfig[] = [
       {
@@ -217,6 +298,12 @@ describe('EthereumEngine refresh', function () {
         ethBalCheckerContract: hasBalanceChecker ? BALANCE_CHECKER : undefined
       }
     ]
+    if (hasBlockbook) {
+      networkAdapterConfigs.push({
+        type: 'blockbook',
+        servers: [`${serverUrl}/blockbook`]
+      })
+    }
     if (hasExplorer) {
       networkAdapterConfigs.push({
         type: 'evmscan',
@@ -227,19 +314,26 @@ describe('EthereumEngine refresh', function () {
     const engineOpts: EdgeCurrencyEngineOptions = {
       callbacks: {
         ...fakeEngineCallbacks,
+        onBlockHeightChanged(height) {
+          blockHeights.push(height)
+        },
         onSyncStatusChanged({ totalRatio }) {
           syncRatios.push(totalRatio)
         },
         onTokenBalanceChanged(tokenId, balance) {
           balances.push([tokenId, balance])
+        },
+        onTransactions(events) {
+          transactions.push(...events)
         }
       },
       customTokens: tokens,
       enabledTokenIds: Object.keys(tokens),
       log,
+      seenTxCheckpoint,
       userSettings: {},
-      walletLocalDisklet: fakeIo.disklet,
-      walletLocalEncryptedDisklet: fakeIo.disklet,
+      walletLocalDisklet: disklet,
+      walletLocalEncryptedDisklet: disklet,
       walletSettings: {}
     }
     const networkInfo: EthereumNetworkInfo = {
@@ -252,7 +346,27 @@ describe('EthereumEngine refresh', function () {
       pluginMnemonicKeyName: 'robinhoodMnemonic',
       pluginRegularKeyName: 'robinhoodKey',
       evmGasStationUrl: null,
-      networkFees: {}
+      networkFees: {
+        default: {
+          baseFee: undefined,
+          baseFeeMultiplier: undefined,
+          gasLimit: {
+            regularTransaction: '21000',
+            tokenTransaction: '300000',
+            minGasLimit: '21000'
+          },
+          gasPrice: {
+            lowFee: '1000',
+            standardFeeLow: '1000',
+            standardFeeHigh: '1000',
+            standardFeeLowAmount: '100000000000000000',
+            standardFeeHighAmount: '10000000000000000000',
+            highFee: '1000',
+            minGasPrice: '1000'
+          },
+          minPriorityFee: undefined
+        }
+      }
     }
     const env = {
       builtinTokens: {},
@@ -279,7 +393,14 @@ describe('EthereumEngine refresh', function () {
     engine.engineOn = true
     // Loading reports the stored balances:
     balances.length = 0
-    return { engine, balances, syncRatios, warnings }
+    return {
+      engine,
+      balances,
+      blockHeights,
+      syncRatios,
+      transactions,
+      warnings
+    }
   }
 
   /** Ends each backoff wait a bounded retry makes, until the promise settles. */
@@ -574,6 +695,1016 @@ describe('EthereumEngine refresh', function () {
       await settle()
       assert.equal(countAsks('eth_getBalance'), 0)
       assert.equal(countAsks(`0x${TOKEN_ID}`), 0)
+    })
+  })
+
+  describe('with pending sends', function () {
+    const TXID_A = `0x${'a'.repeat(64)}`
+    const TXID_B = `0x${'b'.repeat(64)}`
+    const RECIPIENT = `0x${'0'.repeat(39)}2`
+
+    // 21000 gas at 500 wei, half the price the rows were saved with:
+    const RECEIPT = {
+      blockNumber: '0x64',
+      effectiveGasPrice: '0x1f4',
+      gasUsed: '0x5208',
+      status: '0x1'
+    }
+    const REVERTED = { ...RECEIPT, status: '0x0' }
+    const QUEUED_TX = { blockNumber: null, gasPrice: '0x3e8' }
+
+    /** A send of 5000000 as `saveTx` keeps it, at a quoted fee of 21000000. */
+    function makeRow(
+      overrides: Partial<EdgeTransaction> = {}
+    ): EdgeTransaction {
+      const { tokenId = null } = overrides
+      const isToken = tokenId != null
+      return {
+        blockHeight: 0,
+        currencyCode: isToken ? 'T1' : 'ETH',
+        date: 1700000000,
+        feeRateUsed: {},
+        isSend: true,
+        memos: [],
+        nativeAmount: isToken ? '-5000000' : '-26000000',
+        networkFee: isToken ? '0' : '21000000',
+        networkFees: [],
+        otherParams: {
+          from: [WALLET],
+          to: [RECIPIENT],
+          gas: '21000',
+          gasPrice: '1000',
+          gasUsed: '0',
+          isFromMakeSpend: true,
+          nonceUsed: '5'
+        },
+        ourReceiveAddresses: [],
+        parentNetworkFee: isToken ? '21000000' : undefined,
+        signedTx: '0xaa',
+        tokenId,
+        txid: TXID_A,
+        walletId: 'robinhood-wallet',
+        ...overrides
+      }
+    }
+
+    function withNonce(nonceUsed: string): EdgeTransaction['otherParams'] {
+      return { ...makeRow().otherParams, nonceUsed }
+    }
+
+    /** Builds an engine that saved these rows before the refresh. */
+    async function makeSender(...rows: EdgeTransaction[]): Promise<TestEngine> {
+      return addRows(await makeEngine(), rows)
+    }
+
+    function addRows(
+      testEngine: TestEngine,
+      rows: EdgeTransaction[]
+    ): TestEngine {
+      const { blockHeights, engine, transactions } = testEngine
+      engine.otherData.nextNonce = '5'
+      engine.walletLocalData.blockHeight = 200
+      for (const row of rows) engine.addTransaction(row.tokenId, row)
+      engine.sendTransactionEvents()
+      transactions.length = 0
+      blockHeights.length = 0
+      return testEngine
+    }
+
+    function getRow(
+      { engine }: TestEngine,
+      txid: string = TXID_A,
+      tokenId: EdgeTokenId = null
+    ): EdgeTransaction {
+      const row = engine.transactionList[tokenId ?? ''].find(
+        tx => tx.txid === txid
+      )
+      if (row == null) throw new Error('No such row')
+      return row
+    }
+
+    /** Quotes the wallet's next send, and returns its nonce. */
+    async function quoteNonce({ engine }: TestEngine): Promise<string> {
+      const tx = await engine.makeSpend({
+        skipChecks: true,
+        spendTargets: [{ nativeAmount: '1', publicAddress: RECIPIENT }],
+        tokenId: null
+      })
+      return tx.otherParams?.nonceUsed
+    }
+
+    async function expectBlocked(testEngine: TestEngine): Promise<void> {
+      await expectRejection(
+        quoteNonce(testEngine),
+        'PendingFundsError: Unexpected pending transactions'
+      )
+    }
+
+    /** Holds the server's reply to `ask` until `release`. */
+    function holdReply(ask: Ask): () => void {
+      let release = (): void => {}
+      const released = new Promise<void>(resolve => {
+        release = resolve
+      })
+      holds = async entry => (entry === ask ? await released : undefined)
+      return release
+    }
+
+    /** Resolves once the refresh waits to look at a replaced send again. */
+    async function waitForRecheck(): Promise<void> {
+      await waitUntil(() => timers.delays.includes(3000))
+    }
+
+    it('looks nothing up without a pending send', async function () {
+      const testEngine = await makeSender(makeRow({ blockHeight: 90 }))
+
+      await testEngine.engine.refresh()
+
+      assert.equal(countAsks('batch'), 0)
+      assert.deepEqual(testEngine.transactions, [])
+    })
+
+    it('confirms mined sends at the fee they paid', async function () {
+      lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+      lookups.set(TXID_B, { receipt: RECEIPT, tx: QUEUED_TX })
+      const testEngine = await makeSender(
+        makeRow(),
+        makeRow({
+          otherParams: withNonce('6'),
+          tokenId: TOKEN_ID,
+          txid: TXID_B
+        })
+      )
+      await expectBlocked(testEngine)
+      const savedRow = getRow(testEngine)
+      const savedParams = { ...savedRow.otherParams }
+
+      await testEngine.engine.refresh()
+
+      const native = getRow(testEngine)
+      assert.equal(native.blockHeight, 100)
+      assert.equal(native.confirmations, 'confirmed')
+      assert.equal(native.networkFee, '10500000')
+      assert.equal(native.nativeAmount, '-15500000')
+      const token = getRow(testEngine, TXID_B, TOKEN_ID)
+      assert.equal(token.blockHeight, 100)
+      assert.equal(token.confirmations, 'confirmed')
+      assert.equal(token.networkFee, '0')
+      assert.equal(token.parentNetworkFee, '10500000')
+      assert.equal(token.nativeAmount, '-5000000')
+      assert.sameMembers(
+        testEngine.transactions.map(event => event.transaction),
+        [native, token]
+      )
+      // Core still holds the row it was given before:
+      assert.notStrictEqual(native, savedRow)
+      assert.deepEqual(savedRow.otherParams, savedParams)
+      assert.equal(await quoteNonce(testEngine), '7')
+      assert.equal(countAsks('batch'), 1)
+    })
+
+    it('fails reverted sends, which cost only the fee', async function () {
+      lookups.set(TXID_A, { receipt: REVERTED, tx: QUEUED_TX })
+      lookups.set(TXID_B, { receipt: REVERTED, tx: QUEUED_TX })
+      const testEngine = await makeSender(
+        makeRow(),
+        makeRow({ tokenId: TOKEN_ID, txid: TXID_B })
+      )
+
+      await testEngine.engine.refresh()
+
+      const native = getRow(testEngine)
+      assert.equal(native.blockHeight, 100)
+      assert.equal(native.confirmations, 'failed')
+      assert.equal(native.networkFee, '10500000')
+      assert.equal(native.nativeAmount, '-10500000')
+      const token = getRow(testEngine, TXID_B, TOKEN_ID)
+      assert.equal(token.confirmations, 'failed')
+      assert.equal(token.networkFee, '0')
+      assert.equal(token.parentNetworkFee, '10500000')
+      assert.equal(token.nativeAmount, '0')
+      assert.equal(await quoteNonce(testEngine), '6')
+    })
+
+    it('settles every row of a send in two token lists', async function () {
+      lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+      const testEngine = await makeSender(
+        makeRow(),
+        makeRow({ tokenId: TOKEN_ID })
+      )
+
+      await testEngine.engine.refresh()
+
+      assert.equal(getRow(testEngine).blockHeight, 100)
+      assert.equal(getRow(testEngine, TXID_A, TOKEN_ID).blockHeight, 100)
+    })
+
+    it('gives up on the lookup after three retries', async function () {
+      refuses = ask => ask === 'batch'
+      const testEngine = await makeSender(makeRow())
+
+      await releaseBackoffs(testEngine.engine.refresh())
+
+      assert.equal(countAsks('batch'), 5)
+      assert.notInclude(timers.delays, 8000)
+    })
+
+    it('leaves a send the node still holds', async function () {
+      lookups.set(TXID_A, { receipt: null, tx: QUEUED_TX })
+      const testEngine = await makeSender(makeRow())
+      const before = { ...getRow(testEngine) }
+
+      await testEngine.engine.refresh()
+
+      // Only `lastSeenTime` can differ:
+      const { otherParams } = before
+      assert.deepEqual({ ...getRow(testEngine), otherParams }, before)
+      assert.deepEqual(testEngine.transactions, [])
+      assert.deepEqual(broadcasts, [])
+      await expectBlocked(testEngine)
+    })
+
+    for (const receipt of [RECEIPT, REVERTED]) {
+      const name = receipt === RECEIPT ? 'mined' : 'reverted'
+
+      it(`raises the block height to that of a ${name} send`, async function () {
+        lookups.set(TXID_A, { receipt, tx: QUEUED_TX })
+        const testEngine = await makeSender(makeRow())
+        const { blockHeights, engine, transactions } = testEngine
+        engine.walletLocalData.blockHeight = 99
+        engine.walletLocalData.highestTxBlockHeight = 42
+
+        await engine.refresh()
+
+        assert.deepEqual(blockHeights, [100])
+        assert.isAtMost(getRow(testEngine).blockHeight, engine.getBlockHeight())
+        assert.equal(engine.walletLocalData.highestTxBlockHeight, 42)
+        assert.lengthOf(transactions, 1)
+      })
+    }
+
+    for (const height of [100, 101]) {
+      it(`keeps a block height of ${height} for a send mined at 100`, async function () {
+        lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+        const testEngine = await makeSender(makeRow())
+        const { blockHeights, engine } = testEngine
+        engine.walletLocalData.blockHeight = height
+        engine.walletLocalData.highestTxBlockHeight = 42
+
+        await engine.refresh()
+
+        assert.equal(getRow(testEngine).blockHeight, 100)
+        assert.deepEqual(blockHeights, [])
+        assert.equal(engine.getBlockHeight(), height)
+        assert.equal(engine.walletLocalData.highestTxBlockHeight, 42)
+      })
+    }
+
+    it('moves past a mined nonce when the nonce check fails', async function () {
+      failing.add('eth_getTransactionCount')
+      lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+      const testEngine = await makeSender(makeRow())
+
+      await testEngine.engine.refresh()
+
+      assert.equal(await quoteNonce(testEngine), '6')
+    })
+
+    it('marks a raised nonce to be saved', async function () {
+      // Changed balances would mark it too:
+      failing.add('eth_getBalance')
+      failing.add(`0x${TOKEN_ID}`)
+      failing.add('eth_getTransactionCount')
+      lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+      const { engine } = await makeSender(makeRow())
+      engine.walletLocalDataDirty = false
+
+      await engine.refresh()
+
+      assert.equal(engine.otherData.nextNonce, '6')
+      assert.isTrue(engine.walletLocalDataDirty)
+    })
+
+    it('takes a higher account nonce from the lookup', async function () {
+      failing.add('eth_getTransactionCount')
+      lookupNonce = '0x8'
+      lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+      const testEngine = await makeSender(makeRow())
+
+      await testEngine.engine.refresh()
+
+      assert.equal(testEngine.engine.otherData.nextNonce, '8')
+    })
+
+    it('moves past a mined nonce when the nonce check lags', async function () {
+      const release = holdReply('eth_getTransactionCount')
+      lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+      const testEngine = await makeSender(makeRow())
+      const { engine } = testEngine
+
+      const refresh = engine.refresh()
+      await waitUntil(() => engine.otherData.nextNonce === '6')
+      release()
+      await refresh
+
+      assert.equal(await quoteNonce(testEngine), '6')
+    })
+
+    describe('with a Blockbook server that lags behind', function () {
+      /** Its nonce comes with the native balance, which the node fails on. */
+      async function makeLagging(): Promise<TestEngine> {
+        failing.add('eth_getBalance')
+        lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+        nonce = '0x6'
+        return addRows(await makeEngine({ hasBlockbook: true }), [makeRow()])
+      }
+
+      it('keeps the mined nonce spent, also while the refresh runs', async function () {
+        const testEngine = await makeLagging()
+        const { balances, engine } = testEngine
+        let releaseBlockbook = (): void => {}
+        const blockbookReleased = new Promise<void>(resolve => {
+          releaseBlockbook = resolve
+        })
+        let releaseToken = (): void => {}
+        const tokenReleased = new Promise<void>(resolve => {
+          releaseToken = resolve
+        })
+        holds = async ask => {
+          if (ask === 'blockbook') await blockbookReleased
+          if (ask === `0x${TOKEN_ID}`) await tokenReleased
+        }
+
+        const refresh = engine.refresh()
+        await waitUntil(
+          () =>
+            engine.otherData.nextNonce === '6' &&
+            countAsks('blockbook') === 1 &&
+            countAsks('eth_getTransactionCount') === 1
+        )
+        await settle()
+        releaseBlockbook()
+        await waitUntil(() => balances.length === 1)
+        assert.equal(await quoteNonce(testEngine), '6')
+
+        releaseToken()
+        await refresh
+        assert.equal(await quoteNonce(testEngine), '6')
+      })
+
+      it('ignores its nonce in a refresh that outlives the deadline', async function () {
+        const testEngine = await makeLagging()
+        const { balances, engine } = testEngine
+        const release = holdReply('blockbook')
+
+        const late = engine.refresh()
+        await waitUntil(
+          () =>
+            engine.otherData.nextNonce === '6' && countAsks('blockbook') === 1
+        )
+        timers.fire(30000)
+        await late
+
+        // The next refresh finds nothing pending, and ends first:
+        failing.delete('eth_getBalance')
+        await engine.refresh()
+        const { length } = balances
+        engine.updateBalance(null, '1')
+        release()
+        await waitUntil(() => balances.length === length + 2)
+
+        assert.equal(engine.otherData.nextNonce, '6')
+      })
+
+      it('lets polling lower the nonce after the refresh', async function () {
+        const { engine } = await makeLagging()
+        await engine.refresh()
+        assert.equal(engine.otherData.nextNonce, '6')
+
+        nonce = '0x5'
+        await engine.ethNetwork.refreshNonce()
+
+        assert.equal(engine.otherData.nextNonce, '5')
+      })
+    })
+
+    it('does not lower a higher nonce', async function () {
+      failing.add('eth_getTransactionCount')
+      lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+      const testEngine = await makeSender(makeRow())
+      testEngine.engine.otherData.nextNonce = '9'
+
+      await testEngine.engine.refresh()
+
+      assert.equal(await quoteNonce(testEngine), '9')
+    })
+
+    it('drops a replaced send after a second look', async function () {
+      failing.add('eth_getTransactionCount')
+      lookupNonce = '0x8'
+      const testEngine = await makeSender(makeRow())
+      const { engine, transactions } = testEngine
+
+      const refresh = engine.refresh()
+      await waitForRecheck()
+      assert.equal(getRow(testEngine).confirmations, 'unconfirmed')
+      assert.deepEqual(transactions, [])
+      timers.fire(3000)
+      await refresh
+
+      assert.equal(countAsks('batch'), 2)
+      const dropped = getRow(testEngine)
+      assert.equal(dropped.confirmations, 'dropped')
+      assert.equal(dropped.nativeAmount, '0')
+      assert.deepEqual(transactions, [{ isNew: false, transaction: dropped }])
+      assert.equal(engine.otherData.nextNonce, '8')
+      assert.deepEqual(broadcasts, [])
+    })
+
+    it('keeps a replaced send the second look finds in a block', async function () {
+      lookupNonce = '0x6'
+      const testEngine = await makeSender(makeRow())
+
+      const refresh = testEngine.engine.refresh()
+      await waitForRecheck()
+      lookups.set(TXID_A, {
+        receipt: null,
+        tx: { ...QUEUED_TX, blockNumber: '0x64' }
+      })
+      timers.fire(3000)
+      await refresh
+
+      assert.equal(countAsks('batch'), 2)
+      assert.equal(getRow(testEngine).confirmations, 'unconfirmed')
+      assert.deepEqual(testEngine.transactions, [])
+    })
+
+    it('confirms a send whose receipt arrives by the second look', async function () {
+      lookupNonce = '0x6'
+      const testEngine = await makeSender(makeRow())
+
+      const refresh = testEngine.engine.refresh()
+      await waitForRecheck()
+      lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+      timers.fire(3000)
+      await refresh
+
+      assert.equal(getRow(testEngine).confirmations, 'confirmed')
+    })
+
+    it('takes no second look past the deadline', async function () {
+      lookupNonce = '0x6'
+      const testEngine = await makeSender(makeRow())
+
+      const refresh = testEngine.engine.refresh()
+      await waitForRecheck()
+      timers.fire(30000)
+      await refresh
+      timers.fire(3000)
+      await settle()
+
+      assert.equal(countAsks('batch'), 1)
+      assert.equal(getRow(testEngine).confirmations, 'unconfirmed')
+    })
+
+    it('broadcasts nothing past the deadline', async function () {
+      const release = holdReply('batch')
+      const testEngine = await makeSender(makeRow())
+
+      const refresh = testEngine.engine.refresh()
+      await waitUntil(() => countAsks('batch') === 1)
+      timers.fire(30000)
+      await refresh
+      release()
+      await settle()
+
+      assert.deepEqual(broadcasts, [])
+    })
+
+    it('broadcasts lost sends once, lowest nonce first', async function () {
+      const testEngine = await makeSender(
+        makeRow({
+          otherParams: withNonce('6'),
+          signedTx: '0xbb',
+          txid: TXID_B
+        }),
+        makeRow()
+      )
+
+      await testEngine.engine.refresh()
+
+      assert.deepEqual(broadcasts, ['0xaa', '0xbb'])
+      assert.equal(getRow(testEngine).confirmations, 'unconfirmed')
+      assert.deepEqual(testEngine.transactions, [])
+      await expectBlocked(testEngine)
+    })
+
+    it('broadcasts a lost send once beside a replaced one', async function () {
+      lookupNonce = '0x6'
+      const testEngine = await makeSender(
+        makeRow(),
+        makeRow({
+          otherParams: withNonce('6'),
+          signedTx: '0xbb',
+          txid: TXID_B
+        })
+      )
+
+      const refresh = testEngine.engine.refresh()
+      await waitForRecheck()
+      timers.fire(3000)
+      await refresh
+
+      assert.equal(getRow(testEngine).confirmations, 'dropped')
+      assert.deepEqual(broadcasts, ['0xbb'])
+    })
+
+    it('sends no second batch past the deadline', async function () {
+      const release = holdReply('batch')
+      const rows = Array.from({ length: 101 }, (_, i) =>
+        makeRow({
+          otherParams: withNonce(String(5 + i)),
+          txid: `0x${i.toString(16).padStart(64, '0')}`
+        })
+      )
+      const testEngine = await makeSender(...rows)
+
+      const refresh = testEngine.engine.refresh()
+      await waitUntil(() => countAsks('batch') === 1)
+      timers.fire(30000)
+      await refresh
+      release()
+      await settle()
+
+      assert.equal(countAsks('batch'), 1)
+    })
+
+    it('cannot broadcast a lost send without its bytes', async function () {
+      const testEngine = await makeSender(makeRow({ signedTx: '' }))
+
+      await testEngine.engine.refresh()
+
+      assert.equal(countAsks('batch'), 1)
+      assert.deepEqual(broadcasts, [])
+    })
+
+    it('keeps a lost send whose broadcast is refused', async function () {
+      failing.add('eth_sendRawTransaction')
+      const testEngine = await makeSender(makeRow())
+
+      await testEngine.engine.refresh()
+
+      assert.deepEqual(broadcasts, ['0xaa'])
+      assert.equal(getRow(testEngine).confirmations, 'unconfirmed')
+      assert.lengthOf(
+        testEngine.warnings.filter(line => line.includes('rebroadcast failed')),
+        1
+      )
+    })
+
+    describe('that were last seen almost a day ago', function () {
+      const realNow = Date.now
+
+      afterEach(function () {
+        Date.now = realNow
+      })
+
+      /** Saves a send whose day is over in 5 minutes. */
+      async function makeOldSender(
+        ...otherRows: EdgeTransaction[]
+      ): Promise<TestEngine> {
+        const testEngine = await makeSender(makeRow(), ...otherRows)
+        const row = getRow(testEngine)
+        row.otherParams = {
+          ...row.otherParams,
+          lastSeenTime: Math.round(Date.now() / 1000) - 24 * 3600 + 300
+        }
+        testEngine.engine.transactionListDirty = false
+        return testEngine
+      }
+
+      /** The next block arrives 10 minutes after the refresh. */
+      function mineBlock({ engine }: TestEngine): void {
+        Date.now = () => realNow() + 600000
+        engine.updateBlockHeight(201)
+      }
+
+      const seen: { [name: string]: () => void } = {
+        'the node still holds': () => {
+          lookups.set(TXID_A, { receipt: null, tx: QUEUED_TX })
+        },
+        'was broadcast again': () => {},
+        'the node knows after all': () => {
+          failing.add('eth_sendRawTransaction')
+          failure = 'already known'
+        }
+      }
+      for (const [name, setUp] of Object.entries(seen)) {
+        it(`keeps a send that ${name}`, async function () {
+          setUp()
+          const testEngine = await makeOldSender()
+          const { engine, transactions } = testEngine
+
+          await engine.refresh()
+          assert.isTrue(engine.transactionListDirty)
+          mineBlock(testEngine)
+
+          assert.deepEqual(transactions, [])
+          assert.equal(getRow(testEngine).confirmations, 'unconfirmed')
+          assert.equal(getRow(testEngine).nativeAmount, '-26000000')
+          await expectBlocked(testEngine)
+        })
+      }
+
+      it('drops a send whose broadcast is refused', async function () {
+        failing.add('eth_sendRawTransaction')
+        const testEngine = await makeOldSender()
+
+        await testEngine.engine.refresh()
+        assert.isFalse(testEngine.engine.transactionListDirty)
+        mineBlock(testEngine)
+
+        assert.equal(getRow(testEngine).confirmations, 'dropped')
+        assert.equal(getRow(testEngine).nativeAmount, '0')
+      })
+
+      it('keeps a send the node holds beside one mined in a new block', async function () {
+        lookups.set(TXID_A, { receipt: null, tx: QUEUED_TX })
+        lookups.set(TXID_B, {
+          receipt: { ...RECEIPT, blockNumber: '0x12c' },
+          tx: QUEUED_TX
+        })
+        const testEngine = await makeOldSender(
+          makeRow({ otherParams: withNonce('6'), txid: TXID_B })
+        )
+        Date.now = () => realNow() + 600000
+
+        await testEngine.engine.refresh()
+
+        assert.equal(testEngine.engine.getBlockHeight(), 300)
+        assert.equal(getRow(testEngine).confirmations, 'unconfirmed')
+      })
+    })
+
+    describe('with the history still on disk', function () {
+      /** A wallet that saved one send's rows before the app restarted. */
+      async function makeStoredWallet(
+        rows: { [tokenId: string]: EdgeTransaction } = { '': makeRow() }
+      ): Promise<Disklet> {
+        const { disklet } = makeFakeIo()
+        const txid = TXID_A.slice(2)
+        const mapRows = (
+          pick: (row: EdgeTransaction) => unknown
+        ): { [tokenId: string]: unknown } =>
+          Object.fromEntries(
+            Object.entries(rows).map(([tokenId, row]) => [tokenId, pick(row)])
+          )
+        await disklet.setText(
+          TXID_LIST_FILE,
+          JSON.stringify({ '': [], ...mapRows(() => [txid]) })
+        )
+        await disklet.setText(
+          TXID_MAP_FILE,
+          JSON.stringify({ '': {}, ...mapRows(() => ({ [txid]: 0 })) })
+        )
+        // The file always has a list for the native asset:
+        await disklet.setText(
+          TRANSACTION_STORE_FILE,
+          JSON.stringify({ '': [], ...mapRows(row => [row]) })
+        )
+        return disklet
+      }
+
+      const DAY = 24 * 3600
+      const WEEKS = 21 * DAY
+
+      /** A send that the network last had some seconds ago, if that is known */
+      function makeSeenRow(
+        age: number | undefined,
+        overrides: Partial<EdgeTransaction> = {}
+      ): EdgeTransaction {
+        const row = makeRow(overrides)
+        if (age == null) return row
+        const lastSeenTime = Math.round(Date.now() / 1000) - age
+        return { ...row, otherParams: { ...row.otherParams, lastSeenTime } }
+      }
+
+      /** Restarts the app. No block has arrived since. */
+      async function restart(
+        rows: { [tokenId: string]: EdgeTransaction },
+        opts: { tokens?: EdgeTokenMap } = {}
+      ): Promise<TestEngine> {
+        const disklet = await makeStoredWallet(rows)
+        return await makeEngine({ ...opts, disklet, seenTxCheckpoint: '1' })
+      }
+
+      function assertDropped(row: EdgeTransaction): void {
+        assert.equal(row.confirmations, 'dropped')
+        assert.equal(row.nativeAmount, '0')
+      }
+
+      for (const hasNewTx of [false, true]) {
+        const where = hasNewTx ? 'beside a newer transaction' : 'by itself'
+
+        /** Puts a transaction in memory before the stored ones load. */
+        const addNewTx = ({ engine, transactions }: TestEngine): void => {
+          if (!hasNewTx) return
+          engine.addTransaction(
+            null,
+            makeRow({ blockHeight: 90, txid: TXID_B })
+          )
+          engine.sendTransactionEvents()
+          transactions.length = 0
+        }
+
+        it(`drops a lost send of weeks ago that loads ${where}`, async function () {
+          const testEngine = await restart({ '': makeSeenRow(WEEKS) })
+          addNewTx(testEngine)
+
+          // The balances arrive first, and nothing else reports the drop:
+          const release = holdReply('batch')
+          const refresh = testEngine.engine.refresh()
+          await waitUntil(() => countAsks('batch') === 1)
+          await settle()
+          release()
+          await refresh
+
+          assert.deepEqual(broadcasts, [])
+          assertDropped(getRow(testEngine))
+          const { transaction } =
+            testEngine.transactions[testEngine.transactions.length - 1]
+          assert.equal(transaction.txid, TXID_A)
+          assertDropped(transaction)
+          assert.isTrue(testEngine.engine.transactionListDirty)
+        })
+
+        it(`does not broadcast a send of unknown age that loads ${where}`, async function () {
+          const testEngine = await restart({ '': makeSeenRow(undefined) })
+          addNewTx(testEngine)
+
+          await testEngine.engine.refresh()
+
+          assert.equal(countAsks('batch'), 1)
+          assert.deepEqual(broadcasts, [])
+          testEngine.engine.updateBlockHeight(300)
+          assert.equal(getRow(testEngine).confirmations, 'unconfirmed')
+          assert.equal(getRow(testEngine).nativeAmount, '-26000000')
+        })
+
+        it(`settles a mined send of weeks ago that loads ${where}`, async function () {
+          lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+          const testEngine = await restart({ '': makeSeenRow(WEEKS) })
+          addNewTx(testEngine)
+
+          await testEngine.engine.refresh()
+
+          assert.equal(getRow(testEngine).blockHeight, 100)
+          assert.equal(getRow(testEngine).confirmations, 'confirmed')
+        })
+      }
+
+      it('drops the rows of a disabled token too', async function () {
+        const testEngine = await restart(
+          {
+            '': makeSeenRow(WEEKS),
+            [TOKEN_ID]: makeSeenRow(WEEKS, { tokenId: TOKEN_ID })
+          },
+          { tokens: {} }
+        )
+        assert.deepEqual(testEngine.engine.enabledTokenIds, [])
+
+        await testEngine.engine.refresh()
+
+        assert.deepEqual(broadcasts, [])
+        assertDropped(getRow(testEngine))
+        assertDropped(getRow(testEngine, TXID_A, TOKEN_ID))
+      })
+
+      it('drops a send that only a disabled token still lists', async function () {
+        const testEngine = await restart(
+          { [TOKEN_ID]: makeSeenRow(WEEKS, { tokenId: TOKEN_ID }) },
+          { tokens: {} }
+        )
+
+        await testEngine.engine.refresh()
+
+        assert.deepEqual(broadcasts, [])
+        assertDropped(getRow(testEngine, TXID_A, TOKEN_ID))
+      })
+
+      it('broadcasts a send that one of its rows saw today', async function () {
+        const testEngine = await restart({
+          '': makeSeenRow(WEEKS),
+          [TOKEN_ID]: makeSeenRow(60, { tokenId: TOKEN_ID })
+        })
+
+        await testEngine.engine.refresh()
+
+        assert.deepEqual(broadcasts, ['0xaa'])
+        assert.equal(getRow(testEngine).nativeAmount, '-26000000')
+      })
+
+      it('broadcasts a send that polling saw before its stored row loads', async function () {
+        const testEngine = await restart({ '': makeSeenRow(WEEKS) })
+        const seenTime = Math.round(Date.now() / 1000) - 60
+        testEngine.engine.addTransaction(null, makeRow(), seenTime)
+
+        await testEngine.engine.refresh()
+
+        assert.deepEqual(broadcasts, ['0xaa'])
+        assert.equal(getRow(testEngine).nativeAmount, '-26000000')
+      })
+
+      it('broadcasts until a day has passed', async function () {
+        const recent = await restart({ '': makeSeenRow(DAY - 60) })
+        await recent.engine.refresh()
+        assert.deepEqual(broadcasts, ['0xaa'])
+
+        const old = await restart({ '': makeSeenRow(DAY + 60) })
+        await old.engine.refresh()
+        assert.deepEqual(broadcasts, ['0xaa'])
+        assertDropped(getRow(old))
+      })
+
+      it('drops a lost send of weeks ago that a newer one replaced', async function () {
+        const testEngine = await restart({ '': makeSeenRow(WEEKS) })
+        testEngine.engine.addTransaction(
+          null,
+          makeRow({
+            otherParams: { ...withNonce('5'), replacedTxid: TXID_A },
+            signedTx: '0xbb',
+            txid: TXID_B
+          })
+        )
+
+        await testEngine.engine.refresh()
+
+        assertDropped(getRow(testEngine))
+        assert.deepEqual(broadcasts, ['0xbb'])
+      })
+
+      it('keeps a send of weeks ago that the node still holds', async function () {
+        lookups.set(TXID_A, { receipt: null, tx: QUEUED_TX })
+        const testEngine = await restart({ '': makeSeenRow(WEEKS) })
+
+        await testEngine.engine.refresh()
+        testEngine.engine.updateBlockHeight(300)
+
+        assert.deepEqual(broadcasts, [])
+        assert.equal(getRow(testEngine).confirmations, 'unconfirmed')
+      })
+
+      it('looks twice before it drops a replaced send of weeks ago', async function () {
+        lookupNonce = '0x6'
+        const testEngine = await restart({ '': makeSeenRow(WEEKS) })
+
+        const refresh = testEngine.engine.refresh()
+        await waitForRecheck()
+        assert.notEqual(getRow(testEngine).confirmations, 'dropped')
+        timers.fire(3000)
+        await refresh
+
+        assert.deepEqual(broadcasts, [])
+        assertDropped(getRow(testEngine))
+      })
+
+      it('looks up a stored send', async function () {
+        lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+        const testEngine = await makeEngine({
+          disklet: await makeStoredWallet(),
+          seenTxCheckpoint: '1'
+        })
+        assert.deepEqual(testEngine.engine.transactionList[''], [])
+
+        await testEngine.engine.refresh()
+
+        assert.equal(countAsks('batch'), 1)
+        assert.equal(getRow(testEngine).confirmations, 'confirmed')
+      })
+
+      it('waits for a load that something else started', async function () {
+        lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+        const disklet = await makeStoredWallet()
+        let release = (): void => {}
+        const released = new Promise<void>(resolve => {
+          release = resolve
+        })
+        let reads = 0
+        const testEngine = await makeEngine({
+          disklet: {
+            ...disklet,
+            async getText(path) {
+              if (path === TRANSACTION_STORE_FILE) {
+                ++reads
+                await released
+              }
+              return await disklet.getText(path)
+            }
+          },
+          seenTxCheckpoint: '1'
+        })
+
+        const history = testEngine.engine.getTransactions({ tokenId: null })
+        await waitUntil(() => reads === 1)
+        const refresh = testEngine.engine.refresh()
+        await settle()
+        release()
+        await Promise.all([history, refresh])
+
+        assert.equal(reads, 1)
+        assert.equal(countAsks('batch'), 1)
+        assert.equal(getRow(testEngine).confirmations, 'confirmed')
+      })
+    })
+
+    describe('after an acceleration', function () {
+      /** Saves a send, then its replacement at the same nonce. */
+      async function makeAccelerated(): Promise<TestEngine> {
+        const testEngine = await makeSender(makeRow())
+        await testEngine.engine.saveTx(
+          makeRow({
+            otherParams: { ...withNonce('5'), replacedTxid: TXID_A },
+            signedTx: '0xbb',
+            txid: TXID_B
+          })
+        )
+        testEngine.transactions.length = 0
+        return testEngine
+      }
+
+      it('does not broadcast the replaced send', async function () {
+        lookups.set(TXID_B, { receipt: null, tx: QUEUED_TX })
+        const testEngine = await makeAccelerated()
+
+        await testEngine.engine.refresh()
+
+        assert.deepEqual(broadcasts, [])
+        assert.equal(getRow(testEngine, TXID_B).confirmations, 'unconfirmed')
+      })
+
+      it('broadcasts only the replacement when both are lost', async function () {
+        const testEngine = await makeAccelerated()
+
+        await testEngine.engine.refresh()
+
+        assert.deepEqual(broadcasts, ['0xbb'])
+      })
+
+      it('drops the replaced send once the replacement is mined', async function () {
+        lookups.set(TXID_B, { receipt: RECEIPT, tx: QUEUED_TX })
+        lookupNonce = '0x6'
+        const testEngine = await makeAccelerated()
+
+        const refresh = testEngine.engine.refresh()
+        await waitUntil(() => {
+          timers.fire(3000)
+          return getRow(testEngine).confirmations === 'dropped'
+        })
+        await refresh
+
+        assert.equal(getRow(testEngine).nativeAmount, '0')
+        assert.equal(getRow(testEngine, TXID_B).blockHeight, 100)
+        assert.deepEqual(broadcasts, [])
+      })
+    })
+
+    it('leaves a row that settled before the reply', async function () {
+      const release = holdReply('batch')
+      lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+      const testEngine = await makeSender(makeRow(), makeRow({ txid: TXID_B }))
+      const { engine } = testEngine
+
+      const refresh = engine.refresh()
+      await waitUntil(() => countAsks('batch') === 1)
+      // One row confirms through history, and an accelerated send drops one:
+      engine.addTransaction(null, makeRow({ blockHeight: 101 }))
+      engine.addTransaction(
+        null,
+        makeRow({ confirmations: 'dropped', nativeAmount: '0', txid: TXID_B })
+      )
+      release()
+      await refresh
+
+      assert.equal(getRow(testEngine).blockHeight, 101)
+      assert.equal(getRow(testEngine, TXID_B).confirmations, 'dropped')
+      assert.deepEqual(broadcasts, [])
+      assert.equal(engine.otherData.nextNonce, '5')
+    })
+
+    it('changes nothing once the engine is killed', async function () {
+      const release = holdReply('batch')
+      lookups.set(TXID_A, { receipt: RECEIPT, tx: QUEUED_TX })
+      const testEngine = await makeSender(makeRow(), makeRow({ txid: TXID_B }))
+
+      const refresh = testEngine.engine.refresh()
+      await waitUntil(() => countAsks('batch') === 1)
+      await testEngine.engine.killEngine()
+      release()
+      await refresh
+
+      assert.equal(getRow(testEngine).blockHeight, 0)
+      assert.deepEqual(testEngine.transactions, [])
+      assert.deepEqual(broadcasts, [])
     })
   })
 

@@ -1,4 +1,4 @@
-import { add, div } from 'biggystring'
+import { add, div, max } from 'biggystring'
 import {
   asArray,
   asMaybe,
@@ -97,6 +97,7 @@ export interface EthereumNetworkUpdate {
 
 export type RpcMethod =
   | 'eth_call'
+  | 'eth_getTransactionByHash'
   | 'eth_getTransactionReceipt'
   | 'eth_estimateGas'
   | 'eth_getBlockByNumber'
@@ -593,7 +594,10 @@ export class EthereumNetwork {
           ethereumNetworkUpdate.server ?? 'no server'
         } won`
       )
-      this.ethEngine.otherData.nextNonce = ethereumNetworkUpdate.newNonce
+      this.ethEngine.otherData.nextNonce = max(
+        ethereumNetworkUpdate.newNonce,
+        this.ethEngine.settledNonce
+      )
       this.ethEngine.walletLocalDataDirty = true
     }
 

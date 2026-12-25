@@ -466,7 +466,19 @@ export class CurrencyEngine<
       // Manually add transactions via addTransaction()
       for (const tokenId of Object.keys(transactionList)) {
         for (const edgeTransaction of transactionList[tokenId]) {
+          const lastSeenTime = this.getNewestLastSeenTime(
+            tokenId,
+            edgeTransaction
+          )
           this.addTransaction(tokenId, edgeTransaction)
+          // `addTransaction` stamps a pending transaction as seen just now, but
+          // reading it from disk does not mean the network has it:
+          if (edgeTransaction.blockHeight < 1) {
+            edgeTransaction.otherParams = {
+              ...edgeTransaction.otherParams,
+              lastSeenTime
+            }
+          }
         }
       }
     }
@@ -524,6 +536,22 @@ export class CurrencyEngine<
         this.highestSeenCheckpoint = '0'
       }
     }
+  }
+
+  /** When a stored transaction, or its row in memory, was last seen. */
+  private getNewestLastSeenTime(
+    tokenId: string,
+    stored: EdgeTransaction
+  ): number | undefined {
+    const index = this.findTransaction(tokenId, normalizeAddress(stored.txid))
+    const loaded: EdgeTransaction | undefined =
+      this.transactionList[tokenId]?.[index]
+    const times: number[] = []
+    for (const tx of [stored, loaded]) {
+      const otherParams = asMaybeOtherParamsLastSeenTime(tx?.otherParams)
+      if (otherParams != null) times.push(otherParams.lastSeenTime)
+    }
+    return times.length === 0 ? undefined : Math.max(...times)
   }
 
   protected findTransaction(tokenId: EdgeTokenId, txid: string): number {
@@ -668,6 +696,16 @@ export class CurrencyEngine<
     this.syncTracker.balanceComplete?.(tokenId)
   }
 
+  /**
+   * Whether the network last had a pending transaction so long ago that it
+   * counts as dropped. Undefined if the row does not say when that was.
+   */
+  protected isPastDropTime(tx: EdgeTransaction): boolean | undefined {
+    const otherParams = asMaybeOtherParamsLastSeenTime(tx.otherParams)
+    if (otherParams == null) return
+    return Date.now() / 1000 - otherParams.lastSeenTime > DROPPED_TX_TIME_GAP
+  }
+
   updateConfirmations(tx: EdgeTransaction): boolean {
     // No update needed for these status
     switch (tx.confirmations) {
@@ -710,16 +748,14 @@ export class CurrencyEngine<
     }
 
     // See if the transaction should be dropped
-    if (tx.confirmations === 'unconfirmed' && tx.blockHeight === 0) {
-      const otherParams = asMaybeOtherParamsLastSeenTime(tx.otherParams)
-      if (otherParams != null) {
-        const lastSeen = otherParams.lastSeenTime
-        if (Date.now() / 1000 - lastSeen > DROPPED_TX_TIME_GAP) {
-          tx.confirmations = 'dropped'
-          tx.nativeAmount = '0'
-          return true
-        }
-      }
+    if (
+      tx.confirmations === 'unconfirmed' &&
+      tx.blockHeight === 0 &&
+      this.isPastDropTime(tx) === true
+    ) {
+      tx.confirmations = 'dropped'
+      tx.nativeAmount = '0'
+      return true
     }
 
     return false
