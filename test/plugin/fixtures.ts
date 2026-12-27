@@ -1,3 +1,6 @@
+import type edgeCorePlugins from '../../src/index'
+import { fakeNativeAddresses } from '../fake/fakeNativeIo'
+
 export default [
   {
     pluginId: 'binance',
@@ -1247,3 +1250,655 @@ export default [
     }
   }
 ]
+
+export interface ExplorerFixture {
+  caseId: string
+  pluginId: keyof typeof edgeCorePlugins
+
+  /** The link for `explorerSamples.address`, or undefined if hidden. */
+  addressUrl: string | undefined
+
+  /**
+   * What the app puts in the transaction link instead of the txid, for a chain
+   * whose transactions carry an `otherParams.explorerPath`.
+   */
+  explorerPath?: string
+
+  /** The link for `explorerPath`, or else for `explorerSamples.txid`. */
+  transactionUrl: string
+}
+
+export const explorerSamples = {
+  address: 'sampleAddress',
+  txid: 'sampleTxid'
+}
+
+export const explorerFixtures: ExplorerFixture[] = [
+  {
+    caseId: '780984',
+    pluginId: 'abstract',
+    addressUrl: 'https://abscan.org/address/sampleAddress',
+    transactionUrl: 'https://abscan.org/tx/sampleTxid'
+  },
+  {
+    caseId: '781022',
+    pluginId: 'arbitrum',
+    addressUrl: 'https://arbiscan.io/address/sampleAddress',
+    transactionUrl: 'https://arbiscan.io/tx/sampleTxid'
+  },
+  {
+    caseId: '780043',
+    pluginId: 'avalanche',
+    addressUrl: 'https://avascan.info/blockchain/c/address/sampleAddress',
+    transactionUrl: 'https://avascan.info/blockchain/c/tx/sampleTxid'
+  },
+  {
+    caseId: '781029',
+    pluginId: 'base',
+    addressUrl: 'https://basescan.org/address/sampleAddress',
+    transactionUrl: 'https://basescan.org/tx/sampleTxid'
+  },
+  {
+    caseId: '781032',
+    pluginId: 'binancesmartchain',
+    addressUrl: 'https://bscscan.com/address/sampleAddress',
+    transactionUrl: 'https://bscscan.com/tx/sampleTxid'
+  },
+  {
+    caseId: '781036',
+    pluginId: 'bobevm',
+    addressUrl: 'https://explorer.gobob.xyz/address/sampleAddress',
+    transactionUrl: 'https://explorer.gobob.xyz/tx/sampleTxid'
+  },
+  {
+    caseId: '781043',
+    pluginId: 'celo',
+    addressUrl: 'https://explorer.celo.org/address/sampleAddress',
+    transactionUrl: 'https://explorer.celo.org/tx/sampleTxid'
+  },
+  {
+    caseId: '781053',
+    pluginId: 'ethereum',
+    addressUrl: 'https://etherscan.io/address/sampleAddress',
+    transactionUrl: 'https://etherscan.io/tx/sampleTxid'
+  },
+  {
+    caseId: '781056',
+    pluginId: 'ethereumclassic',
+    addressUrl: 'https://blockscout.com/etc/mainnet/address/sampleAddress',
+    transactionUrl: 'https://blockscout.com/etc/mainnet/tx/sampleTxid'
+  },
+  {
+    caseId: '781058',
+    pluginId: 'ethereumpow',
+    addressUrl: 'https://www.oklink.com/en/ethw/address/sampleAddress',
+    transactionUrl: 'https://www.oklink.com/en/ethw/tx/sampleTxid'
+  },
+  {
+    caseId: '779973',
+    pluginId: 'filecoinfevm',
+    addressUrl: 'https://filfox.info/en/address/sampleAddress',
+    transactionUrl: 'https://filfox.info/en/message/sampleTxid'
+  },
+  {
+    caseId: '781069',
+    pluginId: 'hyperevm',
+    addressUrl: 'https://hyperevmscan.io/address/sampleAddress',
+    transactionUrl: 'https://hyperevmscan.io/tx/sampleTxid'
+  },
+  {
+    caseId: '780988',
+    pluginId: 'monad',
+    addressUrl: 'https://monadvision.com/address/sampleAddress',
+    transactionUrl: 'https://monadvision.com/tx/sampleTxid'
+  },
+  {
+    caseId: '780992',
+    pluginId: 'opbnb',
+    addressUrl: 'https://opbnbscan.com/address/sampleAddress',
+    transactionUrl: 'https://opbnbscan.com/tx/sampleTxid'
+  },
+  {
+    caseId: '781081',
+    pluginId: 'optimism',
+    addressUrl: 'https://optimistic.etherscan.io/address/sampleAddress',
+    transactionUrl: 'https://optimistic.etherscan.io/tx/sampleTxid'
+  },
+  {
+    caseId: '781086',
+    pluginId: 'polygon',
+    addressUrl: 'https://polygonscan.com/address/sampleAddress',
+    transactionUrl: 'https://polygonscan.com/tx/sampleTxid'
+  },
+  {
+    caseId: '780996',
+    pluginId: 'rsk',
+    addressUrl: 'https://explorer.rsk.co/address/sampleAddress',
+    transactionUrl: 'https://explorer.rsk.co/tx/sampleTxid'
+  },
+  {
+    caseId: '781094',
+    pluginId: 'sonic',
+    addressUrl: 'https://sonicscan.org/address/sampleAddress',
+    transactionUrl: 'https://sonicscan.org/tx/sampleTxid'
+  },
+  {
+    caseId: '781119',
+    pluginId: 'zksync',
+    addressUrl: 'https://explorer.zksync.io/address/sampleAddress',
+    transactionUrl: 'https://explorer.zksync.io/tx/sampleTxid'
+  },
+  {
+    caseId: '781023',
+    pluginId: 'cosmoshub',
+    addressUrl: 'https://www.mintscan.io/cosmos/address/sampleAddress',
+    transactionUrl: 'https://www.mintscan.io/cosmos/tx/sampleTxid'
+  },
+  {
+    caseId: '781027',
+    pluginId: 'axelar',
+    addressUrl: 'https://www.mintscan.io/axelar/address/sampleAddress',
+    transactionUrl: 'https://www.mintscan.io/axelar/tx/sampleTxid'
+  },
+  {
+    caseId: '781077',
+    pluginId: 'mayachain',
+    addressUrl: 'https://mayascan.org/address/sampleAddress',
+    transactionUrl: 'https://mayascan.org/tx/sampleTxid'
+  },
+  {
+    caseId: '781008',
+    pluginId: 'nym',
+    addressUrl: 'https://nym.explorers.guru/account/sampleAddress',
+    transactionUrl: 'https://nym.explorers.guru/transaction/sampleTxid'
+  },
+  {
+    caseId: '780046',
+    pluginId: 'osmosis',
+    addressUrl: 'https://www.mintscan.io/osmosis/address/sampleAddress',
+    transactionUrl: 'https://www.mintscan.io/osmosis/tx/sampleTxid'
+  },
+  {
+    caseId: '781102',
+    pluginId: 'thorchainrune',
+    addressUrl: 'https://viewblock.io/thorchain/address/sampleAddress',
+    transactionUrl: 'https://viewblock.io/thorchain/tx/sampleTxid'
+  },
+  {
+    caseId: '781000',
+    pluginId: 'piratechain',
+    addressUrl: undefined,
+    transactionUrl: 'https://explorer.pirate.black/tx/sampleTxid'
+  },
+  {
+    caseId: '781112',
+    pluginId: 'monero',
+    addressUrl: 'https://xmrchain.net/search?value=sampleAddress',
+    transactionUrl: 'https://monerospace.org/tx/sampleTxid'
+  },
+  {
+    caseId: '781116',
+    pluginId: 'zano',
+    addressUrl: undefined,
+    transactionUrl: 'https://explorer.zano.org/transaction/sampleTxid'
+  },
+  {
+    caseId: '779948',
+    pluginId: 'zcash',
+    addressUrl:
+      'https://blockchair.com/zcash/address/sampleAddress?from=edgeapp',
+    transactionUrl:
+      'https://blockchair.com/zcash/transaction/sampleTxid?from=edgeapp'
+  },
+  {
+    caseId: '781020',
+    pluginId: 'cardano',
+    addressUrl: 'https://cardanoscan.io/address/sampleAddress',
+    transactionUrl: 'https://cardanoscan.io/transaction/sampleTxid'
+  },
+  {
+    caseId: '781004',
+    pluginId: 'algorand',
+    addressUrl: 'https://allo.info/account/sampleAddress',
+    transactionUrl: 'https://allo.info/tx/sampleTxid'
+  },
+  {
+    caseId: '781050',
+    pluginId: 'polkadot',
+    addressUrl: 'https://assethub-polkadot.subscan.io/account/sampleAddress',
+    transactionUrl: 'https://assethub-polkadot.subscan.io/extrinsic/sampleTxid'
+  },
+  {
+    caseId: '779968',
+    pluginId: 'filecoin',
+    addressUrl: 'https://filfox.info/en/address/sampleAddress',
+    transactionUrl: 'https://filfox.info/en/message/sampleTxid'
+  },
+  {
+    caseId: '781064',
+    pluginId: 'fio',
+    addressUrl: 'https://fio.bloks.io/key/sampleAddress',
+    transactionUrl: 'https://fio.bloks.io/transaction/sampleTxid'
+  },
+  {
+    caseId: '779558',
+    pluginId: 'hedera',
+    addressUrl: 'https://hashscan.io/mainnet/account/sampleAddress',
+    transactionUrl: 'https://hashscan.io/mainnet/transaction/sampleTxid'
+  },
+  {
+    caseId: '781011',
+    pluginId: 'liberland',
+    addressUrl: 'https://chainscan.mainnet.liberland.org/account/sampleAddress',
+    explorerPath: 'transfer/sampleExtrinsicId',
+    transactionUrl:
+      'https://chainscan.mainnet.liberland.org/transfer/sampleExtrinsicId'
+  },
+  {
+    caseId: '780011',
+    pluginId: 'solana',
+    addressUrl: 'https://explorer.solana.com/address/sampleAddress',
+    transactionUrl: 'https://explorer.solana.com/tx/sampleTxid'
+  },
+  {
+    caseId: '781098',
+    pluginId: 'sui',
+    addressUrl: 'https://suivision.xyz/account/sampleAddress',
+    transactionUrl: 'https://suivision.xyz/txblock/sampleTxid'
+  },
+  {
+    caseId: '781106',
+    pluginId: 'ton',
+    addressUrl: 'https://tonscan.org/address/sampleAddress',
+    transactionUrl: 'https://tonscan.org/tx/sampleTxid'
+  },
+  {
+    caseId: '781108',
+    pluginId: 'tron',
+    addressUrl: 'https://tronscan.org/#/address/sampleAddress',
+    transactionUrl: 'https://tronscan.org/#/transaction/sampleTxid'
+  },
+  {
+    caseId: '781014',
+    pluginId: 'stellar',
+    addressUrl: 'https://stellarchain.io/address/sampleAddress',
+    transactionUrl: 'https://stellarchain.io/tx/sampleTxid'
+  },
+  {
+    caseId: '781018',
+    pluginId: 'ripple',
+    addressUrl: 'https://xrpscan.com/account/sampleAddress',
+    transactionUrl: 'https://xrpscan.com/tx/sampleTxid'
+  },
+  {
+    caseId: '781115',
+    pluginId: 'tezos',
+    addressUrl: 'https://tzstats.com/sampleAddress',
+    transactionUrl: 'https://tzstats.com/sampleTxid'
+  }
+]
+
+export interface AddressFixture {
+  pluginId: keyof typeof edgeCorePlugins
+
+  /** TestRail ids of the cases this chain's addresses cover. */
+  invalidAddressCaseId: string
+  insufficientFundsCaseId: string
+  singleAddressCaseId?: string
+
+  /** The wallet's receive address, derived from the fixed key or faked. */
+  address: string
+
+  /** A second receive address that the plugin returns beside `address`. */
+  transparentAddress?: string
+
+  /**
+   * Who the spend tests send to, in the format the chain's cases name. This is
+   * another wallet, except on TON: there it is this wallet's `EQ` form.
+   */
+  recipientAddress: string
+
+  /** True if the case sends to the wallet's own receive address. */
+  sendsToOwnAddress?: boolean
+
+  /**
+   * How `makeSpend` ends, offline, for a spend that the balance covers. If it
+   * resolves, the spend has passed every balance check of the engine. In all
+   * other cases only `makeSpendCheck`, the check that every engine shares, is
+   * shown to accept it, because the engine stops before its own balance check:
+   * at an error with the `stopsAt` text, or at a step that a test cannot run
+   * (`notRun`).
+   */
+  fundedSpend: 'resolves' | 'notRun' | { stopsAt: string }
+
+  /** Strings that `parseUri` must reject. */
+  invalidAddresses: string[]
+
+  /** What `parseUri` throws, if not `InvalidPublicAddressError`. */
+  invalidAddressError?: string
+}
+
+/**
+ * The Polkadot wallet's receive address. Its network prefix is not
+ * Liberland's, so the Liberland plugin must reject it.
+ */
+export const polkadotAddress =
+  '16fPR5rCVq2XmDXaWaEfZpg35zZnVSZpPYDdWnVa4cNYeoWY'
+
+/** The Ethereum wallet's receive address. */
+export const ethereumAddress = '0x382Ec050225E00c45CB3531cd649F9E14c694dF8'
+
+/** The XRP Ledger wallet's receive address. */
+export const rippleAddress = 'rsiRQVdT7r7GjeaTE3dSHidT96L7QYPBir'
+
+export const addressFixtures: AddressFixture[] = [
+  {
+    pluginId: 'algorand',
+    invalidAddressCaseId: '736998',
+    insufficientFundsCaseId: '736999',
+    singleAddressCaseId: '737005',
+    address: 'TSXYPAWU5CE3T3WSIZW6NUH5DFE4DCZ2R2R4RR7U6NADSV5XD6SNQW2DDM',
+    recipientAddress:
+      '25URJMEYWQBLZAXGLCYS72HW22BXXYZWHH4PI4NR4S356JDCNPOCLV6OOA',
+    // The suggested fee comes from the network:
+    fundedSpend: { stopsAt: 'empty or 0 values' },
+    invalidAddresses: ['ALGO12345notvalid']
+  },
+  // The case also names a `cosmos1…` address, which the plugin accepts for
+  // IBC sends:
+  {
+    pluginId: 'axelar',
+    invalidAddressCaseId: '737024',
+    insufficientFundsCaseId: '737025',
+    singleAddressCaseId: '737031',
+    address: 'axelar1t4tjzdf6dsmcqdzrvg4uwj66clp62f7uhparht',
+    recipientAddress: 'axelar1mp39ktvfkpej0nptfvvaprkhz2p5sj36vpw50h',
+    sendsToOwnAddress: true,
+    fundedSpend: { stopsAt: 'No StargateClient' },
+    invalidAddresses: ['axelar1zzzznotvalid']
+  },
+  {
+    pluginId: 'cardano',
+    invalidAddressCaseId: '737091',
+    insufficientFundsCaseId: '737092',
+    singleAddressCaseId: '737098',
+    address:
+      'addr1q8vn9eud7zh48qfehfz9lkalknkf7h7wve520nwjmkcrl6yacly6h3lxez4lkkw2camgr7z037hv9r3dvmus7umfj3uq076j9k',
+    recipientAddress:
+      'addr1qxp63cd55xy4zl2fs6fr03mtthnlvv745a4zxxltaldg5m63acxd0dqtdrsthxn3tlyqph7jx342xr9qh97thn78pjpq32gvh6',
+    // The fee parameters come from the network:
+    fundedSpend: { stopsAt: 'No network params' },
+    invalidAddresses: ['addr1notavalidcardanoaddress']
+  },
+  {
+    pluginId: 'coreum',
+    invalidAddressCaseId: '737128',
+    insufficientFundsCaseId: '737129',
+    singleAddressCaseId: '737135',
+    address: 'core1yh4cd9z7zmrf84h48dx7dt0m5fw6rqksgt2a6j',
+    recipientAddress: 'core1352jzcpvx30dp57f6usxfxzrnckul8unea6km3',
+    fundedSpend: { stopsAt: 'No StargateClient' },
+    invalidAddresses: ['core1zzzznotvalid999']
+  },
+  {
+    pluginId: 'cosmoshub',
+    invalidAddressCaseId: '737152',
+    insufficientFundsCaseId: '737153',
+    singleAddressCaseId: '737159',
+    address: 'cosmos1t4tjzdf6dsmcqdzrvg4uwj66clp62f7un0ttu2',
+    recipientAddress: 'cosmos1mp39ktvfkpej0nptfvvaprkhz2p5sj36g0cuyk',
+    fundedSpend: { stopsAt: 'No StargateClient' },
+    invalidAddresses: ['cosmos1zzzznotvalid999']
+  },
+  {
+    pluginId: 'ethereum',
+    invalidAddressCaseId: '738398',
+    insufficientFundsCaseId: '738399',
+    address: ethereumAddress,
+    recipientAddress: '0x569D2734b88fcDF6821bacc79b66390E70aD5710',
+    sendsToOwnAddress: true,
+    fundedSpend: 'resolves',
+    // The second one is the valid address with a broken checksum: the case of
+    // one letter differs.
+    invalidAddresses: ['0x123', '0x382Ec050225E00c45CB3531cd649F9E14c694df8']
+  },
+  {
+    pluginId: 'filecoin',
+    invalidAddressCaseId: '737299',
+    insufficientFundsCaseId: '737300',
+    singleAddressCaseId: '737306',
+    address: 'f1vdz3qtbreopcxgznphftse52ajwbeyanhytxxhi',
+    recipientAddress: 'f1hj3abyrvvmxccq5oki7so3dk6ocotngfp2kqgta',
+    // The gas estimate goes online without `io`:
+    fundedSpend: 'notRun',
+    invalidAddresses: ['f1notarealaddress123']
+  },
+  {
+    pluginId: 'filecoinfevm',
+    invalidAddressCaseId: '737328',
+    insufficientFundsCaseId: '737329',
+    singleAddressCaseId: '737335',
+    address: '0xc4D1B93717e5cDAF764a28ec1f2469C7a036162c',
+    recipientAddress: '0x10D6B62586d52c8d9A2769Eb6bf08f3d4dA817Da',
+    fundedSpend: 'resolves',
+    invalidAddresses: ['0x1234']
+  },
+  {
+    pluginId: 'hedera',
+    invalidAddressCaseId: '737394',
+    insufficientFundsCaseId: '737395',
+    singleAddressCaseId: '737401',
+    address: '0.0.12345',
+    recipientAddress: '0.0.67890',
+    fundedSpend: 'resolves',
+    invalidAddresses: ['0.0.notvalid', 'abc123']
+  },
+  {
+    pluginId: 'liberland',
+    invalidAddressCaseId: '737421',
+    insufficientFundsCaseId: '737422',
+    singleAddressCaseId: '737428',
+    address: '5Hj6Gkb8e3m4KgX4YwBfRfqtENa8o91gK3V9MVWDWXM2UbzQ',
+    recipientAddress: '5Er6xarVHEKEXdHhWPm8ZvhvNcsMfUp2MDqLzfwc1xYDnxvh',
+    // The existential deposit comes from a connected `api`:
+    fundedSpend: { stopsAt: "reading 'consts'" },
+    invalidAddresses: ['notanaddress']
+  },
+  {
+    pluginId: 'mayachain',
+    invalidAddressCaseId: '737465',
+    insufficientFundsCaseId: '737466',
+    singleAddressCaseId: '737472',
+    address: 'maya17hjcdpq4z7jfjvgrj34sa4ayx9raqvanuls273',
+    recipientAddress: 'maya1w0m44v0lf23cyhednzltcftth0kfyd4f5jed3t',
+    fundedSpend: { stopsAt: 'Fixture tests are offline' },
+    invalidAddresses: ['maya1notavalidaddressxxxxxxx']
+  },
+  {
+    pluginId: 'monero',
+    invalidAddressCaseId: '737489',
+    insufficientFundsCaseId: '737490',
+    singleAddressCaseId: '737496',
+    address: fakeNativeAddresses.monero,
+    recipientAddress: fakeNativeAddresses.moneroRecipient,
+    // `makeSpend` waits for a wallet that only a sync opens:
+    fundedSpend: 'notRun',
+    invalidAddresses: ['4abc123notarealmoneroaddress']
+  },
+  // The case also names a `cosmos1…` address, which the plugin accepts for
+  // IBC sends:
+  {
+    pluginId: 'nym',
+    invalidAddressCaseId: '737509',
+    insufficientFundsCaseId: '737510',
+    singleAddressCaseId: '737516',
+    address: 'n1t4tjzdf6dsmcqdzrvg4uwj66clp62f7uptufr0',
+    recipientAddress: 'n1mp39ktvfkpej0nptfvvaprkhz2p5sj366t07mn',
+    sendsToOwnAddress: true,
+    fundedSpend: { stopsAt: 'No StargateClient' },
+    invalidAddresses: ['n1zzzznotvalid']
+  },
+  {
+    pluginId: 'osmosis',
+    invalidAddressCaseId: '737530',
+    insufficientFundsCaseId: '737531',
+    singleAddressCaseId: '737537',
+    address: 'osmo1t4tjzdf6dsmcqdzrvg4uwj66clp62f7um5cm2c',
+    recipientAddress: 'osmo1mp39ktvfkpej0nptfvvaprkhz2p5sj36q5tvjy',
+    fundedSpend: { stopsAt: 'No StargateClient' },
+    invalidAddresses: ['osmo1zzzznotvalid999']
+  },
+  {
+    pluginId: 'piratechain',
+    invalidAddressCaseId: '737577',
+    insufficientFundsCaseId: '737578',
+    singleAddressCaseId: '737584',
+    address: fakeNativeAddresses.piratechain,
+    recipientAddress: fakeNativeAddresses.piratechainRecipient,
+    fundedSpend: 'resolves',
+    invalidAddresses: ['zs0000notarealaddress']
+  },
+  {
+    pluginId: 'polkadot',
+    invalidAddressCaseId: '737600',
+    insufficientFundsCaseId: '737601',
+    singleAddressCaseId: '737607',
+    address: polkadotAddress,
+    recipientAddress: '13nQ6v7Z91ahyAJDU2p8i5Y5EEs1MnNARiZq9xvxa3ZjyKKc',
+    // The existential deposit comes from a connected `api`:
+    fundedSpend: { stopsAt: "reading 'consts'" },
+    invalidAddresses: [
+      '16fPR5rCVq2XmDXaWaEfZpg35zZnVSZpPYDdWnVa4cNYeoXX',
+      'notanaddress'
+    ]
+  },
+  {
+    pluginId: 'solana',
+    invalidAddressCaseId: '737666',
+    insufficientFundsCaseId: '737667',
+    singleAddressCaseId: '737673',
+    address: '7yL7WByYA1JTACsaqUA3eX3kH5JgrX4wgoD7iA6P83ox',
+    recipientAddress: 'CYtKYB51op4nQ1fXqy7AhLGTZ9VHM5aCzxjD2wzhjApQ',
+    // Only an engine with servers can ask for the priority fee:
+    fundedSpend: { stopsAt: "reading 'length'" },
+    invalidAddresses: ['SOL0Ol1notvalid']
+  },
+  {
+    pluginId: 'stellar',
+    invalidAddressCaseId: '737702',
+    insufficientFundsCaseId: '737703',
+    singleAddressCaseId: '737709',
+    address: 'GAJREUXMERIYAGPAPPICMR2HP6MNVEKDCE5F4WVFROJPOEHQSGO4ISTG',
+    recipientAddress:
+      'GCEKAFNKPULSINBPEW7ENQGH2LXRV3LF4PQUJQU7OACCXTSZ7SLCF452',
+    fundedSpend: { stopsAt: 'Fixture tests are offline' },
+    invalidAddresses: ['GZZZnotvalid123']
+  },
+  {
+    pluginId: 'sui',
+    invalidAddressCaseId: '737727',
+    insufficientFundsCaseId: '737728',
+    singleAddressCaseId: '737734',
+    address:
+      '0x84ac578c5d2e6f7064b12c4831b9cca88dcce706dfa77f4974e345b415377fdb',
+    recipientAddress:
+      '0xe63df5c6abb390b787278fe64160eb5102cd92e73e552147a7a1b4b4478402fe',
+    fundedSpend: { stopsAt: 'Fixture tests are offline' },
+    invalidAddresses: [ethereumAddress, '0x84ac57']
+  },
+  {
+    pluginId: 'thorchainrune',
+    invalidAddressCaseId: '737749',
+    insufficientFundsCaseId: '737750',
+    singleAddressCaseId: '737756',
+    address: 'thor17hjcdpq4z7jfjvgrj34sa4ayx9raqvanugwxgp',
+    recipientAddress: 'thor1w0m44v0lf23cyhednzltcftth0kfyd4f598p8m',
+    fundedSpend: { stopsAt: 'Fixture tests are offline' },
+    invalidAddresses: ['thor1notavalidaddressxxxxxxx']
+  },
+  {
+    pluginId: 'ton',
+    invalidAddressCaseId: '737783',
+    insufficientFundsCaseId: '737784',
+    singleAddressCaseId: '737790',
+    address: 'UQAEXZz_P9TFcYDqbflwSbRPVQvPK1cerYOnCfl_q7tnncyc',
+    recipientAddress: 'EQAEXZz_P9TFcYDqbflwSbRPVQvPK1cerYOnCfl_q7tnnZFZ',
+    fundedSpend: { stopsAt: 'Fixture tests are offline' },
+    invalidAddresses: ['EQzzz123notanaddress']
+  },
+  {
+    pluginId: 'tezos',
+    invalidAddressCaseId: '737803',
+    insufficientFundsCaseId: '737804',
+    singleAddressCaseId: '737810',
+    address: 'tz1QJabWdrGAfBmz9xMkFn2YLhfp8ffpYfwd',
+    recipientAddress: 'tz1QLnhb6wzg4DNGXhhDqQ33scRYnkf8MVjY',
+    fundedSpend: { stopsAt: 'Fixture tests are offline' },
+    invalidAddresses: ['tz1notarealtezosaddress123'],
+    invalidAddressError: 'InvalidUriError'
+  },
+  {
+    pluginId: 'tron',
+    invalidAddressCaseId: '737824',
+    insufficientFundsCaseId: '737825',
+    singleAddressCaseId: '737831',
+    address: 'TVp4UJJBVbEcNkUiBGhetyBKAkA9ZQijkS',
+    recipientAddress: 'TEBce6V8HyMyvmHjg3fWEGNtxexL62az6a',
+    fundedSpend: 'resolves',
+    invalidAddresses: ['TVp4UJJBVbEcNkUiBGhetyBKAkA9ZQijkX', 'notanaddress']
+  },
+  {
+    pluginId: 'ripple',
+    invalidAddressCaseId: '737903',
+    insufficientFundsCaseId: '737904',
+    singleAddressCaseId: '737910',
+    address: rippleAddress,
+    recipientAddress: 'rLSF6Hg9WepjeZXCZf7gbnEbi2LSxPTcrU',
+    fundedSpend: 'resolves',
+    invalidAddresses: ['rZZZnotvalid123']
+  },
+  {
+    pluginId: 'zano',
+    invalidAddressCaseId: '737990',
+    insufficientFundsCaseId: '737991',
+    singleAddressCaseId: '737997',
+    address: fakeNativeAddresses.zano,
+    recipientAddress: fakeNativeAddresses.zanoRecipient,
+    fundedSpend: 'resolves',
+    invalidAddresses: ['Zx0000notarealaddress']
+  },
+  {
+    pluginId: 'zcash',
+    invalidAddressCaseId: '738032',
+    insufficientFundsCaseId: '738033',
+    singleAddressCaseId: '738039',
+    address: fakeNativeAddresses.zcashUnified,
+    transparentAddress: fakeNativeAddresses.zcashTransparent,
+    recipientAddress: fakeNativeAddresses.zcashRecipient,
+    fundedSpend: 'resolves',
+    invalidAddresses: ['zs1notavalidzcashaddress']
+  }
+]
+
+/** The receive address of one chain's wallet, from `addressFixtures`. */
+export function getFixtureAddress(
+  pluginId: AddressFixture['pluginId']
+): string {
+  const fixture = addressFixtures.find(row => row.pluginId === pluginId)
+  if (fixture == null) throw new Error(`No address fixture for ${pluginId}`)
+  return fixture.address
+}
+
+/** An Ethereum address, which Zano and Polkadot must reject. */
+export const ethereumRecipient = '0xCc17229B3f6D1D361a53551a76714922C6323113'
+
+/**
+ * The case's example has `?value=`, but the plugin writes the amount, in ETH,
+ * as `?amount=`.
+ */
+export const paymentUriFixture = {
+  caseId: '738537',
+  publicAddress: ethereumAddress,
+  nativeAmount: '2000000000000000000',
+  uri: `ethereum:${ethereumAddress}?amount=2`
+}
