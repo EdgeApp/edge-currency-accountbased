@@ -863,22 +863,22 @@ export class ZcashEngine extends CurrencyEngine<
     }
 
     const { memos = [], spendTargets } = edgeSpendInfo
-    const { publicAddress } = spendTargets[0]
-
-    if (publicAddress == null) {
+    const [spendTarget] = spendTargets
+    if (spendTarget?.publicAddress == null) {
       throw new Error('makeSpend Missing publicAddress')
     }
     const synchronizer = await this.synchronizerPromise
     try {
       // We anticipate this to fail and return an error message we cna parse the spendable amount from
       await synchronizer.proposeTransfer({
-        toAddress: publicAddress,
+        toAddress: spendTarget.publicAddress,
         zatoshi: this.availableZatoshi,
         memo: memos[0]?.value ?? ''
       })
     } catch (e: unknown) {
       this.throwIfPending(e, asZcashPendingSpendError)
       const networkFee = extractFeeFromProposeTransferErrorString(String(e))
+      if (networkFee == null) throw e
       return max(sub(this.availableZatoshi, networkFee), '0')
     }
     return this.availableZatoshi
@@ -920,8 +920,7 @@ export class ZcashEngine extends CurrencyEngine<
     await this.checkSpendable()
     const { edgeSpendInfo, currencyCode } = this.makeSpendCheck(edgeSpendInfoIn)
     const { memos = [], tokenId } = edgeSpendInfo
-    const spendTarget = edgeSpendInfo.spendTargets[0]
-    const { publicAddress, nativeAmount } = spendTarget
+    const { publicAddress, nativeAmount } = edgeSpendInfo.spendTargets[0] ?? {}
 
     if (publicAddress == null)
       throw new Error('makeSpend Missing publicAddress')
@@ -1173,19 +1172,17 @@ export async function makeCurrencyEngine(
 }
 
 /**
- * Parses error thrown from proposeTransfer and extracts spendable amount and fee
+ * Reads the network fee from the insufficient-balance error proposeTransfer
+ * throws when asked for the whole balance. Returns undefined for other errors.
  * Example:	"Error while sending funds: Insufficient balance (have 780000, need 790000 including fee)"
  */
-const extractFeeFromProposeTransferErrorString = (str: string): string => {
-  const regex = /(\d+)/g
-  const matches = str.match(regex)
-
-  if (matches == null || matches.length !== 2) {
-    throw new Error('Error parsing proposeTransfer error string')
-  }
-  const balance = parseInt(matches[0]).toString()
-  const fee = sub(parseInt(matches[1]).toString(), balance)
-  return fee
+const extractFeeFromProposeTransferErrorString = (
+  str: string
+): string | undefined => {
+  const match = /have (\d+), need (\d+)/.exec(str)
+  if (match == null) return undefined
+  const [, balance, needed] = match
+  return sub(needed, balance)
 }
 
 function requireSpendSuccess(

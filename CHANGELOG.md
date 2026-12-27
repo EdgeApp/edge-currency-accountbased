@@ -3,6 +3,7 @@
 ## Unreleased
 
 - fixed: (Zcash) Throw `PendingFundsError` for spends until the wallet finishes scanning
+- fixed: (Zcash) Report the real error when the maximum spendable amount cannot be calculated
 
 ## 4.111.1 (2026-12-26)
 

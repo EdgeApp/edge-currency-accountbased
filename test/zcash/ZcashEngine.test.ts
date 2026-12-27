@@ -430,3 +430,44 @@ describe('ZcashEngine not-yet-spendable SDK errors', function () {
     expect(error.message).equals(message)
   })
 })
+
+describe('ZcashEngine max spendable', function () {
+  it('reads the fee from an insufficient-balance error with other numbers in it', async function () {
+    const engine = await makeEngine(
+      {
+        proposeTransfer: async () => {
+          throw new Error(
+            'zcash_native.ZcashError.rust0045("Error while sending funds: Insufficient balance (have 1000000, need 1010000 including fee)")'
+          )
+        }
+      },
+      true
+    )
+    expect(await engine.getMaxSpendable(spendInfo)).equals('990000')
+  })
+
+  it('passes on an error that names no fee', async function () {
+    const failure = new Error('Invalid recipient address')
+    const engine = await makeEngine(
+      {
+        proposeTransfer: async () => {
+          throw failure
+        }
+      },
+      true
+    )
+    expect(await rejection(engine.getMaxSpendable(spendInfo))).equals(failure)
+  })
+
+  it('names the missing address when there is no spend target', async function () {
+    const engine = await makeEngine({}, true)
+    const noTargets: EdgeSpendInfo = { tokenId: null, spendTargets: [] }
+    for (const promise of [
+      engine.getMaxSpendable(noTargets),
+      engine.makeSpend(noTargets)
+    ]) {
+      const { message } = await rejection(promise)
+      expect(message).equals('makeSpend Missing publicAddress')
+    }
+  })
+})
