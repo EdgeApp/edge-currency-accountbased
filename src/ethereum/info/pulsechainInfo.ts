@@ -105,8 +105,11 @@ const currencyInfo: EdgeCurrencyInfo = {
   walletType: 'wallet:pulsechain',
 
   // Explorers:
-  addressExplorer: 'https://scan.pulsechainfoundation.org/#/address/%s',
-  transactionExplorer: 'https://scan.pulsechainfoundation.org/#/tx/%s',
+  // Not api.scan.pulsechain.com: for over an hour on 2026-12-25 its pages
+  // returned HTTP 500 for pending EIP-1559 transactions. It recovered that
+  // morning.
+  addressExplorer: 'https://ipfs.scan.pulsechain.com/address/%s',
+  transactionExplorer: 'https://ipfs.scan.pulsechain.com/tx/%s',
 
   denominations: [
     {
