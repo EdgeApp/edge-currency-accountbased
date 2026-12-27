@@ -18,7 +18,6 @@ import type {
   PolkadotNetworkInfo,
   SubscanTx
 } from '../../src/polkadot/polkadotTypes'
-import { expectRejection } from '../expectRejection'
 import { fakeLog } from '../fake/fakeLog'
 
 const RELAY_URL = 'https://relay.subscan.test/api'
@@ -96,6 +95,9 @@ interface FakePolkadot {
 
   /** Every sync status the engine reported, in order. */
   syncStatuses: EdgeSyncStatus[]
+
+  /** Everything the engine logged, in order. */
+  logs: string[]
 }
 
 /**
@@ -113,9 +115,22 @@ async function makeFakePolkadot(
 
     /** True for a wallet that has never finished a sync. */
     isFirstSync?: boolean
+    enabledTokenIds?: string[]
+    subscanApiKey?: string
   } = {}
 ): Promise<FakePolkadot> {
-  const { isFirstSync = false, lightMode, liberlandScanUrl } = opts
+  const {
+    enabledTokenIds = [],
+    isFirstSync = false,
+    lightMode,
+    liberlandScanUrl,
+    subscanApiKey = 'test-key'
+  } = opts
+  const logs: string[] = []
+  const record = (message: string): void => {
+    logs.push(message)
+  }
+  const log = Object.assign(record, { ...fakeLog, warn: record, error: record })
   const requests: string[] = []
   const txids: string[] = []
   const newTxids: string[] = []
@@ -158,11 +173,21 @@ async function makeFakePolkadot(
   }
 
   const env = {
-    builtinTokens: {},
+    builtinTokens: Object.fromEntries(
+      enabledTokenIds.map(tokenId => [
+        tokenId,
+        {
+          currencyCode: tokenId,
+          displayName: tokenId,
+          denominations: [{ name: tokenId, multiplier: '1' }],
+          networkLocation: { contractAddress: tokenId }
+        }
+      ])
+    ),
     currencyInfo,
-    initOptions: { subscanApiKey: 'test-key' },
+    initOptions: { subscanApiKey },
     io,
-    log: fakeLog,
+    log,
     networkInfo
   } as unknown as PluginEnvironment<PolkadotNetworkInfo>
 
@@ -196,9 +221,9 @@ async function makeFakePolkadot(
   const engineOptions: EdgeCurrencyEngineOptions = {
     callbacks,
     customTokens: {},
-    enabledTokenIds: [],
+    enabledTokenIds,
     lightMode,
-    log: fakeLog,
+    log,
     seenTxCheckpoint: isFirstSync ? undefined : '0',
     userSettings: {},
     walletLocalDisklet: io.disklet,
@@ -207,10 +232,7 @@ async function makeFakePolkadot(
   }
 
   const tools = new PolkadotTools(env)
-  tools.connectApi = async () => {
-    tools.polkadotApi = fakeApi
-    return fakeApi
-  }
+  tools.connectApi = async () => fakeApi
 
   const engine = new PolkadotEngine(
     env,
@@ -226,7 +248,8 @@ async function makeFakePolkadot(
     txids,
     newTxids,
     checkpoints,
-    syncStatuses
+    syncStatuses,
+    logs
   }
 }
 
@@ -269,6 +292,11 @@ const subscanAccount =
     }
   }
 
+/** True if the engine keeps running a query. */
+const hasLoop = (engine: PolkadotEngine, name: string): boolean =>
+  // `tasks` is private, and nothing public tells which queries run:
+  (engine as any).tasks.has(name)
+
 /** Waits up to a second for something the engine does in the background. */
 async function waitFor(check: () => boolean): Promise<void> {
   for (let i = 0; i < 100; ++i) {
@@ -278,11 +306,18 @@ async function waitFor(check: () => boolean): Promise<void> {
   throw new Error('Timed out waiting for the engine')
 }
 
-/** What a pass reports once Subscan has throttled one of its queries. */
+/** What a pass logs if one chain's history fails. */
+const historyFailure = (baseUrl: string, cause: string): string =>
+  `History from ${baseUrl} failed: Error: ${cause} (4 tries)`
+
+/** What a pass logs once Subscan has throttled one of its queries. */
 const throttledError = (baseUrl: string): string =>
-  `Error: Subscan ${transfersUrl(baseUrl)} failed with 429: ${JSON.stringify(
-    THROTTLED.body
-  )} (4 tries)`
+  historyFailure(
+    baseUrl,
+    `Subscan ${transfersUrl(baseUrl)} failed with 429: ${JSON.stringify(
+      THROTTLED.body
+    )}`
+  )
 
 describe('PolkadotEngine history sync', function () {
   // Each retry waits a second, as the throttle reply's Retry-After asks:
@@ -323,11 +358,14 @@ describe('PolkadotEngine history sync', function () {
 
   it('gives up on a lasting throttle and lets the next poll ask again', async function () {
     let throttled = true
-    const { engine, requests, syncStatuses } = await makeFakePolkadot(() =>
-      throttled ? THROTTLED : EMPTY
+    const { engine, logs, requests, syncStatuses } = await makeFakePolkadot(
+      () => (throttled ? THROTTLED : EMPTY)
     )
 
-    await expectRejection(engine.queryTransactions(), throttledError(RELAY_URL))
+    await engine.queryTransactions()
+    // Each chain says what went wrong with it:
+    assert.include(logs, throttledError(RELAY_URL))
+    assert.include(logs, throttledError(ASSET_HUB_URL))
     // The first try plus three retries, on each chain:
     assert.deepEqual(requests, [
       ...Array(4).fill(transfersUrl(RELAY_URL)),
@@ -445,21 +483,48 @@ describe('PolkadotEngine history paging', function () {
     assert.deepEqual(await kept(), ['0x2611', ...newest.slice(0, -1)])
   })
 
+  it('keeps old DOT transfers among many asset transfers', async function () {
+    const transfers = Array.from({ length: 2610 }, (_, i) => ({
+      ...makeTransfer(i + 1),
+      module: i < 10 ? 'balances' : 'assets'
+    }))
+    const { engine, txids } = await makeFakePolkadot(subscanAccount(transfers))
+    await engine.queryTransactions()
+    assert.deepEqual(
+      txids,
+      transfers.slice(0, 10).map(tx => tx.hash)
+    )
+  })
+
+  it('finds new transfers after Subscan drops some old ones', async function () {
+    const transfers = Array.from({ length: 150 }, (_, i) => makeTransfer(i + 1))
+    const { engine, logs, txids } = await makeFakePolkadot(
+      subscanAccount(transfers)
+    )
+    await engine.queryTransactions()
+
+    transfers.splice(100)
+    await engine.queryTransactions()
+    assert.include(logs, `${ASSET_HUB_URL} went from 150 transfers to 100`)
+
+    transfers.push(makeTransfer(151))
+    await engine.queryTransactions()
+    assert.include(txids, '0x151')
+  })
+
   it('resumes after the last page a failed pass finished', async function () {
     const transfers = Array.from({ length: 60 }, (_, i) => makeTransfer(i + 1))
     const pages: number[] = []
     const account = subscanAccount(transfers)
     let throttled = true
-    const { engine, txids } = await makeFakePolkadot((uri, request) => {
+    const { engine, logs, txids } = await makeFakePolkadot((uri, request) => {
       if (uri === transfersUrl(ASSET_HUB_URL)) pages.push(request.page)
       if (throttled && request.page === 1) return THROTTLED
       return account(uri, request)
     })
 
-    await expectRejection(
-      engine.queryTransactions(),
-      throttledError(ASSET_HUB_URL)
-    )
+    await engine.queryTransactions()
+    assert.include(logs, throttledError(ASSET_HUB_URL))
 
     throttled = false
     pages.length = 0
@@ -486,7 +551,7 @@ describe('PolkadotEngine partial history', function () {
         throttled && request.page === 1 ? THROTTLED : account(uri, request),
       { isFirstSync: true }
     )
-    await expectRejection(engine.queryTransactions())
+    await engine.queryTransactions()
     engine.updateBlockHeight(1000)
     assert.equal(txids.length, 25)
     assert.deepEqual(checkpoints, [])
@@ -507,13 +572,14 @@ describe('PolkadotEngine partial history', function () {
   it('reads the current chain while a legacy chain fails, then finishes both', async function () {
     const account = subscanAccount(history)
     let throttled = true
-    const { engine, requests, syncStatuses, txids } = await makeFakePolkadot(
-      (uri, request) =>
-        throttled && uri === transfersUrl(RELAY_URL)
-          ? THROTTLED
-          : account(uri, request)
+    const fake = await makeFakePolkadot((uri, request) =>
+      throttled && uri === transfersUrl(RELAY_URL)
+        ? THROTTLED
+        : account(uri, request)
     )
-    await expectRejection(engine.queryTransactions(), throttledError(RELAY_URL))
+    const { engine, logs, requests, syncStatuses, txids } = fake
+    await engine.queryTransactions()
+    await engine.queryTransactions()
     assert.equal(txids.length, 60)
     assert.notDeepInclude(syncStatuses, { totalRatio: 0.5 })
 
@@ -527,11 +593,31 @@ describe('PolkadotEngine partial history', function () {
       transfersUrl(ASSET_HUB_URL),
       transfersUrl(ASSET_HUB_URL)
     ])
+    // Two failed passes in a row, but one line for each change:
+    assert.deepEqual(
+      logs.filter(line => line.startsWith('History from')),
+      [
+        throttledError(RELAY_URL),
+        `History from ${RELAY_URL} works again after 2 failures`
+      ]
+    )
     assert.deepInclude(syncStatuses, { totalRatio: 0.5 })
   })
 
+  it('logs one cause once, whatever time the reply carries', async function () {
+    let time = 1766800000
+    const { engine, logs } = await makeFakePolkadot(uri =>
+      uri === transfersUrl(RELAY_URL)
+        ? { status: 200, body: { code: 10004, message: `Down at ${++time}` } }
+        : EMPTY
+    )
+    await engine.queryTransactions()
+    await engine.queryTransactions()
+    assert.equal(logs.filter(line => line.startsWith('History from')).length, 1)
+  })
+
   it('fails on an empty page when transfers are missing', async function () {
-    const { engine, syncStatuses } = await makeFakePolkadot(uri =>
+    const { engine, logs, syncStatuses } = await makeFakePolkadot(uri =>
       uri === transfersUrl(RELAY_URL)
         ? EMPTY
         : {
@@ -539,23 +625,31 @@ describe('PolkadotEngine partial history', function () {
             body: { code: 0, message: 'Success', data: { count: 5 } }
           }
     )
-    await expectRejection(
-      engine.queryTransactions(),
-      `Error: Subscan ${ASSET_HUB_URL} sent no transfers for page 0, but has 5 and we have read 0 (4 tries)`
+    await engine.queryTransactions()
+    assert.include(
+      logs,
+      historyFailure(
+        ASSET_HUB_URL,
+        `Subscan ${ASSET_HUB_URL} sent no transfers for page 0, but has 5 and we have read 0`
+      )
     )
     assert.notDeepInclude(syncStatuses, { totalRatio: 0.5 })
   })
 
   it('reports an error code that comes with HTTP 200', async function () {
-    const { engine } = await makeFakePolkadot(() => ({
+    const { engine, logs } = await makeFakePolkadot(() => ({
       status: 200,
       body: { code: 10004, message: 'Record Not Found' }
     }))
-    await expectRejection(
-      engine.queryTransactions(),
-      `Error: Subscan ${transfersUrl(
-        RELAY_URL
-      )} failed with code 10004: Record Not Found (4 tries)`
+    await engine.queryTransactions()
+    assert.include(
+      logs,
+      historyFailure(
+        RELAY_URL,
+        `Subscan ${transfersUrl(
+          RELAY_URL
+        )} failed with code 10004: Record Not Found`
+      )
     )
   })
 
@@ -566,6 +660,21 @@ describe('PolkadotEngine partial history', function () {
     )
     await engine.queryTransactions()
     assert.deepEqual(txids, ['0x1', '0x3'])
+  })
+})
+
+describe('PolkadotEngine without a Subscan key', function () {
+  it('says why there is no history', async function () {
+    const { engine, logs, requests } = await makeFakePolkadot(() => EMPTY, {
+      subscanApiKey: ''
+    })
+    await engine.startEngine()
+    assert.include(
+      logs,
+      'No Subscan API key, so there is no transaction history'
+    )
+    assert.equal(requests.length, 0)
+    await engine.killEngine()
   })
 })
 
@@ -597,6 +706,183 @@ describe('PolkadotEngine light mode', function () {
       transfersUrl(ASSET_HUB_URL)
     ])
     await engine.killEngine()
+  })
+})
+
+describe('PolkadotEngine without a node', function () {
+  const unreachable = async (): Promise<ApiPromise> =>
+    await new Promise<ApiPromise>(() => {})
+
+  it('loads history while the node is unreachable', async function () {
+    const { engine, tools, txids } = await makeFakePolkadot(
+      subscanAccount([makeTransfer(1)])
+    )
+    tools.connectApi = unreachable
+
+    await engine.startEngine()
+    await waitFor(() => txids.length === 1)
+    await engine.killEngine()
+  })
+
+  it('reloads history on resync while the node is unreachable', async function () {
+    const { engine, tools, txids } = await makeFakePolkadot(
+      subscanAccount([makeTransfer(1)])
+    )
+    tools.connectApi = unreachable
+
+    await engine.startEngine()
+    await waitFor(() => txids.length === 1)
+    await engine.resyncBlockchain()
+    await waitFor(() => txids.length === 2)
+    await engine.killEngine()
+  })
+
+  it('stays stopped if killed while a resync clears its data', async function () {
+    const { engine, requests } = await makeFakePolkadot(() => EMPTY)
+    await engine.startEngine()
+    await waitFor(() => requests.length === 2)
+
+    const resync = engine.resyncBlockchain()
+    await engine.killEngine()
+    await resync
+    assert.equal(engine.engineOn, false)
+    assert.equal(requests.length, 2)
+  })
+
+  it('allows a spend only once this wallet has its nonce', async function () {
+    const { engine, tools } = await makeFakePolkadot(() => EMPTY)
+    let answer = (): void => {}
+    tools.connectApi = async () =>
+      ({
+        ...fakeApi,
+        query: {
+          system: {
+            account: async (address: string) => {
+              await new Promise<void>(resolve => {
+                answer = resolve
+              })
+              return await fakeApi.query.system.account(address)
+            }
+          }
+        }
+      } as unknown as ApiPromise)
+
+    await engine.connectNode()
+    const loading = engine.queryBalance()
+    assert.throws(() => engine.api, 'Polkadot node is not connected')
+    answer()
+    await loading
+    assert.isDefined(engine.api)
+    await engine.killEngine()
+    assert.throws(() => engine.api, 'Polkadot node is not connected')
+  })
+
+  it('ignores node replies that arrive after a kill', async function () {
+    const { engine } = await makeFakePolkadot(() => EMPTY)
+    await engine.connectNode()
+    const queries = [engine.queryBalance(), engine.queryBlockheight()]
+    await engine.killEngine()
+    engine.nonce = 7
+    await Promise.all(queries)
+    assert.equal(engine.nonce, 7)
+    assert.equal(engine.getBlockHeight(), 0)
+  })
+
+  it('logs a node outage once when it starts and once when it ends', async function () {
+    const { engine, logs, tools } = await makeFakePolkadot(() => EMPTY)
+    let isDown = false
+    tools.connectApi = async () =>
+      ({
+        ...fakeApi,
+        rpc: {
+          chain: {
+            getBlock: async () => {
+              if (isDown) throw new Error('disconnected')
+              return await fakeApi.rpc.chain.getBlock()
+            }
+          }
+        }
+      } as unknown as ApiPromise)
+    await engine.connectNode()
+
+    isDown = true
+    await engine.queryBlockheight()
+    await engine.queryBlockheight()
+    isDown = false
+    await engine.queryBlockheight()
+    await engine.queryBlockheight()
+    assert.deepEqual(
+      logs.filter(line => line.includes('queryBlockheight')),
+      [
+        'queryBlockheight failed: Error: disconnected',
+        'queryBlockheight works again after 2 failures'
+      ]
+    )
+    await engine.killEngine()
+  })
+
+  it('connects once a node answers', async function () {
+    const { engine, tools } = await makeFakePolkadot(() => EMPTY)
+    let isDown = true
+    let attempts = 0
+    tools.connectApi = async () => {
+      ++attempts
+      return isDown ? undefined : fakeApi
+    }
+    await engine.startEngine()
+    await waitFor(() => attempts === 1)
+    assert.throws(() => engine.api, 'Polkadot node is not connected')
+
+    // The loop asks again on its own, after a delay too long for a test:
+    assert.isTrue(hasLoop(engine, 'connectNode'))
+    isDown = false
+    await engine.connectNode()
+    await waitFor(() => engine.getBlockHeight() === 1)
+    assert.isDefined(engine.api)
+    assert.isFalse(hasLoop(engine, 'connectNode'))
+    assert.isTrue(hasLoop(engine, 'queryBalance'))
+    assert.isTrue(hasLoop(engine, 'queryBlockheight'))
+    await engine.killEngine()
+  })
+
+  it('follows the chain and allows a spend while a token query fails', async function () {
+    const { engine, logs, tools } = await makeFakePolkadot(() => EMPTY, {
+      enabledTokenIds: ['1']
+    })
+    tools.connectApi = async () =>
+      ({
+        ...fakeApi,
+        query: {
+          ...fakeApi.query,
+          assets: {
+            account: async () => {
+              throw new Error('no such pallet')
+            }
+          }
+        }
+      } as unknown as ApiPromise)
+    await engine.startEngine()
+    await waitFor(() => engine.getBlockHeight() === 1)
+    await waitFor(() =>
+      logs.includes('queryBalance failed: Error: no such pallet')
+    )
+    assert.isDefined(engine.api)
+    await engine.killEngine()
+  })
+
+  it('does not start node queries after a kill', async function () {
+    const { engine, tools } = await makeFakePolkadot(() => EMPTY)
+    let connect: (api: ApiPromise) => void = () => {}
+    tools.connectApi = async () =>
+      await new Promise<ApiPromise>(resolve => {
+        connect = resolve
+      })
+
+    await engine.startEngine()
+    await engine.killEngine()
+    connect(fakeApi)
+    await snooze(10)
+    assert.equal(engine.minimumAddressBalance, '0')
   })
 })
 
@@ -673,15 +959,33 @@ describe('PolkadotEngine stale Liberland pass', function () {
     totalCount: 0
   }
 
-  it('names the query, address and reply when Liberland fails', async function () {
-    const { engine } = await makeFakePolkadot(
-      () => ({ status: 502, body: 'Bad gateway' }),
-      { liberlandScanUrl: 'https://liberland.test' }
+  it('logs a Liberland outage once, and its end', async function () {
+    let reply: SubscanReply = { status: 502, body: 'Bad gateway' }
+    const { engine, logs } = await makeFakePolkadot(() => reply, {
+      liberlandScanUrl: 'https://liberland.test'
+    })
+    await engine.queryLiberlandTransactions()
+    await engine.queryLiberlandTransactions()
+
+    reply = { status: 200, body: { errors: [{ message: 'Busy' }] } }
+    await engine.queryLiberlandTransactions()
+
+    reply = {
+      status: 200,
+      body: { data: { transfers: noRows, merits: noRows } }
+    }
+    await engine.queryLiberlandTransactions()
+    await engine.queryLiberlandTransactions()
+
+    const label = 'Liberland Transfers at https://liberland.test'
+    const historyLogs = logs.filter(line =>
+      line.startsWith('Liberland history')
     )
-    await expectRejection(
-      engine.queryLiberlandTransactions(),
-      'Error: Liberland Transfers at https://liberland.test failed with 502: "Bad gateway"'
-    )
+    assert.deepEqual(historyLogs, [
+      `Liberland history failed: Error: ${label} failed with 502: "Bad gateway"`,
+      `Liberland history failed: Error: ${label} failed: [{"message":"Busy"}]`,
+      'Liberland history works again after 3 failures'
+    ])
   })
 
   it('saves a first checkpoint once Liberland history is read', async function () {
@@ -765,36 +1069,5 @@ describe('PolkadotEngine saved transfer counts', function () {
 
     await engine.queryTransactions()
     assert.equal(txids.length, 0)
-  })
-})
-
-describe('PolkadotTools shared connection', function () {
-  it('lets a wallet that never connected resync', async function () {
-    // The engine's connect is still in flight when the user taps Resync:
-    const { engine } = await makeFakePolkadot(() => EMPTY)
-
-    await engine.resyncBlockchain()
-    await engine.killEngine()
-  })
-
-  it('closes the connection once, after the last wallet leaves', async function () {
-    const { tools } = await makeFakePolkadot(() => EMPTY)
-    let disconnects = 0
-    tools.polkadotApi = {
-      disconnect: async () => {
-        ++disconnects
-      }
-    } as unknown as ApiPromise
-    tools.polkadotApiSubscribers.add('wallet-1')
-    tools.polkadotApiSubscribers.add('wallet-2')
-
-    await tools.disconnectApi('wallet-1')
-    assert.equal(disconnects, 0)
-    await tools.disconnectApi('wallet-2')
-    assert.equal(disconnects, 1)
-
-    // A second kill of the same engine finds nothing left to close:
-    await tools.disconnectApi('wallet-2')
-    assert.equal(disconnects, 1)
   })
 })

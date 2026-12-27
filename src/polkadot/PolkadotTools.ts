@@ -11,6 +11,7 @@ import {
   EdgeCurrencyTools,
   EdgeEncodeUri,
   EdgeIo,
+  EdgeLog,
   EdgeMetaToken,
   EdgeParsedUri,
   EdgeToken,
@@ -20,7 +21,13 @@ import {
 } from 'edge-core-js/types'
 import { base16 } from 'rfc4648'
 
+import { FailureLog, makeFailureLog } from '../common/failureLog'
 import { PluginEnvironment } from '../common/innerPlugin'
+import {
+  LifecycleManager,
+  makeLifecycleManager
+} from '../common/lifecycleManager'
+import { timeout } from '../common/promiseUtils'
 import { asMaybeContractLocation, validateToken } from '../common/tokenHelpers'
 import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
 import { getLegacyDenomination, isHex, mergeDeeply } from '../common/utils'
@@ -31,27 +38,59 @@ import {
   PolkadotNetworkInfo
 } from './polkadotTypes'
 
+/** How long a node may take to accept a connection. */
+const SOCKET_TIMEOUT_MILLISECONDS = 30000
+
+/** Ends a connection attempt that no wallet needs any more. */
+const abandonedError = new Error('Every Polkadot wallet stopped')
+
 const { ed25519PairFromSeed, isAddress, mnemonicToMiniSecret, encodeAddress } =
   utilCrypto
 
 export class PolkadotTools implements EdgeCurrencyTools {
+  env: PluginEnvironment<PolkadotNetworkInfo>
   io: EdgeIo
+  log: EdgeLog
   builtinTokens: EdgeTokenMap
   currencyInfo: EdgeCurrencyInfo
   networkInfo: PolkadotNetworkInfo
 
+  /** The info server can replace the list in `env`, but not this one. */
+  private readonly builtinRpcNodes: string[]
+
   // The SDK is wallet-agnostic and we need to track how many wallets are relying on it and disconnect if zero
-  polkadotApi!: ApiPromise
   polkadotApiSubscribers: Set<string>
+  protected socketTimeoutMs = SOCKET_TIMEOUT_MILLISECONDS
+  private readonly connection: LifecycleManager<ApiPromise>
+  private nextNodeIndex = 0
+
+  /** Wallets retry for as long as an outage lasts, so say it once. */
+  private readonly failureLog: FailureLog
 
   constructor(env: PluginEnvironment<PolkadotNetworkInfo>) {
-    const { builtinTokens, currencyInfo, io, networkInfo } = env
+    const { builtinTokens, currencyInfo, io, log, networkInfo } = env
+    this.env = env
+    this.log = log
+    this.failureLog = makeFailureLog(log)
     this.builtinTokens = builtinTokens
     this.currencyInfo = currencyInfo
     this.io = io
     this.networkInfo = networkInfo
+    this.builtinRpcNodes = networkInfo.rpcNodes
 
     this.polkadotApiSubscribers = new Set()
+    this.connection = makeLifecycleManager({
+      onStart: async signal => await this.openConnection(signal),
+      onStop: async api => {
+        await api.disconnect().catch((error: unknown) => {
+          this.log.warn('Polkadot disconnect error:', describeError(error))
+        })
+      },
+      onError: (error: unknown) => {
+        if (error === abandonedError) return
+        this.failureLog.report('Polkadot connection', describeError(error))
+      }
+    })
   }
 
   async getDisplayPrivateKey(
@@ -184,27 +223,123 @@ export class PolkadotTools implements EdgeCurrencyTools {
     return encodedUri
   }
 
-  async connectApi(walletId: string): Promise<ApiPromise> {
-    if (this.polkadotApi == null) {
-      this.polkadotApi = await ApiPromise.create({
-        initWasm: false,
-        provider: new WsProvider(this.networkInfo.rpcNodes[0])
-      })
-    }
+  /**
+   * Joins the connection all wallets share, opening it if needed.
+   * Returns undefined if no node can be reached. An outage logs why once.
+   * The wallet keeps its share either way, so call `disconnectApi` once it
+   * stops trying.
+   */
+  async connectApi(walletId: string): Promise<ApiPromise | undefined> {
     this.polkadotApiSubscribers.add(walletId)
-    return this.polkadotApi
+    return await this.connection.get()
   }
 
+  /**
+   * Gives up a wallet's share of the connection.
+   * The last wallet to leave closes it, even if it is still being opened.
+   */
   async disconnectApi(walletId: string): Promise<void> {
-    // A wallet that never finished connecting, or already disconnected,
-    // holds no share of the connection:
-    if (!this.polkadotApiSubscribers.delete(walletId)) return
+    this.polkadotApiSubscribers.delete(walletId)
     if (this.polkadotApiSubscribers.size > 0) return
+    this.connection.stop()
+  }
 
-    const api = this.polkadotApi
-    // @ts-expect-error
-    this.polkadotApi = undefined
-    await api.disconnect()
+  /**
+   * Creates an SDK instance, which starts connecting right away.
+   */
+  protected makeApi(rpcNodes: string[]): ApiPromise {
+    return new ApiPromise({
+      initWasm: false,
+      provider: new WsProvider(rpcNodes)
+    })
+  }
+
+  /**
+   * Tries each node in turn until one loads.
+   */
+  private async openConnection(signal: AbortSignal): Promise<ApiPromise> {
+    // Every wallet can leave while we wait for an older connection to close:
+    if (signal.aborted) throw abandonedError
+    const aborted = new Promise<never>((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(abandonedError))
+    })
+    // An abort between two attempts has nothing else listening for it:
+    aborted.catch(() => undefined)
+
+    const rpcNodes = this.getRpcNodes()
+    const failures: string[] = []
+    for (let i = 0; i < rpcNodes.length; ++i) {
+      // Put this attempt's node first. The SDK moves down the list by itself
+      // if the node drops us later:
+      const start = this.nextNodeIndex % rpcNodes.length
+      const api = this.makeApi([
+        ...rpcNodes.slice(start),
+        ...rpcNodes.slice(0, start)
+      ])
+      try {
+        await Promise.race([this.waitForApi(api), aborted])
+        this.failureLog.clear('Polkadot connection')
+        return api
+      } catch (error: unknown) {
+        // This also ends the SDK's own endless reconnect attempts:
+        await api.disconnect().catch((error: unknown) => {
+          this.log.warn('Polkadot disconnect error:', describeError(error))
+        })
+        if (signal.aborted) throw abandonedError
+        failures.push(`${rpcNodes[start]}: ${describeError(error)}`)
+        this.nextNodeIndex = start + 1
+      }
+    }
+    throw new Error(`No Polkadot node answered. ${failures.join(', ')}`)
+  }
+
+  /**
+   * Picks the nodes to try. The info server can replace the built-in list
+   * while the app runs. The SDK refuses a whole list if one address is not a
+   * WebSocket, so leave those out.
+   */
+  private getRpcNodes(): string[] {
+    const isUsable = (node: string): boolean => /^wss?:\/\//.test(node)
+    const { rpcNodes } = this.env.networkInfo
+    const latestNodes = rpcNodes.filter(isUsable)
+    const ignoredNodes = rpcNodes.filter(node => !isUsable(node))
+
+    const problems: string[] = []
+    if (ignoredNodes.length > 0) {
+      problems.push(`Ignoring non-WebSocket nodes: ${ignoredNodes.join(', ')}.`)
+    }
+    if (latestNodes.length === 0) {
+      problems.push('No usable nodes, so using the built-in ones.')
+    }
+    if (problems.length > 0) {
+      this.failureLog.report('Polkadot node list', problems.join(' '))
+    } else {
+      this.failureLog.clear('Polkadot node list')
+    }
+
+    return latestNodes.length > 0
+      ? latestNodes
+      : this.builtinRpcNodes.filter(isUsable)
+  }
+
+  /**
+   * Waits for the SDK to load the chain's metadata.
+   *
+   * `ApiPromise.create` never settles if the node is unreachable, so this uses
+   * `isReadyOrError`, which rejects if the socket or the first load fails.
+   * Only opening the socket has a time limit here. The load is several
+   * requests, which the SDK times out one by one, and is slow on some phones.
+   */
+  private async waitForApi(api: ApiPromise): Promise<void> {
+    const connected = new Promise<void>(resolve => {
+      api.once('connected', () => resolve())
+    })
+    await timeout(
+      Promise.race([connected, api.isReadyOrError]),
+      this.socketTimeoutMs,
+      new Error('Timed out opening the socket')
+    )
+    await api.isReadyOrError
   }
 
   async getTokenId(token: EdgeToken): Promise<string> {
@@ -215,6 +350,13 @@ export class PolkadotTools implements EdgeCurrencyTools {
     }
     return cleanLocation.contractAddress
   }
+}
+
+/**
+ * A failed socket rejects with an event, which has no useful string form.
+ */
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : 'The socket failed'
 }
 
 export async function makeCurrencyTools(
