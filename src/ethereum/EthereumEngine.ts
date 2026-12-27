@@ -1083,9 +1083,14 @@ export class EthereumEngine extends CurrencyEngine<
     }
 
     // Sync the network with exponential backoff retry logic
+    const { generation } = this.ethNetwork
     try {
       const retryResult = await retryWithBackoff(
         async () => {
+          // Give up once the engine stops:
+          if (generation !== this.ethNetwork.generation) {
+            throw new RetryCancelledError()
+          }
           await this.ethNetwork.acquireUpdates()
 
           // Check if we've caught up to the expected block height

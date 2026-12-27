@@ -16,7 +16,13 @@ import { fakeLog } from '../fake/fakeLog'
 export async function makeEvmTestEngine(opts: {
   fetch: EdgeFetchFunction
   nativeBalance: string
-  pluginId: 'base' | 'ethereum' | 'ethereumclassic' | 'sepolia'
+  pluginId:
+    | 'base'
+    | 'ethereum'
+    | 'ethereumclassic'
+    | 'filecoinfevm'
+    | 'pulsechain'
+    | 'sepolia'
   publicKey: string
 }): Promise<EthereumEngine> {
   const { fetch, nativeBalance, pluginId, publicKey } = opts

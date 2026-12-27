@@ -5,6 +5,8 @@
 - fixed: (Ethereum) Gas limit for ETH sends to new addresses after the Glamsterdam upgrade
 - fixed: (Ethereum) Gas limit for BAT sends to new holders after the Glamsterdam upgrade
 - fixed: (EVM) Keep the dRPC API key out of request URLs and server errors
+- fixed: (EVM) Balances from before a resync no longer reappear after it
+- fixed: (EVM) Overlapping max sends no longer fail on Base, Optimism and BOB
 
 ## 4.111.1 (2026-12-26)
 
