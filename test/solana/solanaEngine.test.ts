@@ -55,6 +55,15 @@ const makeNode =
     return new Response(JSON.stringify(reply))
   }
 
+/** A promise the test settles by hand */
+const makeGate = (): { opened: Promise<void>; open: () => void } => {
+  let open = (): void => {}
+  const opened = new Promise<void>(resolve => {
+    open = resolve
+  })
+  return { opened, open }
+}
+
 const TOKEN_ID = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
 const TOKEN: EdgeToken = {
   currencyCode: 'USDC',
@@ -64,6 +73,30 @@ const TOKEN: EdgeToken = {
 }
 
 const TOKEN_BALANCES = { context: { slot: 1 }, value: [] }
+// Moves the history cursor without adding a row:
+const FAILED_TRANSACTION = {
+  slot: 1,
+  blockTime: 1,
+  transaction: {
+    signatures: ['2'.repeat(87)],
+    message: {
+      accountKeys: [WALLET_ADDRESS],
+      header: {
+        numRequiredSignatures: 1,
+        numReadonlySignedAccounts: 0,
+        numReadonlyUnsignedAccounts: 0
+      },
+      instructions: [],
+      recentBlockhash: WALLET_ADDRESS
+    }
+  },
+  meta: {
+    err: 'AccountInUse',
+    fee: 5000,
+    preBalances: [5000],
+    postBalances: [0]
+  }
+}
 const BALANCE = { context: { slot: 1 }, value: 5000 }
 
 /** A loaded engine whose requests all go to `fetch` */
@@ -176,5 +209,71 @@ describe('SolanaEngine', function () {
     answers.getTokenAccountsByOwner = async () => TOKEN_BALANCES
     await engine.queryTransactions()
     assert.include(finished, TOKEN_ID)
+  })
+
+  it('drops a balance that arrives after the engine stopped', async function () {
+    const gate = makeGate()
+    const { engine, balances } = await makeEngine(
+      makeNode({
+        getBalance: async () => {
+          await gate.opened
+          return BALANCE
+        },
+        getTokenAccountsByOwner: async () => TOKEN_BALANCES
+      })
+    )
+    await engine.tools.connectClient()
+
+    const pass = engine.queryBalance()
+    await engine.killEngine()
+    gate.open()
+    await pass
+    assert.deepEqual(balances, [])
+
+    await engine.queryBalance()
+    assert.deepEqual(balances, ['5000'])
+  })
+
+  it('drops history that arrives after the engine stopped', async function () {
+    const asked = makeGate()
+    const gate = makeGate()
+    const signature = '2'.repeat(87)
+    let signatureQueries = 0
+    let transactionQueries = 0
+    const { engine, ratios } = await makeEngine(
+      makeNode({
+        getBalance: async () => BALANCE,
+        getTokenAccountsByOwner: async () => TOKEN_BALANCES,
+        getSignaturesForAddress: async () => {
+          ++signatureQueries
+          return [{ signature, slot: 1, err: null, memo: null, blockTime: 1 }]
+        },
+        getTransaction: async () => {
+          ++transactionQueries
+          asked.open()
+          await gate.opened
+          return FAILED_TRANSACTION
+        }
+      })
+    )
+    await engine.tools.connectClient()
+
+    const pass = engine.queryTransactions()
+    await asked.opened
+    await engine.killEngine()
+    gate.open()
+    await pass
+    assert.deepEqual(engine.otherData.newestTxid, {})
+    assert.deepEqual(ratios, [0.5])
+
+    // The pass stops asking once the engine has:
+    assert.equal(signatureQueries, 1)
+    assert.equal(transactionQueries, 1)
+
+    // The next pass starts over and gets as far as the same transaction:
+    await engine.tools.connectClient()
+    await engine.queryTransactions()
+    assert.deepEqual(engine.otherData.newestTxid, { '': signature })
+    assert.equal(ratios[ratios.length - 1], 1)
   })
 })

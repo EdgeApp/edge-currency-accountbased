@@ -141,6 +141,13 @@ export class SolanaEngine extends CurrencyEngine<
   getTokenAccountRent: () => Promise<string>
   usedTokenIdSet: Set<EdgeTokenId> = new Set()
 
+  /**
+   * Counts the times the engine stopped. A sync pass that started under an
+   * earlier count drops its results, since a resync may have cleared the
+   * history they build on.
+   */
+  syncGeneration: number = 0
+
   constructor(
     env: PluginEnvironment<SolanaNetworkInfo>,
     tools: SolanaTools,
@@ -207,6 +214,7 @@ export class SolanaEngine extends CurrencyEngine<
   }
 
   async queryBalance(): Promise<void> {
+    const generation = this.syncGeneration
     try {
       const requests: RpcRequest[] = [
         {
@@ -235,6 +243,10 @@ export class SolanaEngine extends CurrencyEngine<
       ]
 
       const balances: any = await this.fetchRpcBulk(requests)
+      if (generation !== this.syncGeneration) {
+        this.log('Dropped balances, since the engine stopped')
+        return
+      }
 
       const [mainnetBal, tokenBalsRaw, token2022BalsRaw]: [
         AccountBalance,
@@ -546,13 +558,17 @@ export class SolanaEngine extends CurrencyEngine<
   }
 
   async queryTransactions(): Promise<void> {
+    // Each query below logs what it drops when the engine stops:
+    const generation = this.syncGeneration
     if (this.usedTokenIdSet.size === 0) {
       // queryBalance needs to run once before we lookup transactions
       await this.queryBalance()
+      if (generation !== this.syncGeneration) return
     }
 
     const mainPubkey = new PublicKey(this.base58PublicKey)
     const listed = await this.queryTransactionsInner(null, mainPubkey)
+    if (generation !== this.syncGeneration) return
     this.sendTransactionEvents()
     if (listed) this.syncTracker.updateHistoryRatio(null, 1)
 
@@ -572,6 +588,7 @@ export class SolanaEngine extends CurrencyEngine<
           new PublicKey(this.networkInfo.associatedTokenPublicKey)
         )
         const listed = await this.queryTransactionsInner(tokenId, pk)
+        if (generation !== this.syncGeneration) return
         this.sendTransactionEvents()
         if (!listed) continue
       }
@@ -597,6 +614,7 @@ export class SolanaEngine extends CurrencyEngine<
    * reports identically on every sync until the client learns the version.
    */
   async fetchTransactionChunk(signatures: string[]): Promise<TransactionChunk> {
+    const generation = this.syncGeneration
     const options = {
       commitment: this.networkInfo.commitment,
       // Solana v1 transactions arrive with Agave 4.2. The RPC answers
@@ -627,6 +645,8 @@ export class SolanaEngine extends CurrencyEngine<
     const unavailable = new Set<string>()
     for (let i = 0; i < signatures.length; i++) {
       if (transactions[i] != null) continue
+      // The caller drops the whole chunk once the engine stops:
+      if (generation !== this.syncGeneration) break
       const signature = signatures[i]
       const funcs = this.tools.archiveConnections.map(
         connection => async () => {
@@ -660,13 +680,14 @@ export class SolanaEngine extends CurrencyEngine<
 
   /**
    * Adds an address's new transactions to the wallet. Returns false when no
-   * node could list them, so the caller leaves the history unfinished until a
-   * later pass succeeds.
+   * node could list them, or when the engine stopped in the meantime, so the
+   * caller leaves the history unfinished until a later pass succeeds.
    */
   async queryTransactionsInner(
     tokenId: EdgeTokenId,
     pubkey: PublicKey
   ): Promise<boolean> {
+    const generation = this.syncGeneration
     const safeTokenId = tokenId ?? ''
     let before: string | undefined
     const until =
@@ -689,6 +710,10 @@ export class SolanaEngine extends CurrencyEngine<
         const response: ConfirmedSignatureInfo[] = await asyncStaggeredRace(
           funcs
         )
+        if (generation !== this.syncGeneration) {
+          this.log('Dropped a transaction list, since the engine stopped')
+          return false
+        }
         txids = txids.concat(response)
         if (response.length < this.networkInfo.txQueryLimit) break // RPC limit
         before = response[this.networkInfo.txQueryLimit - 1].signature
@@ -727,6 +752,10 @@ export class SolanaEngine extends CurrencyEngine<
       const { transactions, unavailable } = await this.fetchTransactionChunk(
         transactionRequest
       )
+      if (generation !== this.syncGeneration) {
+        this.log('Dropped transactions, since the engine stopped')
+        return false
+      }
 
       // Process the transactions from oldest to newest
       for (let i = 0; i < transactions.length; i++) {
@@ -773,6 +802,10 @@ export class SolanaEngine extends CurrencyEngine<
             )
             sawRetryableGap = true
             continue
+          }
+          if (generation !== this.syncGeneration) {
+            this.log('Dropped transactions, since the engine stopped')
+            return false
           }
           if (blocktimeClean == null) {
             advanceWatermark(signature)
@@ -849,6 +882,7 @@ export class SolanaEngine extends CurrencyEngine<
   }
 
   async killEngine(): Promise<void> {
+    ++this.syncGeneration
     await this.tools.disconnectClient()
     await super.killEngine()
   }
