@@ -16,6 +16,7 @@ import { EthereumEngine } from '../EthereumEngine'
 import { BroadcastResults, EthereumNetworkUpdate } from '../EthereumNetwork'
 import { asEtherscanGetBlockHeight } from '../ethereumSchema'
 import { asRpcResultString, RpcResultString } from '../ethereumTypes'
+import { makeRpcProvider } from '../evmFetch'
 import { resolveServerApiKey } from './apiKeyTemplate'
 import { NetworkAdapter } from './networkAdapterTypes'
 
@@ -365,10 +366,7 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
           }
 
           const balances = await this.serialServers(async baseUrl => {
-            const ethProvider = new ethers.providers.JsonRpcProvider(
-              baseUrl,
-              chainParams.chainId
-            )
+            const ethProvider = makeRpcProvider(baseUrl, chainParams.chainId)
 
             const contract = new ethers.Contract(
               ethBalCheckerContract,

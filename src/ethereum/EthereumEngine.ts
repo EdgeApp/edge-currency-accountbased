@@ -92,6 +92,7 @@ import {
   SafeEthWalletInfo,
   TxRpcParams
 } from './ethereumTypes'
+import { makeEvmFetch } from './evmFetch'
 import {
   calcMiningFees,
   calcOptimismRollupFees,
@@ -171,10 +172,12 @@ export class EthereumEngine extends CurrencyEngine<
         blobBaseFeeScalar: '659851'
       }
     }
-    this.engineFetch = makeEngineFetch(env.io, () => {
-      const networkPrivacy = this.currentSettings?.networkPrivacy
-      return networkPrivacy === 'nym' ? { privacy: 'nym' } : {}
-    })
+    this.engineFetch = makeEvmFetch(
+      makeEngineFetch(env.io, () => {
+        const networkPrivacy = this.currentSettings?.networkPrivacy
+        return networkPrivacy === 'nym' ? { privacy: 'nym' } : {}
+      })
+    )
 
     // Update network fees from other providers
     const { infoFeeProvider, externalFeeProviders } = FeeProviders(

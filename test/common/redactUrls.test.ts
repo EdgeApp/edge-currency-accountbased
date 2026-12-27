@@ -91,6 +91,35 @@ describe('makeEngineFetch', function () {
     assert.strictEqual(error.message, 'Native fetch: rpc.test')
     assertNoSecret(error)
   })
+
+  for (const method of ['arrayBuffer', 'json', 'text'] as const) {
+    it(`keeps the requested URL out of a ${method} failure`, async function () {
+      // node-fetch quotes the URL when a reply is not JSON:
+      const fail = async (): Promise<never> => {
+        throw new Error(`invalid response body at ${KEYED_URL}`)
+      }
+      const io = {
+        fetch: async () => ({
+          headers: {},
+          ok: true,
+          status: 200,
+          arrayBuffer: fail,
+          json: fail,
+          text: fail
+        })
+      } as unknown as EdgeIo
+
+      const response = await makeEngineFetch(io)(KEYED_URL)
+      const error = await response[method]().then(
+        () => assert.fail('reading the reply should reject'),
+        (error: unknown) => error
+      )
+
+      assert.instanceOf(error, Error)
+      assert.strictEqual(error.message, 'invalid response body at rpc.test')
+      assertNoSecret(error)
+    })
+  }
 })
 
 function assertNoSecret(error: Error): void {

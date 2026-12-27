@@ -4,6 +4,7 @@
 
 - fixed: (Ethereum) Gas limit for ETH sends to new addresses after the Glamsterdam upgrade
 - fixed: (Ethereum) Gas limit for BAT sends to new holders after the Glamsterdam upgrade
+- fixed: (EVM) Keep the dRPC API key out of request URLs and server errors
 
 ## 4.111.1 (2026-12-26)
 

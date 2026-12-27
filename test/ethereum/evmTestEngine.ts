@@ -1,4 +1,8 @@
-import { type EdgeFetchFunction, makeFakeIo } from 'edge-core-js'
+import {
+  type EdgeFetchFunction,
+  type EdgeFetchResponse,
+  makeFakeIo
+} from 'edge-core-js'
 
 import type { EthereumEngine } from '../../src/ethereum/EthereumEngine'
 import edgeCorePlugins from '../../src/index'
@@ -12,7 +16,7 @@ import { fakeLog } from '../fake/fakeLog'
 export async function makeEvmTestEngine(opts: {
   fetch: EdgeFetchFunction
   nativeBalance: string
-  pluginId: 'ethereum' | 'ethereumclassic' | 'sepolia'
+  pluginId: 'base' | 'ethereum' | 'ethereumclassic' | 'sepolia'
   publicKey: string
 }): Promise<EthereumEngine> {
   const { fetch, nativeBalance, pluginId, publicKey } = opts
@@ -44,4 +48,17 @@ export async function makeEvmTestEngine(opts: {
   )) as EthereumEngine
   engine.walletLocalData.totalBalances[''] = nativeBalance
   return engine
+}
+
+/** Builds the reply of a server that answers with JSON */
+export function fakeResponse(body: unknown, status = 200): EdgeFetchResponse {
+  const text = JSON.stringify(body)
+  return {
+    headers: { forEach() {}, get: () => null, has: () => false },
+    ok: status === 200,
+    status,
+    arrayBuffer: async () => new ArrayBuffer(0),
+    json: async () => JSON.parse(text),
+    text: async () => text
+  }
 }
