@@ -1881,6 +1881,9 @@ export class EthereumEngine extends CurrencyEngine<
       ),
       nativeAmount,
       networkFee: nativeNetworkFee,
+      networkFees: [
+        { tokenId: null, nativeAmount: parentNetworkFee ?? nativeNetworkFee }
+      ],
       otherParams: newOtherParams,
       parentNetworkFee
     }
