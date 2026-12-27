@@ -2,38 +2,19 @@ import { assert } from 'chai'
 import { makeFakeIo } from 'edge-core-js'
 import { describe, it } from 'mocha'
 
-import { PluginEnvironment } from '../../src/common/innerPlugin'
 import {
   makeCurrencyTools,
   updateInfoPayload
 } from '../../src/solana/SolanaTools'
-import { SolanaNetworkInfo } from '../../src/solana/solanaTypes'
-import { fakeLog } from '../fake/fakeLog'
-
-const networkInfo: SolanaNetworkInfo = {
-  rpcNodes: ['https://built-in.test'],
-  rpcNodesArchival: ['https://built-in.test'],
-  stakedConnectionRpcNodes: [],
-  basePriorityFee: 50000,
-  commitment: 'finalized',
-  txQueryLimit: 1000,
-  derivationPath: "m/44'/501'/0'/0'",
-  memoPublicKey: 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr',
-  tokenPublicKey: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
-  token2022PublicKey: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb',
-  associatedTokenPublicKey: 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL'
-}
+import {
+  FAKE_SOLANA_KEY,
+  keyedSolanaEnv,
+  makeFakeSolanaEnv
+} from '../fake/fakeSolana'
 
 describe('SolanaTools', function () {
   it('connects to the nodes the info server sends', async function () {
-    const env = {
-      builtinTokens: {},
-      currencyInfo: { pluginId: 'solana' },
-      initOptions: {},
-      io: makeFakeIo(),
-      log: fakeLog,
-      networkInfo
-    } as unknown as PluginEnvironment<SolanaNetworkInfo>
+    const env = makeFakeSolanaEnv()
 
     // The plugin builds its tools before the first info payload arrives:
     const tools = await makeCurrencyTools(env)
@@ -51,5 +32,53 @@ describe('SolanaTools', function () {
       tools.archiveConnections.map(connection => connection.rpcEndpoint),
       ['https://archive-override.test']
     )
+  })
+
+  it('keeps the API key of a node out of a failed request', async function () {
+    const env = makeFakeSolanaEnv({
+      ...keyedSolanaEnv,
+      io: {
+        ...makeFakeIo(),
+        // Platform fetches quote the normalized URL, with a path slash:
+        fetch: async url => {
+          throw new Error(`Native fetch: ${new URL(url).href}`)
+        }
+      }
+    })
+    const tools = await makeCurrencyTools(env)
+    await tools.connectClient()
+
+    const error = await tools.connections[0].getSlot().then(
+      () => assert.fail('getSlot should reject'),
+      (error: unknown) => error
+    )
+
+    assert.include(String(error), 'helius.test')
+    assert.notInclude(String(error), FAKE_SOLANA_KEY)
+  })
+
+  it('keeps the API key of a node out of a refused request', async function () {
+    const env = makeFakeSolanaEnv({
+      ...keyedSolanaEnv,
+      io: {
+        ...makeFakeIo(),
+        fetch: async url => {
+          const { pathname, search } = new URL(url)
+          return new Response(`Cannot POST ${pathname}${search}`, {
+            status: 403
+          })
+        }
+      }
+    })
+    const tools = await makeCurrencyTools(env)
+    await tools.connectClient()
+
+    const error = await tools.connections[0].getSlot().then(
+      () => assert.fail('getSlot should reject'),
+      (error: unknown) => error
+    )
+
+    assert.include(String(error), 'Cannot POST /?api-key=***')
+    assert.notInclude(String(error), FAKE_SOLANA_KEY)
   })
 })

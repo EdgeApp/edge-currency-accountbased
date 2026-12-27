@@ -242,11 +242,13 @@ export function biggyScience(num: string): string {
 /**
  * Emulates the browser Fetch API more accurately than fetch JSON.
  * Optionally accepts a function that returns additional init options
- * to merge into fetch requests dynamically.
+ * to merge into fetch requests dynamically, and the `corsBypass` mode for
+ * servers that need another one than 'auto'.
  */
 export function makeEngineFetch(
   io: EdgeIo,
-  getInitOverload: () => EdgeFetchOptions = () => ({})
+  getInitOverload: () => EdgeFetchOptions = () => ({}),
+  corsBypass: EdgeFetchOptions['corsBypass'] = 'auto'
 ): EdgeFetchFunction {
   return async (input, init) => {
     const initOverload = getInitOverload()
@@ -254,7 +256,7 @@ export function makeEngineFetch(
       return await io.fetch(input, {
         ...initOverload,
         ...init,
-        corsBypass: 'auto'
+        corsBypass
       })
     } catch (error: unknown) {
       // Platform fetch errors quote the URL, which can carry an API key:
@@ -262,6 +264,9 @@ export function makeEngineFetch(
     }
   }
 }
+
+// Every provider's keys are longer, and path words such as `v2` are shorter
+const MIN_API_KEY_LENGTH = 16
 
 /**
  * Names each of `urls` by its hostname in an error's message and stack, so
@@ -274,25 +279,62 @@ export function makeEngineFetch(
 export function redactUrls(error: unknown, urls: string[]): unknown {
   if (!(error instanceof Error)) return error
   const { stack } = error
-  const text = `${error.message}\n${stack ?? ''}`
-  const quoted = urls
-    .filter(url => url !== '' && text.includes(url))
-    // Longest first, so a URL that extends another is replaced whole:
-    .sort((a, b) => b.length - a.length)
-  if (quoted.length === 0) return error
+  const message = redactText(error.message, urls)
+  const cleanStack = stack == null ? undefined : redactText(stack, urls)
+  if (message === error.message && cleanStack === stack) return error
 
-  let message = error.message
-  let cleanStack = stack
-  for (const url of quoted) {
-    const { hostname } = parse(url)
-    message = message.split(url).join(hostname)
-    cleanStack = cleanStack?.split(url).join(hostname)
-  }
   const out = new Error(message)
   out.name = error.name
   // Keep the caller's frames rather than this function's:
   if (cleanStack != null) out.stack = cleanStack
   return out
+}
+
+/**
+ * Names each of `urls` by its hostname in a text, and hides any part of their
+ * paths and queries that is long enough to be an API key, since a server can
+ * quote just the path or the key.
+ */
+export function redactText(text: string, urls: string[]): string {
+  // Longest first, so a URL that extends another is replaced whole:
+  const spellings = urls
+    .flatMap(getUrlSpellings)
+    .filter(url => url !== '')
+    .sort((a, b) => b.length - a.length)
+  const keys = urls.flatMap(getUrlKeys).sort((a, b) => b.length - a.length)
+
+  let out = text
+  for (const url of spellings) out = out.split(url).join(parse(url).hostname)
+  for (const key of keys) out = out.split(key).join('***')
+  return out
+}
+
+/** The parts of a URL's path and query that could be an API key */
+function getUrlKeys(url: string): string[] {
+  try {
+    const { pathname, search } = new URL(url)
+    return `${pathname}${search}`
+      .split(/[/?&=]/)
+      .filter(part => part.length >= MIN_API_KEY_LENGTH)
+  } catch (error: unknown) {
+    // Not a valid URL, so no request went to it:
+    return []
+  }
+}
+
+/**
+ * A URL as given, plus the normalized form that platform fetches quote when
+ * it differs, such as `https://host/?key=1` for `https://host?key=1`.
+ */
+function getUrlSpellings(url: string): string[] {
+  try {
+    const { href } = new URL(url)
+    // The given form already matches inside a longer one:
+    return href.startsWith(url) ? [url] : [url, href]
+  } catch (error: unknown) {
+    // Not a valid URL, so it has no other form:
+    return [url]
+  }
 }
 
 export function safeErrorMessage(e?: Error): string {

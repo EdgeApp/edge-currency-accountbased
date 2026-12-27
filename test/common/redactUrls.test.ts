@@ -1,5 +1,5 @@
 import { assert } from 'chai'
-import { EdgeIo } from 'edge-core-js/types'
+import { EdgeFetchOptions, EdgeIo } from 'edge-core-js/types'
 import { describe, it } from 'mocha'
 
 import { makeEngineFetch, redactUrls } from '../../src/common/utils'
@@ -61,6 +61,45 @@ describe('redactUrls', function () {
     assert.strictEqual(out.message, 'failed: rpc.test')
   })
 
+  it('finds a URL the platform normalized', function () {
+    // iOS adds the missing path slash before it quotes the URL:
+    const url = `https://rpc.test?api-key=${SECRET}`
+    const error = new Error(`failed: https://rpc.test/?api-key=${SECRET}`)
+
+    const out = redactUrls(error, [url]) as Error
+
+    assert.strictEqual(out.message, 'failed: rpc.test')
+    assertNoSecret(out)
+  })
+
+  it('hides a key quoted without its server', function () {
+    const queryUrl = `https://rpc.test?api-key=${SECRET}`
+    const error = new Error(
+      `Cannot POST /v2/${SECRET}, GET /?api-key=${SECRET}, bad key ${SECRET}`
+    )
+
+    const out = redactUrls(error, [KEYED_URL, queryUrl]) as Error
+
+    assert.strictEqual(
+      out.message,
+      'Cannot POST /v2/***, GET /?api-key=***, bad key ***'
+    )
+    assertNoSecret(out)
+  })
+
+  it('keeps the path of a longer URL that a server URL starts', function () {
+    const error = new Error('failed: https://rpc.test/status')
+
+    const out = redactUrls(error, ['https://rpc.test']) as Error
+
+    assert.strictEqual(out.message, 'failed: rpc.test/status')
+  })
+
+  it('accepts a server that is not a valid URL', function () {
+    const out = redactUrls(new Error('failed: not a url'), ['not a url'])
+    assert.instanceOf(out, Error)
+  })
+
   it('returns an error that quotes no server as is', function () {
     const error = new RateLimitError('Rate limit exceeded for rpc.test')
     assert.strictEqual(redactUrls(error, [KEYED_URL]), error)
@@ -90,6 +129,20 @@ describe('makeEngineFetch', function () {
     assert.instanceOf(error, Error)
     assert.strictEqual(error.message, 'Native fetch: rpc.test')
     assertNoSecret(error)
+  })
+
+  it('bypasses CORS in the mode it was made with', async function () {
+    const modes: unknown[] = []
+    const io = {
+      fetch: async (_url: string, init: EdgeFetchOptions) => {
+        modes.push(init.corsBypass)
+      }
+    } as unknown as EdgeIo
+
+    await makeEngineFetch(io)(KEYED_URL)
+    await makeEngineFetch(io, undefined, 'always')(KEYED_URL)
+
+    assert.deepEqual(modes, ['auto', 'always'])
   })
 })
 

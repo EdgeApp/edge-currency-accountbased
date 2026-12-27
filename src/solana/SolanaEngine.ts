@@ -54,7 +54,13 @@ import {
 } from '../common/promiseUtils'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import { MakeTxParams } from '../common/types'
-import { cache, cleanTxLogs, getOtherParams, snooze } from '../common/utils'
+import {
+  cache,
+  cleanTxLogs,
+  getOtherParams,
+  makeEngineFetch,
+  snooze
+} from '../common/utils'
 import { SolanaTools } from './SolanaTools'
 import {
   AccountBalance,
@@ -144,8 +150,7 @@ export class SolanaEngine extends CurrencyEngine<
     super(env, tools, walletInfo, opts, makeTokenSyncTracker)
     this.lightMode = opts.lightMode ?? false
     this.networkInfo = env.networkInfo
-    this.fetch = async (uri, opts) =>
-      await env.io.fetch(uri, { ...opts, corsBypass: 'always' })
+    this.fetch = makeEngineFetch(env.io, undefined, 'always')
     this.feePerSignature = '5000'
     this.getPriorityFee = cache(this.queryFee.bind(this), 30000)
     // Only seeds unsigned transactions. signTx fetches a fresh blockhash,

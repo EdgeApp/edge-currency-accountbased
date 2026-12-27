@@ -4,6 +4,7 @@
 
 - added: Set `EdgeCurrencyInfo.hasTokenDetection` on chains that detect received tokens automatically
 - changed: (Zcash) Stop offering a Sapling receive address, since NU8 (ZIP 219) closes the Sapling pool to deposits from other pools
+- fixed: (Solana) Keep API keys in RPC URLs out of network error messages
 
 ## 4.110.0 (2026-12-15)
 

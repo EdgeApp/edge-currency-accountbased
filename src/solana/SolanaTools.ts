@@ -33,7 +33,12 @@ import { PluginEnvironment } from '../common/innerPlugin'
 import { asyncWaterfall } from '../common/promiseUtils'
 import { validateToken } from '../common/tokenHelpers'
 import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
-import { getLegacyDenomination, mergeDeeply } from '../common/utils'
+import {
+  getLegacyDenomination,
+  makeEngineFetch,
+  mergeDeeply,
+  redactText
+} from '../common/utils'
 import {
   asSafeSolanaWalletInfo,
   asSolanaInitOptions,
@@ -261,23 +266,17 @@ export class SolanaTools implements EdgeCurrencyTools {
   }
 
   makeConnections(rpcUrls: string[]): Connection[] {
-    const engineFetchBypassed: EdgeFetchFunction = async (uri, opts) =>
-      await this.io.fetch(uri, {
-        ...opts,
-        corsBypass: 'always'
-      })
-    const connectionConfig: ConnectionConfig = {
-      commitment: this.networkInfo.commitment,
-      fetch: engineFetchBypassed as FetchFn
-    }
+    const engineFetchBypassed = makeEngineFetch(this.io, undefined, 'always')
 
     const out: Connection[] = []
     for (const url of rpcUrls) {
       try {
-        const connection = new Connection(
-          this.rpcWithApiKey(url),
-          connectionConfig
-        )
+        const keyedUrl = this.rpcWithApiKey(url)
+        const connectionConfig: ConnectionConfig = {
+          commitment: this.networkInfo.commitment,
+          fetch: redactReplies(engineFetchBypassed, keyedUrl) as FetchFn
+        }
+        const connection = new Connection(keyedUrl, connectionConfig)
         out.push(connection)
       } catch (e) {
         this.log.warn('Error creating connection', e)
@@ -450,3 +449,25 @@ export async function updateInfoPayload(
 }
 
 export { makeCurrencyEngine } from './SolanaEngine'
+
+/**
+ * Hides a node's API key in the text of its replies, since web3.js quotes a
+ * failed reply in the error it throws and the reply can quote the keyed URL.
+ */
+function redactReplies(
+  fetch: EdgeFetchFunction,
+  keyedUrl: string
+): EdgeFetchFunction {
+  return async (uri, options) => {
+    const response = await fetch(uri, options)
+    return new Proxy(response, {
+      get(target, key) {
+        if (key === 'text') {
+          return async () => redactText(await target.text(), [keyedUrl])
+        }
+        const value = Reflect.get(target, key, target)
+        return typeof value === 'function' ? value.bind(target) : value
+      }
+    })
+  }
+}
