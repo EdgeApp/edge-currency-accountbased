@@ -36,6 +36,7 @@ import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { getRandomDelayMs } from '../common/network'
 import { asyncWaterfall } from '../common/promiseUtils'
+import { makeEngineRefresh } from '../common/refresh'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import {
   asSafeCommonWalletInfo,
@@ -75,6 +76,10 @@ export class TonEngine extends CurrencyEngine<
 
   wallet: WalletContractV5R1
   archiveTransactions: boolean
+
+  readonly refresh = makeEngineRefresh(this, async () => {
+    await this.queryBalance()
+  })
 
   constructor(
     env: PluginEnvironment<TonNetworkInfo>,

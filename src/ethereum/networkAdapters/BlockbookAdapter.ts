@@ -1,4 +1,4 @@
-import { EdgeTransaction } from 'edge-core-js/types'
+import { EdgeTokenId, EdgeTransaction } from 'edge-core-js/types'
 
 import { BroadcastResults, EthereumNetworkUpdate } from '../EthereumNetwork'
 import {
@@ -62,15 +62,22 @@ export class BlockbookAdapter extends NetworkAdapter<BlockbookAdapterConfig> {
     }, 'Broadcast failed:')
   }
 
-  fetchNonce = async (): Promise<EthereumNetworkUpdate> => {
-    return await this.checkAddressBlockbook()
+  fetchNonce = async (
+    rateLimitRetries?: number
+  ): Promise<EthereumNetworkUpdate> => {
+    return await this.checkAddressBlockbook(rateLimitRetries)
   }
 
-  fetchTokenBalance = async (): Promise<EthereumNetworkUpdate> => {
-    return await this.checkAddressBlockbook()
+  fetchTokenBalance = async (
+    _tokenId: EdgeTokenId,
+    rateLimitRetries?: number
+  ): Promise<EthereumNetworkUpdate> => {
+    return await this.checkAddressBlockbook(rateLimitRetries)
   }
 
-  private async checkAddressBlockbook(): Promise<EthereumNetworkUpdate> {
+  private async checkAddressBlockbook(
+    rateLimitRetries?: number
+  ): Promise<EthereumNetworkUpdate> {
     const address = this.ethEngine.walletLocalData.publicKey.toLowerCase()
     const out: EthereumNetworkUpdate = {
       newNonce: '0',
@@ -83,7 +90,8 @@ export class BlockbookAdapter extends NetworkAdapter<BlockbookAdapterConfig> {
       async server => {
         const result = await this.fetchGetBlockbook(server, query)
         return { server, result }
-      }
+      },
+      rateLimitRetries
     )
 
     let addressInfo: BlockbookAddress

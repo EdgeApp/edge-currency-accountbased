@@ -25,6 +25,7 @@ import {
 import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { getRandomDelayMs } from '../common/network'
+import { makeEngineRefresh } from '../common/refresh'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import { FilecoinTools } from './FilecoinTools'
 import {
@@ -73,6 +74,10 @@ export class FilecoinEngine extends CurrencyEngine<
       GasPremium: string
     }
   }
+
+  readonly refresh = makeEngineRefresh(this, async () => {
+    await this.checkBalance()
+  })
 
   constructor(
     env: PluginEnvironment<FilecoinNetworkInfo>,

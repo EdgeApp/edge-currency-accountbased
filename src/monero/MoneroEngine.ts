@@ -753,20 +753,12 @@ export class MoneroEngine extends CurrencyEngine<
    * mirroring the key there is what lets the GUI show keys for sends made
    * while the send path reported none. The mirror persists with the stored
    * list, so after the first save this pass finds nothing left to do.
+   *
+   * The caller must await `loadTransactions` first. This runs only once, so
+   * a pass over a list that is still loading would skip every key.
    */
   private mirrorStoredTxSecrets(): void {
     if (this.txSecretsMirrored) return
-
-    // loadTransactions marks itself loaded at the START of its disk reads, so
-    // a caller racing the first load can arrive here with a still-empty list
-    // even though the store has transactions. Latching the session flag on
-    // that walk would skip the real copy until the next launch, so leave the
-    // flag unset and let the caller that ran after the load finish the job.
-    // The load fills the list in one assignment, so empty-while-racing is the
-    // only shape this needs to guard:
-    const storedCount = this.walletLocalData.numTransactions[''] ?? 0
-    const loadedCount = this.transactionList['']?.length ?? 0
-    if (loadedCount === 0 && storedCount > 0) return
 
     this.txSecretsMirrored = true
 

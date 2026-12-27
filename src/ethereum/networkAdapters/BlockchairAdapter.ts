@@ -46,13 +46,18 @@ export class BlockchairAdapter extends NetworkAdapter<BlockchairAdapterConfig> {
   }
 
   fetchTokenBalance = async (
-    _currencyCode: string
+    _tokenId: EdgeTokenId,
+    rateLimitRetries?: number
   ): Promise<EthereumNetworkUpdate> => {
     let cleanedResponseObj: CheckTokenBalBlockchair
     const address = this.ethEngine.walletLocalData.publicKey
     const path = `/${this.ethEngine.currencyInfo.pluginId}/dashboards/address/${address}?erc_20=true`
     try {
-      const jsonObj = await this.fetchGetBlockchair(path, false)
+      const jsonObj = await this.fetchGetBlockchair(
+        path,
+        false,
+        rateLimitRetries
+      )
       cleanedResponseObj = asCheckTokenBalBlockchair(jsonObj)
     } catch (e: any) {
       this.logError('checkTokenBalBlockchair', e)
@@ -82,7 +87,8 @@ export class BlockchairAdapter extends NetworkAdapter<BlockchairAdapterConfig> {
   // TODO: Clean return type
   private async fetchGetBlockchair(
     path: string,
-    includeKey: boolean = false
+    includeKey: boolean = false,
+    rateLimitRetries?: number
   ): Promise<any> {
     const { blockchairApiKey } = this.ethEngine.initOptions
 
@@ -96,6 +102,6 @@ export class BlockchairAdapter extends NetworkAdapter<BlockchairAdapterConfig> {
         this.throwError(response, 'fetchGetBlockchair', url, resBody)
       }
       return await response.json()
-    })
+    }, rateLimitRetries)
   }
 }

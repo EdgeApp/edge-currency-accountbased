@@ -56,6 +56,7 @@ import { validatePayment } from 'xrpl/dist/npm/models/transactions/payment'
 import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { getRandomDelayMs } from '../common/network'
+import { makeEngineRefresh } from '../common/refresh'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import { MakeTxParams } from '../common/types'
 import { utf8 } from '../common/utf8'
@@ -115,6 +116,10 @@ export class XrpEngine extends CurrencyEngine<
   networkInfo: XrpNetworkInfo
   nonce: number
   otherMethods: RippleOtherMethods
+
+  readonly refresh = makeEngineRefresh(this, async () => {
+    await this.checkAccountInnerLoop()
+  })
 
   constructor(
     env: PluginEnvironment<XrpNetworkInfo>,

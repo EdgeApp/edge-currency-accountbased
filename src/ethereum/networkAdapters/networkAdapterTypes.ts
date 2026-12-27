@@ -74,7 +74,8 @@ export abstract class NetworkAdapter<
    * a `RateLimitError` before giving up (1s, 2s, 4s, ... between attempts).
    * Unbounded by default; an adapter whose failure the engine can absorb
    * (a secondary source like `BlockscoutAdapter`) sets a small number so a
-   * throttled provider does not hold a sync open.
+   * throttled provider does not hold a sync open. A caller can pass
+   * `serialServers` its own count, as a refresh does.
    */
   protected rateLimitRetries: number = Infinity
 
@@ -112,7 +113,9 @@ export abstract class NetworkAdapter<
     | ((...args: any[]) => Promise<EthereumNetworkUpdate>)
     | null
 
-  abstract fetchTokenBalances: (() => Promise<EthereumNetworkUpdate>) | null
+  abstract fetchTokenBalances:
+    | ((rateLimitRetries?: number) => Promise<EthereumNetworkUpdate>)
+    | null
 
   abstract fetchTxs: ((...args: any[]) => Promise<EthereumNetworkUpdate>) | null
 
@@ -121,13 +124,15 @@ export abstract class NetworkAdapter<
   abstract multicastRpc:
     | ((
         method: string,
-        params: any[]
+        params: any[],
+        rateLimitRetries?: number
       ) => Promise<{ result: any; server: string }>)
     | null
 
   abstract batchMulticastRpc:
     | ((
-        requests: Array<{ method: string; params: any[] }>
+        requests: Array<{ method: string; params: any[] }>,
+        rateLimitRetries?: number
       ) => Promise<{ result: any; server: string }>)
     | null
 
@@ -178,7 +183,8 @@ export abstract class NetworkAdapter<
   }
 
   protected async serialServers<T>(
-    fn: (server: string) => Promise<T>
+    fn: (server: string) => Promise<T>,
+    rateLimitRetries: number = this.rateLimitRetries
   ): Promise<T> {
     const callServers = async (): Promise<T> => {
       if (!('servers' in this.config))
@@ -199,7 +205,7 @@ export abstract class NetworkAdapter<
           async () => await callServers(),
           1000,
           2,
-          this.rateLimitRetries
+          rateLimitRetries
         )
       }
       throw error
@@ -302,6 +308,17 @@ export function findBroadcastRejections(error: unknown): BroadcastRejection[] {
     out.push(...findBroadcastRejections(inner))
   }
   return out
+}
+
+/**
+ * Whether at least one node refused the broadcast because it has the
+ * transaction already, whatever the other servers answered. The words are
+ * those of Geth, Nethermind, Besu and Parity.
+ */
+export function isAlreadyBroadcast(error: unknown): boolean {
+  return findBroadcastRejections(error).some(({ message }) =>
+    /already ?known|\bknown transaction|already imported/i.test(message)
+  )
 }
 
 /**

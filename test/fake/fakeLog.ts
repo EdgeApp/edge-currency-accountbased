@@ -8,19 +8,24 @@ export const fakeLog: EdgeLog = Object.assign(() => undefined, {
 })
 
 /**
- * An EdgeLog that keeps every warning and error, so tests can assert the
+ * An EdgeLog that keeps every line, so tests can assert the
  * exact lines an engine writes for support logs.
  */
 export function makeRecordingLog(): {
   log: EdgeLog
+  infos: string[]
   warnings: string[]
   errors: string[]
 } {
+  const infos: string[] = []
   const warnings: string[] = []
   const errors: string[] = []
   const join = (args: unknown[]): string =>
     args.map(arg => String(arg)).join(' ')
-  const log: EdgeLog = Object.assign(() => undefined, {
+  const info = (...args: unknown[]): void => {
+    infos.push(join(args))
+  }
+  const log: EdgeLog = Object.assign(info, {
     warn(...args: unknown[]) {
       warnings.push(join(args))
     },
@@ -30,5 +35,5 @@ export function makeRecordingLog(): {
     crash() {},
     breadcrumb() {}
   })
-  return { log, warnings, errors }
+  return { log, infos, warnings, errors }
 }

@@ -1,12 +1,15 @@
 import { assert } from 'chai'
+import { asArray, asNumber, asObject, asString } from 'cleaners'
 import { EdgeTransaction } from 'edge-core-js'
 import { describe, it } from 'mocha'
 
+import type { EthereumEngine } from '../../../src/ethereum/EthereumEngine'
 import {
   builtinTokens,
   currencyInfo
 } from '../../../src/ethereum/info/robinhoodInfo'
 import {
+  AlchemyAdapter,
   AlchemyAssetTransfer,
   AlchemyTxDetails,
   makeFailedSend,
@@ -57,6 +60,77 @@ const makeTransfer = (
   rawContract: { value: '0x38d7ea4c68000', address: null },
   metadata: { blockTimestamp: '2026-08-13T10:10:41.000Z' },
   ...overrides
+})
+
+const asRpcRequests = asArray(asObject({ id: asNumber, method: asString }))
+
+/** An adapter whose one server answers each method with a fixed result. */
+const makeAdapter = (results: {
+  [method: string]: unknown
+}): AlchemyAdapter => {
+  const engine = {
+    allTokensMap: builtinTokens,
+    currencyInfo,
+    error: () => undefined,
+    initOptions: {},
+    networkInfo: {},
+    transactionList: {},
+    walletId,
+    walletLocalData: { publicKey: ourAddress },
+    warn: () => undefined,
+    async engineFetch(_uri: string, opts: { body: string }) {
+      const replies = asRpcRequests(JSON.parse(opts.body)).map(
+        ({ id, method }) => ({ id, jsonrpc: '2.0', result: results[method] })
+      )
+      return { ok: true, json: async () => replies }
+    }
+  } as unknown as EthereumEngine
+  return new AlchemyAdapter(engine, {
+    type: 'alchemy',
+    servers: ['https://alchemy.example.com']
+  })
+}
+
+describe('AlchemyAdapter fetchTxs', function () {
+  it("reads an OP-stack chain's L1 fee from the receipt", async function () {
+    const hash =
+      '0x6666666666666666666666666666666666666666666666666666666666666666'
+    const transfer = makeTransfer({
+      hash,
+      from: ourAddress.toLowerCase(),
+      to: otherAddress,
+      rawContract: { value: '0x64', address: null }
+    })
+    const adapter = makeAdapter({
+      alchemy_getAssetTransfers: { transfers: [transfer] },
+      eth_getTransactionByHash: {
+        from: ourAddress.toLowerCase(),
+        to: otherAddress,
+        nonce: '0x2',
+        gas: '0x5208',
+        gasPrice: '0x989680'
+      },
+      eth_getTransactionReceipt: {
+        blockNumber: '0x21ac236',
+        effectiveGasPrice: '0x989680',
+        gasUsed: '0x5208',
+        l1Fee: '0x7',
+        status: '0x1'
+      }
+    })
+
+    const update = await adapter.fetchTxs?.({
+      startBlock: 0,
+      startDate: 0,
+      tokenId: null
+    })
+
+    const { edgeTransactions = [] } = update?.tokenTxs?.get(null) ?? {}
+    assert.deepEqual(
+      edgeTransactions.map(({ networkFee, txid }) => ({ networkFee, txid })),
+      [{ networkFee: '210000000007', txid: hash }]
+    )
+  })
 })
 
 describe('AlchemyAdapter transfer processing', function () {
@@ -239,6 +313,30 @@ describe('AlchemyAdapter transfer processing', function () {
     assert.equal(tx.isSend, true)
   })
 
+  it("adds an OP-stack chain's L1 fee to the fee of a spend", function () {
+    const hash =
+      '0x5555555555555555555555555555555555555555555555555555555555555555'
+    const transfer = makeTransfer({
+      hash,
+      from: ourAddress.toLowerCase(),
+      to: otherAddress,
+      rawContract: { value: '0x64', address: null }
+    })
+    const txDetails = new Map([[hash, { ...spendDetails, l1Fee: '7' }]])
+
+    const [native] = processAlchemyTransfers(
+      nativeContext,
+      [transfer],
+      txDetails
+    )
+    assert.equal(native.networkFee, '210000000007')
+    assert.equal(native.nativeAmount, '-210000000107')
+
+    const [token] = processAlchemyTransfers(usdcContext, [transfer], txDetails)
+    assert.equal(token.parentNetworkFee, '210000000007')
+    assert.equal(token.nativeAmount, '-100')
+  })
+
   it('leaves the fee off a token pull the wallet did not sign', function () {
     const hash =
       '0x1111111111111111111111111111111111111111111111111111111111111111'
@@ -296,7 +394,6 @@ describe('AlchemyAdapter transfer processing', function () {
     const failed = makeFailedSend(pending, {
       ...spendDetails,
       blockHeight: 53700000,
-      succeeded: false,
       gasUsed: '23000'
     })
     assert.equal(failed.confirmations, 'failed')
@@ -307,7 +404,7 @@ describe('AlchemyAdapter transfer processing', function () {
     assert.equal(failed.otherParams?.nonceUsed, '3')
     const failedToken = makeFailedSend(
       { ...pending, tokenId: usdcTokenId, currencyCode: 'USDC' },
-      { ...spendDetails, blockHeight: 53700001, succeeded: false }
+      { ...spendDetails, blockHeight: 53700001 }
     )
     assert.equal(failedToken.nativeAmount, '0')
     assert.equal(failedToken.parentNetworkFee, spendFee)

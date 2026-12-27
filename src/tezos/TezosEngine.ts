@@ -23,6 +23,7 @@ import {
   asyncWaterfall,
   promiseAny
 } from '../common/promiseUtils'
+import { makeEngineRefresh } from '../common/refresh'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import {
   cleanTxLogs,
@@ -62,6 +63,10 @@ export class TezosEngine extends CurrencyEngine<
   engineFetch: EdgeFetchFunction
   otherData!: TezosWalletOtherData
   walletInfo: SafeTezosWalletInfo
+
+  readonly refresh = makeEngineRefresh(this, async () => {
+    await this.checkAccountInnerLoop()
+  })
 
   constructor(
     env: PluginEnvironment<TezosNetworkInfo>,

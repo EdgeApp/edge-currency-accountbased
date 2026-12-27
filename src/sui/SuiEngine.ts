@@ -21,6 +21,7 @@ import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { getRandomDelayMs } from '../common/network'
 import { formatAggregateError } from '../common/promiseUtils'
+import { makeEngineRefresh } from '../common/refresh'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import { asMaybeContractLocation } from '../common/tokenHelpers'
 import {
@@ -84,6 +85,10 @@ export class SuiEngine extends CurrencyEngine<
    * cursor, and `killEngine` drains this before a resync clears it.
    */
   private readonly queryTxMutex = makeMutex()
+
+  readonly refresh = makeEngineRefresh(this, async () => {
+    await this.queryBalance()
+  })
 
   constructor(
     env: PluginEnvironment<SuiNetworkInfo>,

@@ -9,6 +9,7 @@ import { describe, it } from 'mocha'
 import type { TransactionInfo, TransactionsPage } from 'react-native-monero'
 
 import { PluginEnvironment } from '../../src/common/innerPlugin'
+import { TRANSACTION_STORE_FILE } from '../../src/common/types'
 import {
   DROPPED_TX_GRACE_MS,
   MoneroEngine
@@ -486,5 +487,32 @@ describe('MoneroEngine pending transactions', function () {
     await queryTransactions()
 
     assert.equal(events.length, 0)
+  })
+})
+
+describe('MoneroEngine stored transaction keys', function () {
+  it('reach the caller that asks while the history loads', async function () {
+    const { engine } = await makeEngine({ confirmed: [], pending: [] })
+    const stored: Partial<EdgeTransaction> = {
+      blockHeight: 100,
+      date: 1750000000,
+      nativeAmount: '-1',
+      networkFee: '1',
+      txSecret: 'secret',
+      txid: 'c1'
+    }
+    await engine.walletLocalDisklet.setText(
+      TRANSACTION_STORE_FILE,
+      JSON.stringify({ '': [stored] })
+    )
+
+    const answers = await Promise.all([
+      engine.getTransactions({ tokenId: null }),
+      engine.getTransactions({ tokenId: null })
+    ])
+
+    for (const [transaction] of answers) {
+      assert.equal(transaction.otherParams?.txSecret, 'secret')
+    }
   })
 })

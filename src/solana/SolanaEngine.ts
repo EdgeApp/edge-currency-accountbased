@@ -52,6 +52,7 @@ import {
   promiseAny,
   timeout
 } from '../common/promiseUtils'
+import { makeEngineRefresh } from '../common/refresh'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import { MakeTxParams } from '../common/types'
 import { cache, cleanTxLogs, getOtherParams, snooze } from '../common/utils'
@@ -134,6 +135,10 @@ export class SolanaEngine extends CurrencyEngine<
   getMinimumAddressBalance: () => Promise<string>
   getTokenAccountRent: () => Promise<string>
   usedTokenIdSet: Set<EdgeTokenId> = new Set()
+
+  readonly refresh = makeEngineRefresh(this, async () => {
+    await this.queryBalance()
+  })
 
   constructor(
     env: PluginEnvironment<SolanaNetworkInfo>,

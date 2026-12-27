@@ -21,6 +21,7 @@ import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { getRandomDelayMs } from '../common/network'
 import { formatAggregateError, promiseAny } from '../common/promiseUtils'
+import { makeEngineRefresh } from '../common/refresh'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import { trial } from '../common/trial'
 import { cleanTxLogs, makeEngineFetch } from '../common/utils'
@@ -66,6 +67,10 @@ export class CardanoEngine extends CurrencyEngine<
   seenVouts: Set<string> = new Set()
   // Only unspent:
   utxos: KoiosUtxo[] = []
+
+  readonly refresh = makeEngineRefresh(this, async () => {
+    await this.queryBalance()
+  })
 
   constructor(
     env: PluginEnvironment<CardanoNetworkInfo>,

@@ -29,6 +29,7 @@ import ethWallet from 'ethereumjs-wallet'
 
 import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
+import { makeEngineRefresh, runRefreshChecks } from '../common/refresh'
 import {
   RetryCancelledError,
   retryWithBackoff
@@ -48,11 +49,13 @@ import {
   pickRandomOne,
   removeHexPrefix,
   shuffleArray,
+  snooze,
   toHex,
   uint8ArrayToHex
 } from '../common/utils'
 import {
   NETWORK_FEES_POLL_MILLISECONDS,
+  REFRESH_RATE_LIMIT_RETRIES,
   ROLLUP_FEE_PARAMS,
   WEI_MULTIPLIER
 } from './ethereumConsts'
@@ -104,13 +107,36 @@ import {
   FeeProviders,
   printFees
 } from './fees/feeProviders'
+import { isAlreadyBroadcast } from './networkAdapters/networkAdapterTypes'
 import { RpcAdapter } from './networkAdapters/RpcAdapter'
+import {
+  findPendingSends,
+  findReplacedTxids,
+  getPendingSend,
+  makeDroppedSend,
+  makeMinedSend,
+  makePendingBatches,
+  makeRevertedSend,
+  PendingBatch,
+  PendingSend,
+  readPendingReply
+} from './pendingTxs'
 
 // How long to wait before the next scheduled sync
 const SYNC_NETWORK_INTERVAL = 20000
 const DECOY_ADDRESS_GEN_DELAY_MS = 10000
 // Temporarily disable decoy address functionality
 const DECOY_ADDRESSES_ENABLED = false
+// How long a send must look replaced before its row is dropped
+const REPLACED_RECHECK_MS = 3000
+
+/** Where a pending send sits in the transaction list. */
+interface PendingRow {
+  index: number
+  /** Empty for the native asset, as in the list's keys */
+  tokenId: string
+  tx: EdgeTransaction
+}
 
 export class EthereumEngine extends CurrencyEngine<
   EthereumTools,
@@ -141,6 +167,28 @@ export class EthereumEngine extends CurrencyEngine<
   externalFeeProviders: FeeProviderFunction[]
   optimismRollupParams?: OptimismRollupParams
   private syncNetworkAbortController?: AbortController
+
+  /**
+   * The lowest next nonce that the sends a running refresh has settled allow,
+   * or '0'. A server that lags behind their receipts must not lower
+   * `otherData.nextNonce` below it.
+   */
+  settledNonce = '0'
+  /** More than one when an older refresh runs on past its deadline. */
+  private runningRefreshes = 0
+
+  readonly refresh = makeEngineRefresh(this, async stopped => {
+    ++this.runningRefreshes
+    await runRefreshChecks(this.log, {
+      refreshBalances: async () =>
+        await this.ethNetwork.refreshBalances(stopped),
+      refreshNonce: async () =>
+        await this.ethNetwork.refreshNonce(REFRESH_RATE_LIMIT_RETRIES),
+      checkPendingSends: async () => await this.checkPendingSends(stopped)
+    })
+    // From here on polling decides again, as after a chain reorganization:
+    if (--this.runningRefreshes === 0) this.settledNonce = '0'
+  })
 
   constructor(
     env: PluginEnvironment<EthereumNetworkInfo>,
@@ -1959,6 +2007,199 @@ export class EthereumEngine extends CurrencyEngine<
   // ****************************************************************************
   // Private methods
   // ****************************************************************************
+
+  /**
+   * Takes the lowest value the account's nonce can have now that a send has
+   * settled. Never lowers the nonce, unlike a server's reply.
+   */
+  private raiseNextNonce(nonce: string): void {
+    this.settledNonce = max(this.settledNonce, nonce)
+    if (!gt(nonce, this.otherData.nextNonce)) return
+    this.otherData.nextNonce = nonce
+    this.walletLocalDataDirty = true
+  }
+
+  /**
+   * Asks the server what became of each pending send, and updates its rows.
+   */
+  private async checkPendingSends(stopped: () => boolean): Promise<void> {
+    await this.loadTransactions()
+    const { publicKey } = this.walletLocalData
+    const sends = findPendingSends(this.transactionList, publicKey)
+
+    for (const batch of makePendingBatches(sends, publicKey)) {
+      if (stopped()) return
+      const replaced = await this.checkPendingBatch(batch, {
+        dropReplaced: false,
+        stopped
+      })
+      if (replaced.length === 0) continue
+
+      // A node can count a nonce before it can show the receipt. Only a
+      // second look drops a row:
+      await snooze(REPLACED_RECHECK_MS)
+      if (stopped()) return
+      const [recheck] = makePendingBatches(replaced, publicKey)
+      await this.checkPendingBatch(recheck, {
+        dropReplaced: true,
+        stopped
+      })
+    }
+  }
+
+  /**
+   * Applies the server's answer to one batch of sends, and broadcasts or drops
+   * the ones it has lost. Returns the sends that look replaced, which it drops
+   * only when `dropReplaced` is set.
+   */
+  private async checkPendingBatch(
+    batch: PendingBatch,
+    opts: { dropReplaced: boolean; stopped: () => boolean }
+  ): Promise<PendingSend[]> {
+    const { dropReplaced, stopped } = opts
+    const { result } = await this.ethNetwork.batchMulticastRpc(
+      batch.requests,
+      REFRESH_RATE_LIMIT_RETRIES
+    )
+    const { accountNonce, outcomes } = readPendingReply(batch.sends, result)
+    if (!this.engineOn) return []
+
+    const lost: PendingSend[] = []
+    const replaced: PendingSend[] = []
+    let highestBlockHeight = 0
+    let nextNonce = '0'
+    batch.sends.forEach((send, i) => {
+      const outcome = outcomes[i]
+      switch (outcome.type) {
+        case 'lost':
+          lost.push(send)
+          break
+        case 'waiting':
+          this.markSendSeen(send)
+          break
+        case 'replaced':
+          replaced.push(send)
+          if (dropReplaced && this.updatePendingSend(send, makeDroppedSend)) {
+            nextNonce = max(nextNonce, accountNonce)
+          }
+          break
+        case 'mined':
+        case 'failed': {
+          const { receipt, type } = outcome
+          const makeSettled =
+            type === 'mined' ? makeMinedSend : makeRevertedSend
+          if (this.updatePendingSend(send, tx => makeSettled(tx, receipt))) {
+            nextNonce = max(
+              nextNonce,
+              max(accountNonce, add(send.nonceUsed, '1'))
+            )
+            highestBlockHeight = Math.max(
+              highestBlockHeight,
+              receipt.blockHeight
+            )
+          }
+        }
+      }
+    })
+
+    this.raiseNextNonce(nextNonce)
+    // Core shows a transaction above the wallet's height as still syncing:
+    if (highestBlockHeight > this.walletLocalData.blockHeight) {
+      this.updateBlockHeight(highestBlockHeight)
+    }
+    this.sendTransactionEvents()
+
+    if (lost.length === 0) return replaced
+    const replacedTxids = findReplacedTxids(
+      this.transactionList,
+      this.walletLocalData.publicKey
+    )
+    for (const send of lost) {
+      if (stopped()) break
+      if (this.dropOldSend(send) || replacedTxids.has(send.txid)) continue
+      await this.rebroadcastSend(send)
+    }
+    return replaced
+  }
+
+  /** The send's rows that are still pending, in every token list. */
+  private findPendingRows(send: PendingSend): PendingRow[] {
+    const { publicKey } = this.walletLocalData
+    const rows: PendingRow[] = []
+    for (const tokenId of Object.keys(this.transactionList)) {
+      const index = this.findTransaction(tokenId, send.txid)
+      if (index === -1) continue
+      const tx = this.transactionList[tokenId][index]
+      if (getPendingSend(tx, publicKey) != null) {
+        rows.push({ index, tokenId, tx })
+      }
+    }
+    return rows
+  }
+
+  /** Returns false if the send is no longer pending. */
+  private updatePendingSend(
+    send: PendingSend,
+    update: (tx: EdgeTransaction) => EdgeTransaction
+  ): boolean {
+    const rows = this.findPendingRows(send)
+    for (const { index, tokenId, tx } of rows) {
+      const updated = update(tx)
+      this.updateConfirmations(updated)
+      this.updateTransaction(tokenId, updated, index)
+    }
+    return rows.length > 0
+  }
+
+  /**
+   * Notes that the network has a pending send, so that `updateConfirmations`
+   * counts its day until it drops the send from now. Nothing the user sees
+   * changes, so this reports no transaction.
+   */
+  private markSendSeen(send: PendingSend): void {
+    const lastSeenTime = Math.round(Date.now() / 1000)
+    for (const { index, tokenId, tx } of this.findPendingRows(send)) {
+      this.transactionList[tokenId][index] = {
+        ...tx,
+        otherParams: { ...tx.otherParams, lastSeenTime }
+      }
+      this.transactionListDirty = true
+    }
+  }
+
+  /**
+   * Drops a lost send that was last seen too long ago, in every token list.
+   * `updateConfirmations` does the same, but only on a new block height, and
+   * not for a token the user has disabled. Returns true if it did.
+   */
+  private dropOldSend(send: PendingSend): boolean {
+    const ages = this.findPendingRows(send).map(({ tx }) =>
+      this.isPastDropTime(tx)
+    )
+    // One recent row is enough to show that the network had it:
+    if (!ages.includes(true) || ages.includes(false)) return false
+    this.updatePendingSend(send, makeDroppedSend)
+    this.sendTransactionEvents()
+    return true
+  }
+
+  /**
+   * Broadcasts the saved bytes again. Never rejects. Does nothing for a send
+   * not known to be recent, since the user may have paid another way by now.
+   */
+  private async rebroadcastSend(send: PendingSend): Promise<void> {
+    const rows = this.findPendingRows(send)
+    if (!rows.some(({ tx }) => this.isPastDropTime(tx) === false)) return
+    const row = rows.find(({ tx }) => tx.signedTx !== '')
+    if (row == null) return
+    try {
+      await this.broadcastTx(row.tx)
+    } catch (error: unknown) {
+      this.warn(`rebroadcast failed: ${String(error)}`)
+      if (!isAlreadyBroadcast(error)) return
+    }
+    this.markSendSeen(send)
+  }
 
   /**
    * Finds one decoy address if configured and needed.

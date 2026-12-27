@@ -135,7 +135,8 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
 
   multicastRpc = async (
     method: string,
-    params: any[]
+    params: any[],
+    rateLimitRetries?: number
   ): Promise<{ result: any; server: string }> => {
     const {
       chainParams: { chainId }
@@ -155,11 +156,12 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
         )
       }
       return { server: parse(baseUrl).hostname, result }
-    })
+    }, rateLimitRetries)
   }
 
   batchMulticastRpc = async (
-    requests: Array<{ method: string; params: any[] }>
+    requests: Array<{ method: string; params: any[] }>,
+    rateLimitRetries?: number
   ): Promise<{ result: any[]; server: string }> => {
     return await this.serialServers(async baseUrl => {
       const body = requests.map((req, i) => ({
@@ -210,10 +212,12 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
       }
 
       return { server: parsedUrl.hostname, result: sortedResults }
-    })
+    }, rateLimitRetries)
   }
 
-  fetchNonce = async (): Promise<EthereumNetworkUpdate> => {
+  fetchNonce = async (
+    rateLimitRetries?: number
+  ): Promise<EthereumNetworkUpdate> => {
     const {
       chainParams: { chainId }
     } = this.ethEngine.networkInfo
@@ -239,7 +243,7 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
         )
       }
       return { server: parse(baseUrl).hostname, result }
-    })
+    }, rateLimitRetries)
 
     const cleanRes = asRpcResultString(result)
     if (/0[xX][0-9a-fA-F]+/.test(cleanRes.result)) {
@@ -251,7 +255,8 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
   }
 
   fetchTokenBalance = async (
-    tokenId: EdgeTokenId
+    tokenId: EdgeTokenId,
+    rateLimitRetries?: number
   ): Promise<EthereumNetworkUpdate> => {
     const {
       chainParams: { chainId }
@@ -291,7 +296,7 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
           // Convert to decimal
           result.result = hexToDecimal(result.result)
           return { server: parse(baseUrl).hostname, result }
-        })
+        }, rateLimitRetries)
 
         jsonObj = response.result
         server = response.server
@@ -308,7 +313,8 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
 
           const response = await this.ethEngine.ethNetwork.multicastRpc(
             'eth_call',
-            [params, 'pending']
+            [params, 'pending'],
+            rateLimitRetries
           )
           const result: string = response.result.result
 
@@ -347,7 +353,7 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
   fetchTokenBalances =
     this.config.ethBalCheckerContract == null
       ? null
-      : async (): Promise<EthereumNetworkUpdate> => {
+      : async (rateLimitRetries?: number): Promise<EthereumNetworkUpdate> => {
           const { allTokensMap, networkInfo, walletLocalData } = this.ethEngine
           const { chainParams } = networkInfo
 
@@ -365,8 +371,12 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
           }
 
           const balances = await this.serialServers(async baseUrl => {
+            // ethers retries a 429 itself, and never reports it as a
+            // `RateLimitError`, so the count has to reach its own limit:
             const ethProvider = new ethers.providers.JsonRpcProvider(
-              baseUrl,
+              rateLimitRetries == null
+                ? baseUrl
+                : { url: baseUrl, throttleLimit: rateLimitRetries + 1 },
               chainParams.chainId
             )
 
@@ -384,7 +394,7 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
               throw new Error('checkEthBalChecker balances length mismatch')
             }
             return contractCallRes
-          }).catch((e: unknown) => {
+          }, rateLimitRetries).catch((e: unknown) => {
             // ethers quotes the keyed server URL in its errors:
             throw new Error(
               `All rpc servers failed eth balance checks: ${String(
