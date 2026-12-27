@@ -35,6 +35,7 @@ import {
   EthereumInitOptions,
   EthereumNetworkInfo
 } from './ethereumTypes'
+import { makeRpcProvider } from './evmFetch'
 import { RpcAdapterConfig } from './networkAdapters/RpcAdapter'
 
 /**
@@ -435,10 +436,7 @@ export class EthereumTools implements EdgeCurrencyTools {
 
     const ethProviders: ethers.providers.JsonRpcProvider[] = rpcServers.map(
       rpcServer =>
-        new ethers.providers.JsonRpcProvider(
-          rpcServer,
-          this.networkInfo.chainParams.chainId
-        )
+        makeRpcProvider(rpcServer, this.networkInfo.chainParams.chainId)
     )
     const ERC20_ABI = [
       'function name() view returns (string)',
@@ -528,7 +526,7 @@ export class EthereumTools implements EdgeCurrencyTools {
 
     const ethProviders: ethers.providers.JsonRpcProvider[] = rpcServers.map(
       // This call only works on Ethereum networks, hence chainId of 1
-      rpcServer => new ethers.providers.JsonRpcProvider(rpcServer, 1)
+      rpcServer => makeRpcProvider(rpcServer, 1)
     )
 
     return await multicastEthProviders<

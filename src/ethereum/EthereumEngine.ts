@@ -57,7 +57,7 @@ import {
   WEI_MULTIPLIER
 } from './ethereumConsts'
 import { isKnownRetriableError, RetriableError } from './ethereumErrors'
-import { EthereumNetwork, getFeeRateUsed, RpcMethod } from './EthereumNetwork'
+import { EthereumNetwork, getFeeRateUsed } from './EthereumNetwork'
 import { asEIP712TypedData } from './ethereumSchema'
 import { EthereumTools } from './EthereumTools'
 import {
@@ -92,6 +92,7 @@ import {
   SafeEthWalletInfo,
   TxRpcParams
 } from './ethereumTypes'
+import { makeEvmFetch } from './evmFetch'
 import {
   calcMiningFees,
   calcOptimismRollupFees,
@@ -111,6 +112,19 @@ const SYNC_NETWORK_INTERVAL = 20000
 const DECOY_ADDRESS_GEN_DELAY_MS = 10000
 // Temporarily disable decoy address functionality
 const DECOY_ADDRESSES_ENABLED = false
+// Covers a transfer that creates an account, which nodes price near 207,000
+const NEW_ACCOUNT_FALLBACK_GAS_LIMIT = '300000'
+// For lookups that have a fallback. Throttled servers get two more passes,
+// about a second apart, instead of holding the send until they recover:
+const FALLBACK_RATE_LIMIT_RETRIES = 1
+// What the network charges any transaction, before counting its data
+const INTRINSIC_GAS = '21000'
+
+interface GasLimitEstimate {
+  gasLimit: string
+  /** True when no node answered, so the limit is a worst-case guess */
+  isFallback: boolean
+}
 
 export class EthereumEngine extends CurrencyEngine<
   EthereumTools,
@@ -163,10 +177,12 @@ export class EthereumEngine extends CurrencyEngine<
         blobBaseFeeScalar: '659851'
       }
     }
-    this.engineFetch = makeEngineFetch(env.io, () => {
-      const networkPrivacy = this.currentSettings?.networkPrivacy
-      return networkPrivacy === 'nym' ? { privacy: 'nym' } : {}
-    })
+    this.engineFetch = makeEvmFetch(
+      makeEngineFetch(env.io, () => {
+        const networkPrivacy = this.currentSettings?.networkPrivacy
+        return networkPrivacy === 'nym' ? { privacy: 'nym' } : {}
+      })
+    )
 
     // Update network fees from other providers
     const { infoFeeProvider, externalFeeProviders } = FeeProviders(
@@ -449,19 +465,53 @@ export class EthereumEngine extends CurrencyEngine<
     estimateGasParams: EthereumEstimateGasParams
     miningFees: EthereumMiningFees
     publicAddress: string
-  }): Promise<string> {
-    const { estimateGasParams, miningFees } = context
-    const hasUserMemo = estimateGasParams[0].data != null
+  }): Promise<GasLimitEstimate> {
+    const { contractAddress, estimateGasParams, miningFees } = context
+    const { data, to } = estimateGasParams[0]
+    const hasData = (data ?? '0x') !== '0x'
+    const isPlainSend = contractAddress == null && !hasData
+    const { chargesNewAccountGas = false } = this.networkInfo
+    const canCreateAccount = chargesNewAccountGas && contractAddress == null
 
     let gasLimitReturn = miningFees.gasLimit
+    let isFallback = false
     try {
+      // Never rejects, so it can run beside the code lookup:
+      const balancePromise =
+        canCreateAccount && isPlainSend
+          ? this.recipientHasBalance(to)
+          : Promise.resolve(false)
+
       // Determine if recipient is a normal or contract address
-      const getCodeResult = await this.ethNetwork.multicastRpc('eth_getCode', [
-        estimateGasParams[0].to,
-        'latest'
-      ])
-      // result === '0x' means we are sending to a plain address (no contract)
-      const sendingToContract = getCodeResult.result.result !== '0x'
+      const recipientCode: string | null | undefined = await this.ethNetwork
+        .multicastRpc(
+          'eth_getCode',
+          [to, 'latest'],
+          canCreateAccount ? FALLBACK_RATE_LIMIT_RETRIES : undefined
+        )
+        .then(response => response.result.result)
+        .catch((error: unknown) => {
+          // These sends can still be estimated without knowing the code:
+          if (!canCreateAccount) throw error
+          this.log.warn('Recipient code lookup failed', error)
+          return undefined
+        })
+      // '0x' means we are sending to a plain address (no contract). An unknown
+      // code counts as a contract, except where the estimate settles it:
+      const sendingToContract =
+        recipientCode == null
+          ? !(canCreateAccount && isPlainSend)
+          : recipientCode !== '0x'
+
+      if (canCreateAccount && !sendingToContract) {
+        // A balance and no code prove a plain account exists:
+        const isExistingAccount =
+          recipientCode != null && (await balancePromise)
+        return await this.estimateTransferGasLimit(
+          estimateGasParams,
+          isExistingAccount
+        )
+      }
 
       const tryEstimatingGasLimit = async (
         attempt: number = 0
@@ -473,7 +523,7 @@ export class EthereumEngine extends CurrencyEngine<
           if (
             defaultGasLimit != null &&
             !sendingToContract &&
-            !hasUserMemo &&
+            !hasData &&
             this.optimismRollupParams == null
           ) {
             // Easy case of sending plain mainnet token with no memo/data
@@ -505,15 +555,16 @@ export class EthereumEngine extends CurrencyEngine<
             return await tryEstimatingGasLimit(attempt + 1)
           }
 
-          // If makeSpend received an explicit memo/data field from caller,
+          // If makeSpend received a memo/data field with contents,
           // assume this is a smart contract call that needs accurate gasLimit
           // estimation and fail if we weren't able to get estimates from an
           // RPC node.
-          if (hasUserMemo) {
+          if (hasData) {
             throw new Error(
               'Unable to estimate gas limit. Please try again later'
             )
           }
+          isFallback = true
           // If we know the address is a contract but estimateGas fails use the default token gas limit
           if (defaultGasLimit.tokenTransaction != null)
             gasLimitReturn = defaultGasLimit.tokenTransaction
@@ -536,10 +587,107 @@ export class EthereumEngine extends CurrencyEngine<
 
       // BOB: Use RPC estimate as-is; amount computation will reserve extra.
     } catch (e: any) {
+      isFallback = true
       this.error(`makeSpend Error determining gas limit `, e)
     }
 
-    return gasLimitReturn
+    return { gasLimit: gasLimitReturn, isFallback }
+  }
+
+  /**
+   * Returns the gas limit for a native transfer on a chain where creating the
+   * recipient's account costs extra (EIP-2780). Too low a limit burns the fee
+   * and moves nothing, so a failed lookup never falls back to the base cost.
+   */
+  private async estimateTransferGasLimit(
+    estimateGasParams: EthereumEstimateGasParams,
+    isExistingAccount: boolean
+  ): Promise<GasLimitEstimate> {
+    const regularGasLimit = this.getRegularGasLimit()
+    if (isExistingAccount) {
+      return { gasLimit: regularGasLimit, isFallback: false }
+    }
+
+    let estimate: string
+    try {
+      const response = await this.ethNetwork.multicastRpc(
+        'eth_estimateGas',
+        estimateGasParams,
+        FALLBACK_RATE_LIMIT_RETRIES
+      )
+      estimate = hexToDecimal(asRpcResultString(response.result).result)
+    } catch (error: unknown) {
+      // Nodes also refuse an amount above the balance, which the caller checks:
+      this.log('Transfer gas estimate failed', error)
+      return { gasLimit: NEW_ACCOUNT_FALLBACK_GAS_LIMIT, isFallback: true }
+    }
+
+    if (lte(estimate, regularGasLimit)) {
+      return { gasLimit: regularGasLimit, isFallback: false }
+    }
+
+    // Nodes disagree by a few thousand gas on account creation. Rounding up to
+    // the next 10,000 gives a max quote and its transaction the same limit:
+    return {
+      gasLimit: mul(div(add(estimate, '9999'), '10000'), '10000'),
+      isFallback: false
+    }
+  }
+
+  /**
+   * True when the address is known to hold the native asset. A failed lookup
+   * counts as no balance.
+   */
+  private async recipientHasBalance(address: string): Promise<boolean> {
+    try {
+      const balance = await this.fetchRpcBalance(
+        address,
+        FALLBACK_RATE_LIMIT_RETRIES
+      )
+      return gt(balance, '0')
+    } catch (error: unknown) {
+      this.log.warn('Recipient balance lookup failed', error)
+      return false
+    }
+  }
+
+  /** Asks the network for an address's native balance, as a decimal string */
+  private async fetchRpcBalance(
+    address: string,
+    rateLimitRetries?: number
+  ): Promise<string> {
+    const response = await this.ethNetwork.multicastRpc(
+      'eth_getBalance',
+      [address, 'latest'],
+      rateLimitRetries
+    )
+    return hexToDecimal(asRpcResultString(response.result).result)
+  }
+
+  /**
+   * Picks the error for a balance that is `shortfall` too low. A fallback limit
+   * is a worst case. When its extra gas alone causes the shortfall, the missing
+   * estimate is the problem and more funds may not be needed.
+   */
+  private makeShortfallError(opts: {
+    shortfall: string
+    gasLimit: string
+    gasPrice: string
+    isFallback: boolean
+    insufficientFundsError: InsufficientFundsError
+  }): Error {
+    const { shortfall, gasLimit, gasPrice, isFallback } = opts
+    const extraGas = sub(gasLimit, this.getRegularGasLimit())
+    return isFallback && lte(shortfall, mul(gasPrice, extraGas))
+      ? new Error('Unable to estimate gas limit. Please try again later')
+      : opts.insufficientFundsError
+  }
+
+  private getRegularGasLimit(): string {
+    return (
+      this.networkInfo.networkFees.default.gasLimit?.regularTransaction ??
+      '21000'
+    )
   }
 
   setOtherData(raw: any): void {
@@ -953,9 +1101,14 @@ export class EthereumEngine extends CurrencyEngine<
     }
 
     // Sync the network with exponential backoff retry logic
+    const { generation } = this.ethNetwork
     try {
       const retryResult = await retryWithBackoff(
         async () => {
+          // Give up once the engine stops:
+          if (generation !== this.ethNetwork.generation) {
+            throw new RetryCancelledError()
+          }
           await this.ethNetwork.acquireUpdates()
 
           // Check if we've caught up to the expected block height
@@ -1013,14 +1166,10 @@ export class EthereumEngine extends CurrencyEngine<
       tokenId == null
     ) {
       try {
-        const resp = await this.ethNetwork.multicastRpc(
-          'eth_getBalance' as any,
-          [this.walletLocalData.publicKey, 'latest']
-        )
-        const rpcBalHex = asRpcResultString(resp.result).result
-        const rpcBalance = hexToDecimal(rpcBalHex)
         // Use node-reported balance to align max-spend with broadcast precheck
-        balanceForMax = rpcBalance
+        balanceForMax = await this.fetchRpcBalance(
+          this.walletLocalData.publicKey
+        )
       } catch (e) {
         this.log.warn('getMaxSpendable rpc balance fetch failed', e)
       }
@@ -1068,14 +1217,20 @@ export class EthereumEngine extends CurrencyEngine<
 
       // If our results require a call to the RPC server to estimate the gas limit, then we
       // need to do that now:
+      let isFallbackGasLimit = false
       if (miningFees.useEstimatedGasLimit) {
         // Determine the preliminary fee amount and subtract that from the balance
         // in order to avoid an insufficient funds error response from the RPC call.
         const preliminaryFee = mul(miningFees.gasPrice, miningFees.gasLimit)
         const preliminaryAmount = sub(balanceForMax, preliminaryFee)
+        // The estimate can only raise this fee, and no node can estimate a
+        // transfer of nothing or less:
+        if (lte(preliminaryAmount, '0')) {
+          throw new InsufficientFundsError({ tokenId })
+        }
 
         // Estimate the gas limit:
-        const estimatedGasLimit = await this.estimateGasLimit({
+        const estimate = await this.estimateGasLimit({
           contractAddress,
           estimateGasParams: [
             {
@@ -1093,7 +1248,8 @@ export class EthereumEngine extends CurrencyEngine<
 
         // Update the gasLimit field in our miningFees object to use the
         // largest determined limit:
-        miningFees.gasLimit = max(estimatedGasLimit, miningFees.gasLimit)
+        miningFees.gasLimit = max(estimate.gasLimit, miningFees.gasLimit)
+        isFallbackGasLimit = estimate.isFallback
       }
 
       // Calculate the primary network fee:
@@ -1103,7 +1259,9 @@ export class EthereumEngine extends CurrencyEngine<
       let rollupFee = '0'
       if (this.optimismRollupParams != null) {
         // Refresh OP Stack oracle params to reduce drift before computing L1 fee
-        await this.updateOptimismRollupParams().catch(() => {})
+        await this.updateOptimismRollupParams().catch((error: unknown) => {
+          this.log.warn('Rollup fee parameters are out of date', error)
+        })
         // We'll use this as our baseline case for the maximum spendable amount
         // when calculating the rollup fees:
         const maxSpendableBeforeRollupFee = sub(
@@ -1194,7 +1352,13 @@ export class EthereumEngine extends CurrencyEngine<
       }
 
       if (lte(maxSpendable, '0')) {
-        throw new InsufficientFundsError({ tokenId })
+        throw this.makeShortfallError({
+          shortfall: mul(maxSpendable, '-1'),
+          gasLimit: miningFees.gasLimit,
+          gasPrice: miningFees.gasPrice,
+          isFallback: isFallbackGasLimit,
+          insufficientFundsError: new InsufficientFundsError({ tokenId })
+        })
       }
 
       return maxSpendable
@@ -1306,10 +1470,14 @@ export class EthereumEngine extends CurrencyEngine<
     }
 
     const edgeToken = tokenId != null ? this.builtinTokens[tokenId] : null
-    const useCachedFees =
+    // Read once, since another call can replace or clear the cache while this
+    // one waits on the network:
+    const cachedMax =
       this.optimismRollupParams != null &&
       tokenId == null &&
       this.lastMaxSpendable?.nativeAmount === nativeAmount
+        ? this.lastMaxSpendable
+        : undefined
     const networkBaseFeeWeiHex = await this.ethNetwork.getBaseFeePerGas()
     const currentBaseFeeWei =
       networkBaseFeeWeiHex != null
@@ -1317,12 +1485,12 @@ export class EthereumEngine extends CurrencyEngine<
         : undefined
     const miningFees = calcMiningFees(
       this.networkInfo,
-      useCachedFees
+      cachedMax != null
         ? {
             ...edgeSpendInfo,
             networkFeeOption: 'custom',
             customNetworkFee: {
-              gasLimit: this.lastMaxSpendable?.gasLimit
+              gasLimit: cachedMax.gasLimit
             }
           }
         : edgeSpendInfo,
@@ -1334,8 +1502,8 @@ export class EthereumEngine extends CurrencyEngine<
       miningFees.useEstimatedGasLimit = true
 
     // Lock gas price to the cached value when available
-    if (useCachedFees && this.lastMaxSpendable != null) {
-      miningFees.gasPrice = this.lastMaxSpendable.gasPrice
+    if (cachedMax != null) {
+      miningFees.gasPrice = cachedMax.gasPrice
     }
 
     // Translate legacy transaction types to EIP-1559 transaction type
@@ -1399,8 +1567,10 @@ export class EthereumEngine extends CurrencyEngine<
       }
     }
 
+    let isFallbackGasLimit = false
+    let isGasLimitTooLow = false
     if (miningFees.useEstimatedGasLimit) {
-      otherParams.gas = await this.estimateGasLimit({
+      const estimate = await this.estimateGasLimit({
         contractAddress,
         estimateGasParams: [
           {
@@ -1415,10 +1585,18 @@ export class EthereumEngine extends CurrencyEngine<
         miningFees,
         publicAddress
       })
+      otherParams.gas = estimate.gasLimit
+      isFallbackGasLimit = estimate.isFallback
       // Ensure we never drop below cached gasLimit if present
-      if (useCachedFees && this.lastMaxSpendable?.gasLimit != null) {
-        otherParams.gas = max(otherParams.gas, this.lastMaxSpendable.gasLimit)
+      if (cachedMax != null) {
+        otherParams.gas = max(otherParams.gas, cachedMax.gasLimit)
       }
+      // Data always costs more than the intrinsic gas, so nodes would refuse
+      // this transaction at broadcast:
+      isGasLimitTooLow =
+        estimate.isFallback &&
+        (data ?? '0x') !== '0x' &&
+        lte(otherParams.gas, INTRINSIC_GAS)
     }
 
     const nativeBalance = this.getBalance({ tokenId: null })
@@ -1433,11 +1611,13 @@ export class EthereumEngine extends CurrencyEngine<
     if (this.optimismRollupParams != null) {
       // Use cached L1 fee if this is the same max-spend amount to avoid
       // re-pricing between getMaxSpendable and makeSpend.
-      if (tokenId == null && useCachedFees && this.lastMaxSpendable != null) {
-        l1Fee = this.lastMaxSpendable.l1Fee
+      if (cachedMax != null) {
+        l1Fee = cachedMax.l1Fee
         // Use cached L1 fee matching prior max-spend calculation
-        // Clear after use
-        this.lastMaxSpendable = undefined
+        // Clear after use, unless a newer max quote took its place
+        if (this.lastMaxSpendable === cachedMax) {
+          this.lastMaxSpendable = undefined
+        }
       } else {
         const txData: CalcOptimismRollupFeeParams = {
           baseFee: this.optimismRollupParams.baseFee,
@@ -1482,15 +1662,12 @@ export class EthereumEngine extends CurrencyEngine<
       if (
         this.optimismRollupParams != null &&
         tokenId == null &&
-        useCachedFees
+        cachedMax != null
       ) {
         try {
-          const resp = await this.ethNetwork.multicastRpc(
-            'eth_getBalance' as RpcMethod,
-            [this.walletLocalData.publicKey, 'latest']
+          const rpcBal = await this.fetchRpcBalance(
+            this.walletLocalData.publicKey
           )
-          const rpcBalHex = asRpcResultString(resp.result).result
-          const rpcBal = hexToDecimal(rpcBalHex)
           // JIT clamp against node's precheck using effective gas + l1
           if (tokenId == null) {
             let required = add(
@@ -1517,16 +1694,28 @@ export class EthereumEngine extends CurrencyEngine<
       totalTxAmount = add(nativeNetworkFee, nativeAmount)
 
       if (!skipChecks && gt(totalTxAmount, nativeBalance)) {
-        throw new InsufficientFundsError({ tokenId })
+        throw this.makeShortfallError({
+          shortfall: sub(totalTxAmount, nativeBalance),
+          gasLimit: otherParams.gas,
+          gasPrice: miningFees.gasPrice,
+          isFallback: isFallbackGasLimit,
+          insufficientFundsError: new InsufficientFundsError({ tokenId })
+        })
       }
       nativeAmount = mul(totalTxAmount, '-1')
     } else {
       parentNetworkFee = add(nativeNetworkFee, l1Fee)
       // Check if there's enough parent currency to pay the transaction fee, and if not return the parent currency code and amount
       if (!skipChecks && gt(parentNetworkFee, nativeBalance)) {
-        throw new InsufficientFundsError({
-          networkFee: parentNetworkFee,
-          tokenId: null
+        throw this.makeShortfallError({
+          shortfall: sub(parentNetworkFee, nativeBalance),
+          gasLimit: otherParams.gas,
+          gasPrice: miningFees.gasPrice,
+          isFallback: isFallbackGasLimit,
+          insufficientFundsError: new InsufficientFundsError({
+            networkFee: parentNetworkFee,
+            tokenId: null
+          })
         })
       }
       const balanceToken = this.getBalance({ tokenId })
@@ -1535,6 +1724,10 @@ export class EthereumEngine extends CurrencyEngine<
       }
       nativeNetworkFee = '0' // Do not show a fee for token transactions.
       nativeAmount = mul(nativeAmount, '-1')
+    }
+
+    if (!skipChecks && isGasLimitTooLow) {
+      throw new Error('Unable to estimate gas limit. Please try again later')
     }
 
     //

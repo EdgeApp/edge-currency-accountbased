@@ -99,6 +99,7 @@ export type RpcMethod =
   | 'eth_call'
   | 'eth_getTransactionReceipt'
   | 'eth_estimateGas'
+  | 'eth_getBalance'
   | 'eth_getBlockByNumber'
   | 'eth_getCode'
   | 'eth_getTransactionCount'
@@ -180,6 +181,9 @@ export class EthereumNetwork {
   walletId: string
   needsLoopTask: PeriodicTask
   networkAdapters: NetworkAdapter[]
+
+  /** Changes when the engine stops, so replies to older requests are dropped */
+  generation: number = 0
 
   // Add properties to manage websocket connections and retries
   private readonly adapterConnections: Map<
@@ -268,10 +272,18 @@ export class EthereumNetwork {
     return broadcastResults
   }
 
-  multicastRpc = async (method: RpcMethod, params: any[]): Promise<any> => {
+  /**
+   * Asks one server after another. Throttled servers are retried until one
+   * answers, unless `rateLimitRetries` sets a limit.
+   */
+  multicastRpc = async (
+    method: RpcMethod,
+    params: any[],
+    rateLimitRetries?: number
+  ): Promise<any> => {
     const funcs = this.qualifyNetworkAdapters('multicastRpc').map(
       adapter => async () => {
-        return await adapter.multicastRpc(method, params)
+        return await adapter.multicastRpc(method, params, rateLimitRetries)
       }
     )
 
@@ -321,6 +333,7 @@ export class EthereumNetwork {
   }
 
   stop(): void {
+    this.generation++
     this.needsLoopTask.stop()
     // this.disconnectNetworkAdapters()
     // TODO: Abort all in-flight network sync requests
@@ -329,27 +342,27 @@ export class EthereumNetwork {
   acquireBlockHeight = makeThrottledFunction(
     BLOCKHEIGHT_POLL_MILLISECONDS,
     async (): Promise<void> => {
-      const update = await this.check('fetchBlockheight')
-      return this.processEthereumNetworkUpdate(update)
+      // The throttle timer can outlive the engine:
+      if (!this.needsLoopTask.started) return
+      await this.applyUpdate(this.check('fetchBlockheight'))
     }
   )
 
   acquireNonce = makeThrottledFunction(
     NONCE_POLL_MILLISECONDS,
     async (): Promise<void> => {
-      const update = await this.check('fetchNonce')
-      return this.processEthereumNetworkUpdate(update)
+      // The throttle timer can outlive the engine:
+      if (!this.needsLoopTask.started) return
+      await this.applyUpdate(this.check('fetchNonce'))
     }
   )
 
   acquireTokenBalance = async (tokenId: EdgeTokenId): Promise<void> => {
-    const update = await this.check('fetchTokenBalance', tokenId)
-    return this.processEthereumNetworkUpdate(update)
+    await this.applyUpdate(this.check('fetchTokenBalance', tokenId))
   }
 
   acquireTokenBalances = async (): Promise<void> => {
-    const update = await this.check('fetchTokenBalances')
-    return this.processEthereumNetworkUpdate(update)
+    await this.applyUpdate(this.check('fetchTokenBalances'))
   }
 
   acquireTxs = async (tokenId: EdgeTokenId): Promise<void> => {
@@ -396,9 +409,32 @@ export class EthereumNetwork {
       })
     }
 
-    const update = await this.check('fetchTxs', params)
-    if (tokenId == null) await this.mergeInternalTxs(update, params)
-    return this.processEthereumNetworkUpdate(update)
+    const fetchTxs = async (): Promise<EthereumNetworkUpdate> => {
+      const update = await this.check('fetchTxs', params)
+      if (tokenId == null) await this.mergeInternalTxs(update, params)
+      return update
+    }
+    await this.applyUpdate(fetchTxs())
+  }
+
+  /**
+   * Applies a reply, unless the engine stopped while waiting for it. A resync
+   * stops the engine and clears its data, which an old reply must not refill.
+   */
+  private async applyUpdate(
+    request: Promise<EthereumNetworkUpdate>
+  ): Promise<void> {
+    const { generation } = this
+    const update = await request
+    if (generation !== this.generation) {
+      this.ethEngine.log(
+        `Dropped a reply from ${
+          update.server ?? 'no server'
+        }, since the engine stopped`
+      )
+      return
+    }
+    this.processEthereumNetworkUpdate(update)
   }
 
   /**
@@ -463,6 +499,7 @@ export class EthereumNetwork {
    * This function gets the balance and transaction updates from the network.
    */
   acquireUpdates = async (): Promise<void> => {
+    const { generation } = this
     const updateFuncs = []
 
     // The engine supports token balances batch queries if an adapter provides
@@ -506,6 +543,7 @@ export class EthereumNetwork {
     let hasError = false
     let firstError: unknown
     for (const func of updateFuncs) {
+      if (generation !== this.generation) return
       try {
         await func()
       } catch (error: unknown) {
@@ -532,19 +570,13 @@ export class EthereumNetwork {
       this.ethEngine.walletLocalData.blockHeight
     if (ethereumNetworkUpdate == null) return
     if (ethereumNetworkUpdate.blockHeight != null) {
-      this.ethEngine.log(
-        `${
-          this.ethEngine.currencyInfo.pluginId
-        } processEthereumNetworkUpdate blockHeight ${
-          ethereumNetworkUpdate.server ?? 'no server'
-        } won`
-      )
-      const blockHeight = ethereumNetworkUpdate.blockHeight
-      this.ethEngine.log(`Got block height ${blockHeight}`)
-      this.ethEngine.updateBlockHeight(blockHeight)
+      this.ethEngine.updateBlockHeight(ethereumNetworkUpdate.blockHeight)
     }
 
-    if (ethereumNetworkUpdate.newNonce != null) {
+    if (
+      ethereumNetworkUpdate.newNonce != null &&
+      ethereumNetworkUpdate.newNonce !== this.ethEngine.otherData.nextNonce
+    ) {
       this.ethEngine.log(
         `${
           this.ethEngine.currencyInfo.pluginId
@@ -558,13 +590,20 @@ export class EthereumNetwork {
 
     if (ethereumNetworkUpdate.tokenBal != null) {
       const tokenBal = ethereumNetworkUpdate.tokenBal
-      this.ethEngine.log(
-        `${
-          this.ethEngine.currencyInfo.pluginId
-        } processEthereumNetworkUpdate tokenBal ${
-          ethereumNetworkUpdate.server ?? 'no server'
-        } won`
-      )
+      const { totalBalances } = this.ethEngine.walletLocalData
+      if (
+        [...tokenBal].some(
+          ([tokenId, bal]) => totalBalances[tokenId ?? ''] !== bal
+        )
+      ) {
+        this.ethEngine.log(
+          `${
+            this.ethEngine.currencyInfo.pluginId
+          } processEthereumNetworkUpdate tokenBal ${
+            ethereumNetworkUpdate.server ?? 'no server'
+          } won`
+        )
+      }
       for (const [tokenId, bal] of tokenBal) {
         this.ethEngine.updateBalance(tokenId, bal)
       }
@@ -575,13 +614,6 @@ export class EthereumNetwork {
 
     if (ethereumNetworkUpdate.tokenTxs != null) {
       const tokenTxs = ethereumNetworkUpdate.tokenTxs
-      this.ethEngine.log(
-        `${
-          this.ethEngine.currencyInfo.pluginId
-        } processEthereumNetworkUpdate tokenTxs ${
-          ethereumNetworkUpdate.server ?? 'no server'
-        } won`
-      )
       let highestTxBlockHeight = 0
       const syncedTokenIds: EdgeTokenId[] = []
       for (const [tokenId, tuple] of tokenTxs) {

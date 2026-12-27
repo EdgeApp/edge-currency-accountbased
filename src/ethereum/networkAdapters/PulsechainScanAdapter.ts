@@ -33,23 +33,26 @@ export class PulsechainScanAdapter extends NetworkAdapter<PulsechainScanAdapterC
   fetchTokenBalances = null
   subscribeAddressSync = null
 
-  currentScan: Promise<EthereumNetworkUpdate> | undefined
+  currentScan:
+    | { generation: number; promise: Promise<EthereumNetworkUpdate> }
+    | undefined
 
   fetchTxs = async (params: GetTxsParams): Promise<EthereumNetworkUpdate> => {
-    try {
-      // We shouldn't start scanning if scanning is already happening:
-      if (this.currentScan != null) {
-        return await this.currentScan
-      }
+    const { generation } = this.ethEngine.ethNetwork
+    // We shouldn't start scanning if scanning is already happening. A scan from
+    // before the engine stopped doesn't count, since a resync clears its work:
+    if (this.currentScan?.generation !== generation) {
+      this.currentScan = { generation, promise: this.checkTransactions(params) }
+    }
+    const scan = this.currentScan
 
-      this.currentScan = this.checkTransactions(params)
-      const update = await this.currentScan
-      return update
+    try {
+      return await scan.promise
     } catch (error) {
       console.error(error)
       throw error
     } finally {
-      this.currentScan = undefined
+      if (this.currentScan === scan) this.currentScan = undefined
     }
   }
 

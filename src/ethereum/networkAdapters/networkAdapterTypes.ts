@@ -121,7 +121,8 @@ export abstract class NetworkAdapter<
   abstract multicastRpc:
     | ((
         method: string,
-        params: any[]
+        params: any[],
+        rateLimitRetries?: number
       ) => Promise<{ result: any; server: string }>)
     | null
 
@@ -178,7 +179,8 @@ export abstract class NetworkAdapter<
   }
 
   protected async serialServers<T>(
-    fn: (server: string) => Promise<T>
+    fn: (server: string) => Promise<T>,
+    rateLimitRetries: number = this.rateLimitRetries
   ): Promise<T> {
     const callServers = async (): Promise<T> => {
       if (!('servers' in this.config))
@@ -199,7 +201,7 @@ export abstract class NetworkAdapter<
           async () => await callServers(),
           1000,
           2,
-          this.rateLimitRetries
+          rateLimitRetries
         )
       }
       throw error

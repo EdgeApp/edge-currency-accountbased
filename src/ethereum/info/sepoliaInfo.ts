@@ -85,6 +85,7 @@ const networkInfo: EthereumNetworkInfo = {
     name: 'Sepolia'
   },
   supportsEIP1559: true,
+  chargesNewAccountGas: true,
   hdPathCoinType: 60,
   pluginMnemonicKeyName: 'sepoliaMnemonic',
   pluginRegularKeyName: 'sepoliaKey',

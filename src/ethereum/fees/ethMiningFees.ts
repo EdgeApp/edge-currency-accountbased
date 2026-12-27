@@ -16,6 +16,7 @@ import {
   EthereumNetworkInfo,
   EthereumTxOtherParams
 } from '../ethereumTypes'
+import { makeRpcProvider } from '../evmFetch'
 
 export const ES_FEE_LOW = 'low'
 export const ES_FEE_STANDARD = 'standard'
@@ -358,7 +359,7 @@ export const calcArbitrumRollupFees = async (params: {
     l1Gas: string
     l1GasPrice: string
   }> => {
-    const baseL2Provider = new ethers.providers.StaticJsonRpcProvider(rpcUrl)
+    const baseL2Provider = makeRpcProvider(rpcUrl)
     const nodeInterface = new ethers.Contract(
       nodeInterfaceAddress,
       NODE_INTERFACE_ABI,

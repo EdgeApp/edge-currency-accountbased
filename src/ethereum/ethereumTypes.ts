@@ -129,6 +129,11 @@ export interface EthereumNetworkInfo {
     multiplier: string
   }
   // Engine behavior flags (chain-specific quirks)
+  /**
+   * The chain runs EIP-2780, or is scheduled to, so a transfer that creates
+   * the recipient's account costs more than `regularTransaction`.
+   */
+  chargesNewAccountGas?: boolean
   useRpcBalanceForMaxSpendNative?: boolean
   nativeSendPrechargeWei?: string
   ercTokenStandard: string

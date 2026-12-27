@@ -250,15 +250,21 @@ export function makeEngineFetch(
 ): EdgeFetchFunction {
   return async (input, init) => {
     const initOverload = getInitOverload()
-    try {
-      return await io.fetch(input, {
-        ...initOverload,
-        ...init,
-        corsBypass: 'auto'
-      })
-    } catch (error: unknown) {
-      // Platform fetch errors quote the URL, which can carry an API key:
+    // Errors from sending a request or reading its reply can quote the URL,
+    // which can carry an API key:
+    const redact = (error: unknown): never => {
       throw typeof input === 'string' ? redactUrls(error, [input]) : error
+    }
+    const response = await io
+      .fetch(input, { ...initOverload, ...init, corsBypass: 'auto' })
+      .catch(redact)
+    return {
+      headers: response.headers,
+      ok: response.ok,
+      status: response.status,
+      arrayBuffer: async () => await response.arrayBuffer().catch(redact),
+      json: async () => await response.json().catch(redact),
+      text: async () => await response.text().catch(redact)
     }
   }
 }

@@ -16,6 +16,7 @@ import { EthereumEngine } from '../EthereumEngine'
 import { BroadcastResults, EthereumNetworkUpdate } from '../EthereumNetwork'
 import { asEtherscanGetBlockHeight } from '../ethereumSchema'
 import { asRpcResultString, RpcResultString } from '../ethereumTypes'
+import { makeRpcProvider } from '../evmFetch'
 import { resolveServerApiKey } from './apiKeyTemplate'
 import { NetworkAdapter } from './networkAdapterTypes'
 
@@ -135,7 +136,8 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
 
   multicastRpc = async (
     method: string,
-    params: any[]
+    params: any[],
+    rateLimitRetries?: number
   ): Promise<{ result: any; server: string }> => {
     const {
       chainParams: { chainId }
@@ -145,7 +147,7 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
       const result = await this.fetchPostRPC(method, params, chainId, baseUrl)
       // Check if successful http response was actually an error
       if (result.error != null) {
-        this.ethEngine.error(
+        this.ethEngine.warn(
           `Successful ${method} response object from ${
             parse(baseUrl).hostname
           } included an error ${JSON.stringify(result.error)}`
@@ -155,7 +157,7 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
         )
       }
       return { server: parse(baseUrl).hostname, result }
-    })
+    }, rateLimitRetries)
   }
 
   batchMulticastRpc = async (
@@ -365,10 +367,7 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
           }
 
           const balances = await this.serialServers(async baseUrl => {
-            const ethProvider = new ethers.providers.JsonRpcProvider(
-              baseUrl,
-              chainParams.chainId
-            )
+            const ethProvider = makeRpcProvider(baseUrl, chainParams.chainId)
 
             const contract = new ethers.Contract(
               ethBalCheckerContract,
