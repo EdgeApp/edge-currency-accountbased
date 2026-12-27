@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 4.111.1 (2026-12-26)
+
+- added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release. The published library behaves the same.
+
 ## 4.111.0 (2026-12-16)
 
 - added: (Zcash) Custom lightwalletd server setting for wallet sync; when enabled, wallets sync through the first custom server
