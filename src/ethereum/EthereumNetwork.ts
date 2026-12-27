@@ -181,6 +181,9 @@ export class EthereumNetwork {
   needsLoopTask: PeriodicTask
   networkAdapters: NetworkAdapter[]
 
+  /** Rises each time the engine stops */
+  private syncGeneration: number = 0
+
   // Add properties to manage websocket connections and retries
   private readonly adapterConnections: Map<
     NetworkAdapter,
@@ -321,6 +324,7 @@ export class EthereumNetwork {
   }
 
   stop(): void {
+    ++this.syncGeneration
     this.needsLoopTask.stop()
     // this.disconnectNetworkAdapters()
     // TODO: Abort all in-flight network sync requests
@@ -342,14 +346,38 @@ export class EthereumNetwork {
     }
   )
 
+  /**
+   * Applies the balances or transactions `fetchUpdate` returns, unless the
+   * engine stopped in the meantime. A resync clears the wallet right after
+   * the stop, so a late update would move the history cursor past
+   * transactions that are no longer there.
+   */
+  private async applyAddressUpdate(
+    fetchUpdate: () => Promise<EthereumNetworkUpdate>
+  ): Promise<void> {
+    const generation = this.syncGeneration
+    const update = await fetchUpdate()
+    if (generation !== this.syncGeneration) {
+      this.ethEngine.log(
+        `Dropped an address update from ${
+          update.server ?? 'no server'
+        }, since the engine stopped`
+      )
+      return
+    }
+    this.processEthereumNetworkUpdate(update)
+  }
+
   acquireTokenBalance = async (tokenId: EdgeTokenId): Promise<void> => {
-    const update = await this.check('fetchTokenBalance', tokenId)
-    return this.processEthereumNetworkUpdate(update)
+    await this.applyAddressUpdate(
+      async () => await this.check('fetchTokenBalance', tokenId)
+    )
   }
 
   acquireTokenBalances = async (): Promise<void> => {
-    const update = await this.check('fetchTokenBalances')
-    return this.processEthereumNetworkUpdate(update)
+    await this.applyAddressUpdate(
+      async () => await this.check('fetchTokenBalances')
+    )
   }
 
   acquireTxs = async (tokenId: EdgeTokenId): Promise<void> => {
@@ -396,9 +424,11 @@ export class EthereumNetwork {
       })
     }
 
-    const update = await this.check('fetchTxs', params)
-    if (tokenId == null) await this.mergeInternalTxs(update, params)
-    return this.processEthereumNetworkUpdate(update)
+    await this.applyAddressUpdate(async () => {
+      const update = await this.check('fetchTxs', params)
+      if (tokenId == null) await this.mergeInternalTxs(update, params)
+      return update
+    })
   }
 
   /**
