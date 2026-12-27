@@ -350,10 +350,6 @@ export class ZanoEngine extends CurrencyEngine<
         `Resyncing wallet from chain epoch ${this.otherData.chainEpoch} to ${ZANO_CHAIN_EPOCH}`
       )
       this.needsNativeStorageClear = true
-      // A wallet with a seen-tx checkpoint has not read its transaction
-      // files yet, and the save inside the clear would read them back in,
-      // so load them first for the clear to drop:
-      await this.loadTransactions()
       await this.clearBlockchainCache()
       // The base load already reported the cached balance, which belongs to
       // the abandoned chain, so report the cleared one in its place:
