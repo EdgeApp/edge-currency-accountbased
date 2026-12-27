@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- fixed: (Zcash) Throw `PendingFundsError` for spends until the wallet finishes scanning
+- fixed: (Zcash) Report the real error when the maximum spendable amount cannot be calculated
+
 ## 4.111.1 (2026-12-26)
 
 - added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release. The published library behaves the same.

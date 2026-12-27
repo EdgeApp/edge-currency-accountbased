@@ -1,6 +1,7 @@
 import { add, eq, gt, gte, max, mul, sub } from 'biggystring'
 import { asMaybe } from 'cleaners'
 import {
+  asMaybePendingFundsError,
   EdgeAddress,
   EdgeCurrencyEngine,
   EdgeCurrencyEngineOptions,
@@ -8,11 +9,13 @@ import {
   EdgeMemo,
   EdgeMetadata,
   EdgeSpendInfo,
+  EdgeSyncStatus,
   EdgeTransaction,
   EdgeWalletInfo,
   InsufficientFundsError,
   JsonObject,
-  NoAmountSpecifiedError
+  NoAmountSpecifiedError,
+  PendingFundsError
 } from 'edge-core-js/types'
 import { base16, base64 } from 'rfc4648'
 import type {
@@ -25,7 +28,7 @@ import type {
 
 import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
-import { cleanTxLogs, getOtherParams, matchJson } from '../common/utils'
+import { getOtherParams, matchJson } from '../common/utils'
 import type { ZcashIo, ZcashSynchronizer } from './zcashIo'
 import { isIronwoodMigrationSpend, mapMigrationStatus } from './zcashMigration'
 import { makeZcashSyncTracker, ZcashSyncTracker } from './ZcashSyncTracker'
@@ -43,6 +46,8 @@ import {
   ZcashWalletOtherData
 } from './zcashTypes'
 import {
+  asZcashPendingMigrationError,
+  asZcashPendingSpendError,
   computeAvailableZatoshi,
   describeLightwalletdPick,
   describeLightwalletdServer,
@@ -89,6 +94,9 @@ export class ZcashEngine extends CurrencyEngine<
    * start's error rather than a pending promise.
    */
   private synchronizerFailed = false
+
+  /** The last spend refusal logged, until a spend is allowed again. */
+  private loggedSpendRefusal?: string
 
   /**
    * Bumped by every killEngine, and by a resync that lands during a start.
@@ -232,8 +240,9 @@ export class ZcashEngine extends CurrencyEngine<
   }
 
   initSubscriptions(): void {
-    if (this.synchronizer == null) return
-    this.synchronizer.on('update', async payload => {
+    const { synchronizer } = this
+    if (synchronizer == null) return
+    synchronizer.on('update', async payload => {
       const { scanProgress, networkBlockHeight } = payload
       this.updateBlockHeight(networkBlockHeight)
 
@@ -247,13 +256,17 @@ export class ZcashEngine extends CurrencyEngine<
       // once the rewind has actually happened (see resyncBlockchain).
       if (this.rescanSettling) return
 
+      // A synchronizer still stopping describes the scan before the restart,
+      // and its 100 would open the spend gate for the next one:
+      if (!this.engineOn) return
+
       this.syncTracker.updateProgress(scanProgress)
       await this.checkAutoshielding()
     })
-    this.synchronizer.on('statusChanged', async payload => {
+    synchronizer.on('statusChanged', async payload => {
       this.synchronizerStatus = payload.name
     })
-    this.synchronizer.on('balanceChanged', async payload => {
+    synchronizer.on('balanceChanged', async payload => {
       const {
         transparentAvailableZatoshi,
         transparentTotalZatoshi,
@@ -289,7 +302,7 @@ export class ZcashEngine extends CurrencyEngine<
       this.updateBalance(null, total)
       await this.checkAutoshielding()
     })
-    this.synchronizer.on('transactionsChanged', async payload => {
+    synchronizer.on('transactionsChanged', async payload => {
       const { transactions } = payload
       transactions.forEach(tx => {
         // Check if the autoshielding transaction has confirmed
@@ -305,12 +318,15 @@ export class ZcashEngine extends CurrencyEngine<
       })
       this.sendTransactionEvents()
     })
-    this.synchronizer.on('error', async payload => {
+    synchronizer.on('error', async payload => {
       this.log.warn(`Synchronizer error: ${payload.message}`)
-      if (payload.level === 'critical') {
-        await this.killEngine()
-        await this.startEngine()
-      }
+      if (payload.level !== 'critical') return
+      await this.runRestartQueued(async () => {
+        // A restart, pause or logout while this waited has already dropped
+        // the synchronizer that failed:
+        if (!this.engineOn || this.synchronizer !== synchronizer) return
+        await this.restartEngine('the restart after a synchronizer error')
+      })
     })
   }
 
@@ -655,6 +671,9 @@ export class ZcashEngine extends CurrencyEngine<
 
   async killEngine(): Promise<void> {
     this.bumpSynchronizerGeneration()
+    // The next synchronizer has to catch up on the blocks it missed, so
+    // spends wait for its scan as they do after a login:
+    this.restartSyncStatus()
     this.synchronizerStartFailures = 0
     await super.killEngine()
     await this.restartSyncNetwork()
@@ -668,11 +687,42 @@ export class ZcashEngine extends CurrencyEngine<
     this.synchronizerStatus = 'DISCONNECTED'
   }
 
+  /**
+   * Closes the spend gate until the next scan completes, and tells the app.
+   *
+   * The app reads a ratio of 1 as ready to spend. The core keeps the last
+   * ratio across a restart. For a resync it does reset the ratio, but a 1
+   * still waiting in its update queue lands after that reset. Reporting 0
+   * covers both, since the queue keeps only the newest report.
+   */
+  private restartSyncStatus(): void {
+    this.syncComplete = false
+    this.syncTracker.resetSync()
+    this.sendSyncStatus({ totalRatio: 0 })
+  }
+
   async restartSyncNetwork(): Promise<void> {
     if (this.stopSyncing != null) {
       await this.stopSyncing(1000)
       this.stopSyncing = undefined
     }
+  }
+
+  /**
+   * Stops and starts the engine, unless core stops it in between. `during`
+   * names the restart in the log.
+   */
+  private async restartEngine(during: string): Promise<void> {
+    // Read the generation this call's own killEngine sets, so a kill from
+    // core (pause, logout) landing during the await is not undone:
+    const killing = this.killEngine()
+    const generation = this.synchronizerGeneration
+    await killing
+    if (generation !== this.synchronizerGeneration) {
+      this.log.warn(`Engine stopped during ${during}; not restarting`)
+      return
+    }
+    await this.startEngine()
   }
 
   async changeUserSettings(userSettings: JsonObject): Promise<void> {
@@ -693,16 +743,7 @@ export class ZcashEngine extends CurrencyEngine<
           oldPick
         )} -> ${describeLightwalletdPick(newPick)}); restarting`
       )
-      // Read the generation this run's own killEngine sets, so a kill from
-      // core (pause, logout) landing during the await is not undone:
-      const killing = this.killEngine()
-      const generation = this.synchronizerGeneration
-      await killing
-      if (generation !== this.synchronizerGeneration) {
-        this.log.warn('Engine stopped during the server change; not restarting')
-        return
-      }
-      await this.startEngine()
+      await this.restartEngine('the server change')
     })
   }
 
@@ -740,6 +781,7 @@ export class ZcashEngine extends CurrencyEngine<
       // early rescan progress - and a status transition cannot bound it either,
       // since iOS suppresses the synchronizer's post-rescan SYNCED entirely.
       this.rescanSettling = true
+      this.restartSyncStatus()
       let synchronizer: ZcashSynchronizer | undefined
       try {
         // A start still in flight opened the wallet file this resync
@@ -774,44 +816,123 @@ export class ZcashEngine extends CurrencyEngine<
     })
   }
 
+  /**
+   * Refuses spends until the scan reaches the chain tip. A resync rescans the
+   * whole history, and a proposal built before it finishes fails inside the
+   * SDK with an error the app can only show as a generic failure.
+   */
+  private async checkSpendable(): Promise<void> {
+    if (this.syncComplete) return
+
+    // An invalid server entry or a failing server holds the scan back, so
+    // waiting does not help. This rejects with that error, once the attempt
+    // now running (if any) has failed too:
+    if (this.synchronizerStartFailures > 0) await this.synchronizerPromise
+
+    this.logSpendRefusal('scan incomplete')
+    // No message: the app shows its own localized not-spendable copy for an
+    // empty PendingFundsError.
+    throw new PendingFundsError('')
+  }
+
+  /**
+   * Logs a refusal once, not on every retry or amount edit that hits it.
+   */
+  private logSpendRefusal(reason: string): void {
+    if (reason === this.loggedSpendRefusal) return
+    this.loggedSpendRefusal = reason
+    this.log(`Spend refused: ${reason}`)
+  }
+
+  /** Logs the end of a refusal: the scan finished or the SDK took a spend. */
+  private logSpendAllowed(): void {
+    if (this.loggedSpendRefusal == null) return
+    this.loggedSpendRefusal = undefined
+    this.log('Spend allowed again')
+  }
+
+  sendSyncStatus(syncStatus: EdgeSyncStatus): void {
+    const wasComplete = this.syncComplete
+    super.sendSyncStatus(syncStatus)
+    // A finished scan ends the refusals logged before it, so the next resync
+    // logs its own:
+    if (!wasComplete && this.syncComplete) this.logSpendAllowed()
+  }
+
   async getMaxSpendable(edgeSpendInfo: EdgeSpendInfo): Promise<string> {
+    await this.checkSpendable()
+
     // Orchard -> Ironwood sweep: the SDK's Orchard-only send-max defines the
     // amount, not the wallet's whole spendable balance (which would also drag
     // Sapling funds across the turnstile). Deterministic, so the amount quoted
     // here is the amount makeSpend proposes and the user signs.
     if (isIronwoodMigrationSpend(edgeSpendInfo)) {
       const synchronizer = await this.synchronizerPromise
-      const { amountZatoshi } =
-        await synchronizer.proposeOrchardToIronwoodMigration()
+      const { amountZatoshi } = await synchronizer
+        .proposeOrchardToIronwoodMigration()
+        .catch(this.rethrowPendingMigrationError)
       return amountZatoshi
     }
 
     const { memos = [], spendTargets } = edgeSpendInfo
-    const { publicAddress } = spendTargets[0]
-
-    if (publicAddress == null) {
+    const [spendTarget] = spendTargets
+    if (spendTarget?.publicAddress == null) {
       throw new Error('makeSpend Missing publicAddress')
     }
     const synchronizer = await this.synchronizerPromise
     try {
       // We anticipate this to fail and return an error message we cna parse the spendable amount from
       await synchronizer.proposeTransfer({
-        toAddress: publicAddress,
+        toAddress: spendTarget.publicAddress,
         zatoshi: this.availableZatoshi,
         memo: memos[0]?.value ?? ''
       })
-    } catch (e) {
+    } catch (e: unknown) {
+      this.throwIfPending(e, asZcashPendingSpendError)
       const networkFee = extractFeeFromProposeTransferErrorString(String(e))
+      if (networkFee == null) throw e
       return max(sub(this.availableZatoshi, networkFee), '0')
     }
     return this.availableZatoshi
   }
 
+  /**
+   * Throws the `PendingFundsError` that `asPending` maps `error` to, if any,
+   * and logs the SDK's own text, which the mapped error leaves out.
+   */
+  private throwIfPending(
+    error: unknown,
+    asPending: (error: unknown) => PendingFundsError | undefined
+  ): void {
+    const pendingError = asPending(error)
+    if (pendingError == null) return
+    const reason = error instanceof Error ? error.message : String(error)
+    this.logSpendRefusal(`not yet spendable: ${reason}`)
+    throw pendingError
+  }
+
+  /**
+   * Promise `.catch` handler for SDK spend calls: rethrows a not-yet-spendable
+   * failure as `PendingFundsError` and any other error unchanged.
+   */
+  private readonly rethrowPendingSpendError = (error: unknown): never => {
+    this.throwIfPending(error, asZcashPendingSpendError)
+    throw error
+  }
+
+  /** The same handler for the Orchard to Ironwood migration calls. */
+  private readonly rethrowPendingMigrationError = (error: unknown): never => {
+    this.throwIfPending(error, asZcashPendingMigrationError)
+    throw error
+  }
+
   async makeSpend(edgeSpendInfoIn: EdgeSpendInfo): Promise<EdgeTransaction> {
+    // Ahead of makeSpendCheck: a resync zeroes the balance, and its
+    // insufficient-funds check would otherwise hide the real reason.
+    await this.checkSpendable()
     const { edgeSpendInfo, currencyCode } = this.makeSpendCheck(edgeSpendInfoIn)
     const { memos = [], tokenId } = edgeSpendInfo
-    const spendTarget = edgeSpendInfo.spendTargets[0]
-    const { publicAddress, nativeAmount } = spendTarget
+    const { publicAddress, nativeAmount } = edgeSpendInfo.spendTargets[0] ?? {}
 
     if (publicAddress == null)
       throw new Error('makeSpend Missing publicAddress')
@@ -830,7 +951,10 @@ export class ZcashEngine extends CurrencyEngine<
     // exactly the Orchard-pool balance minus fee. Re-proposing is
     // deterministic, so this matches the getMaxSpendable quote the GUI locked.
     if (isIronwoodMigrationSpend(edgeSpendInfo)) {
-      const immediate = await synchronizer.proposeOrchardToIronwoodMigration()
+      const immediate = await synchronizer
+        .proposeOrchardToIronwoodMigration()
+        .catch(this.rethrowPendingMigrationError)
+      this.logSpendAllowed()
       return {
         blockHeight: 0,
         currencyCode,
@@ -861,22 +985,26 @@ export class ZcashEngine extends CurrencyEngine<
     const zip321Uri: string | undefined = (edgeSpendInfo.otherParams as any)
       ?.zip321Uri
     if (zip321Uri != null) {
-      this.log(`[ZEC propose] zip321Uri ${zip321Uri}`)
+      this.log('[ZEC propose] Using the payment URI')
     }
 
     const proposal =
       zip321Uri != null
-        ? await synchronizer.proposeFulfillingPaymentURI(zip321Uri)
-        : await synchronizer.proposeTransfer({
-            toAddress: publicAddress,
-            zatoshi: nativeAmount,
-            memo: memos[0]?.value ?? ''
-          })
+        ? await synchronizer
+            .proposeFulfillingPaymentURI(zip321Uri)
+            .catch(this.rethrowPendingSpendError)
+        : await synchronizer
+            .proposeTransfer({
+              toAddress: publicAddress,
+              zatoshi: nativeAmount,
+              memo: memos[0]?.value ?? ''
+            })
+            .catch(this.rethrowPendingSpendError)
+
+    this.logSpendAllowed()
 
     const networkFee = proposal.totalFee
-    this.log(
-      '[ZEC propose] proposal result ' + JSON.stringify(proposal, null, 2)
-    )
+    this.log(`[ZEC propose] Proposal ready, fee ${networkFee}`)
 
     const totalTxAmount = add(nativeAmount, networkFee)
 
@@ -931,9 +1059,12 @@ export class ZcashEngine extends CurrencyEngine<
       mnemonicSeed: zcashPrivateKeys.mnemonic
     }
     const synchronizer = await this.synchronizerPromise
-    const result = requireSpendSuccess(
-      await synchronizer.createTransfer(txParams)
-    )
+    // createTransfer re-proposes from the stored proposal, so the SDK can
+    // refuse here for the same not-yet-scanned reasons as makeSpend:
+    const result = await synchronizer
+      .createTransfer(txParams)
+      .then(requireSpendSuccess)
+      .catch(this.rethrowPendingSpendError)
     edgeTransaction.txid = result.txId
     edgeTransaction.signedTx = result.raw
     return edgeTransaction
@@ -955,12 +1086,13 @@ export class ZcashEngine extends CurrencyEngine<
         const zcashPrivateKeys = asZcashPrivateKeys(this.pluginId)(
           opts?.privateKeys
         )
-        const result = requireSpendSuccess(
-          await synchronizer.createTransfer({
+        const result = await synchronizer
+          .createTransfer({
             proposalBase64,
             mnemonicSeed: zcashPrivateKeys.mnemonic
           })
-        )
+          .then(requireSpendSuccess)
+          .catch(this.rethrowPendingMigrationError)
         edgeTransaction.txid = result.txId
       } else {
         if (edgeTransaction.txid === '' || edgeTransaction.signedTx === '') {
@@ -972,12 +1104,26 @@ export class ZcashEngine extends CurrencyEngine<
       }
       edgeTransaction.date = Date.now() / 1000
 
-      this.warn(`SUCCESS broadcastTx\n${cleanTxLogs(edgeTransaction)}`)
-    } catch (e: any) {
-      this.warn('FAILURE broadcastTx failed: ', e)
+      this.log(`SUCCESS broadcastTx ${edgeTransaction.txid}`)
+    } catch (e: unknown) {
+      // A not-yet-spendable refusal only needs waiting, and is logged already:
+      if (asMaybePendingFundsError(e) == null) {
+        this.warn(
+          `FAILURE broadcastTx ${edgeTransaction.txid} failed: `,
+          e instanceof Error ? e : new Error(String(e))
+        )
+      }
       throw e
     }
     return edgeTransaction
+  }
+
+  /**
+   * Logs only the txid: a shielded payment's recipient, amount and raw
+   * transaction stay out of support logs.
+   */
+  protected logSavedTx(edgeTransaction: EdgeTransaction): void {
+    this.log(`saveTx ${edgeTransaction.txid}`)
   }
 
   async getAddresses(): Promise<EdgeAddress[]> {
@@ -1044,19 +1190,17 @@ export async function makeCurrencyEngine(
 }
 
 /**
- * Parses error thrown from proposeTransfer and extracts spendable amount and fee
+ * Reads the network fee from the insufficient-balance error proposeTransfer
+ * throws when asked for the whole balance. Returns undefined for other errors.
  * Example:	"Error while sending funds: Insufficient balance (have 780000, need 790000 including fee)"
  */
-const extractFeeFromProposeTransferErrorString = (str: string): string => {
-  const regex = /(\d+)/g
-  const matches = str.match(regex)
-
-  if (matches == null || matches.length !== 2) {
-    throw new Error('Error parsing proposeTransfer error string')
-  }
-  const balance = parseInt(matches[0]).toString()
-  const fee = sub(parseInt(matches[1]).toString(), balance)
-  return fee
+const extractFeeFromProposeTransferErrorString = (
+  str: string
+): string | undefined => {
+  const match = /have (\d+), need (\d+)/.exec(str)
+  if (match == null) return undefined
+  const [, balance, needed] = match
+  return sub(needed, balance)
 }
 
 function requireSpendSuccess(
