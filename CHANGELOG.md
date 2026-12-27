@@ -6,6 +6,7 @@
 - added: Split HyperEVM and HyperCore wallets into each other
 - changed: (HyperEVM) Show the network name as "HyperEVM"
 - fixed: (EVM) Accelerated transactions report their new fee in `networkFees`
+- removed: (HyperEVM) Unsupported Routescan server
 
 ## 4.96.1 (2026-09-29)
 
