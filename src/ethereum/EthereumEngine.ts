@@ -27,7 +27,7 @@ import abi from 'ethereumjs-abi'
 import EthereumUtil from 'ethereumjs-util'
 import ethWallet from 'ethereumjs-wallet'
 
-import { CurrencyEngine } from '../common/CurrencyEngine'
+import { CurrencyEngine, MAX_TRANSACTIONS } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
 import {
   RetryCancelledError,
@@ -1364,6 +1364,18 @@ export class EthereumEngine extends CurrencyEngine<
       // this is the only supported way for the EVM plugin to handle more than
       // one pending transaction broadcast.
       nonceUsed = add(this.otherData.nextNonce, pendingTxs.length.toString())
+      // The count falls short when a dropped transaction, which is not in
+      // `pendingTxs`, still sits between the mined nonces and theirs. Go past
+      // every nonce they hold, so this spend cannot replace one of them.
+      // A nonce the caller named is not checked and may not be a number, so such
+      // a transaction is only counted.
+      for (const pendingTx of pendingTxs) {
+        const pendingNonce: string | undefined =
+          pendingTx.otherParams?.nonceUsed
+        if (pendingNonce != null && /^\d+$/.test(pendingNonce)) {
+          nonceUsed = max(nonceUsed, add(pendingNonce, '1'))
+        }
+      }
     }
 
     const { contractAddress, data, value } = this.getTxParameterInformation(
@@ -1821,8 +1833,14 @@ export class EthereumEngine extends CurrencyEngine<
     )
 
     // Transaction checks:
-    // The transaction must be found and not confirmed or dropped.
-    if (replacedTx == null || replacedTx.blockHeight !== 0) {
+    // The transaction must be found and not confirmed or dropped. A newer
+    // send may have taken a dropped transaction's nonce, so accelerating the
+    // dropped one could replace that newer payment.
+    if (
+      replacedTx == null ||
+      replacedTx.blockHeight !== 0 ||
+      replacedTx.confirmations === 'dropped'
+    ) {
       return null
     }
     // Other params checks:
@@ -1922,24 +1940,38 @@ export class EthereumEngine extends CurrencyEngine<
       const txid = normalizeAddress(txOtherParams.replacedTxid)
       const index = this.findTransaction(edgeTransaction.tokenId, txid)
 
-      if (index !== -1) {
-        const replacedEdgeTransaction =
-          this.transactionList[edgeTransaction.tokenId ?? ''][index]
+      const transactions =
+        this.transactionList[edgeTransaction.tokenId ?? ''] ?? []
+      const replacedEdgeTransaction: EdgeTransaction | undefined =
+        transactions[index]
 
-        // Use the RBF metadata because metadata for replaced transaction is not
-        // present in edge-currency-accountbased state
-        const metadata = edgeTransaction.metadata
+      // `addTransaction` does not store a new transaction in a full list. The
+      // replaced one then has to stay pending, or nothing would stop the next
+      // spend from taking the nonce they share.
+      const canStoreReplacement =
+        transactions.length < MAX_TRANSACTIONS ||
+        this.findTransaction(
+          edgeTransaction.tokenId,
+          normalizeAddress(edgeTransaction.txid)
+        ) !== -1
 
-        // Update the transaction's confirmations to dropped
-        const updatedEdgeTransaction: EdgeTransaction = {
-          ...replacedEdgeTransaction,
-          metadata,
-          confirmations: 'dropped'
-        }
-
-        this.addTransaction(
-          updatedEdgeTransaction.tokenId,
-          updatedEdgeTransaction
+      // A transaction that was mined first was not replaced, so it stays as is
+      if (replacedEdgeTransaction?.blockHeight === 0 && canStoreReplacement) {
+        // `addTransaction` would stamp the transaction as just seen on the
+        // network, and its change check does not look at `confirmations`.
+        this.updateTransaction(
+          edgeTransaction.tokenId,
+          {
+            ...replacedEdgeTransaction,
+            // Use the RBF metadata because metadata for replaced transaction
+            // is not present in edge-currency-accountbased state
+            metadata: edgeTransaction.metadata,
+            confirmations: 'dropped',
+            // The amount never left the wallet, so it becomes zero, as it does
+            // when `updateConfirmations` drops a transaction.
+            nativeAmount: '0'
+          },
+          index
         )
       }
     }

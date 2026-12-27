@@ -1169,8 +1169,8 @@ const networkFees: EthereumFees = {
   }
 }
 
-// Exported for fee provider test
-const networkInfo: EthereumNetworkInfo = {
+// Exported for tests
+export const networkInfo: EthereumNetworkInfo = {
   addressQueryLookbackBlocks: 8, // 2 minutes
   networkAdapterConfigs: [
     {

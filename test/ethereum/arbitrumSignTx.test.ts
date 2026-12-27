@@ -1,24 +1,14 @@
 import { assert } from 'chai'
-import {
-  EdgeCurrencyEngineCallbacks,
-  EdgeCurrencyEngineOptions,
-  EdgeTransaction,
-  makeFakeIo
-} from 'edge-core-js'
+import { EdgeTransaction, makeFakeIo } from 'edge-core-js'
 import { ethers } from 'ethers'
 import { createServer, Server } from 'http'
 import { after, before, describe, it } from 'mocha'
 import { AddressInfo } from 'net'
 
-import { PluginEnvironment } from '../../src/common/innerPlugin'
 import { EthereumEngine } from '../../src/ethereum/EthereumEngine'
-import type { EthereumTools } from '../../src/ethereum/EthereumTools'
-import {
-  EthereumNetworkInfo,
-  EthereumTxOtherParams
-} from '../../src/ethereum/ethereumTypes'
+import { EthereumTxOtherParams } from '../../src/ethereum/ethereumTypes'
 import { currencyInfo } from '../../src/ethereum/info/robinhoodInfo'
-import { fakeLog } from '../fake/fakeLog'
+import { makeFakeEthereumEngine } from '../fake/fakeEthereumEngine'
 
 const PRIVATE_KEY = '01'.repeat(32)
 const WALLET = new ethers.Wallet(`0x${PRIVATE_KEY}`).address
@@ -68,75 +58,28 @@ describe('EthereumEngine.signTx on an Arbitrum rollup', function () {
   })
 
   async function makeEngine(): Promise<EthereumEngine> {
-    const fakeIo = makeFakeIo()
-    const noop = (): void => {}
-    const callbacks: EdgeCurrencyEngineCallbacks = {
-      onAddressChanged: noop,
-      onAddressesChecked: noop,
-      onBalanceChanged: noop,
-      onBlockHeightChanged: noop,
-      onNewTokens: noop,
-      onSeenTxCheckpoint: noop,
-      onStakingStatusChanged: noop,
-      onSubscribeAddresses: noop,
-      onSyncStatusChanged: noop,
-      onTokenBalanceChanged: noop,
-      onTransactions: noop,
-      onTransactionsChanged: noop,
-      onTxidsChanged: noop,
-      onUnactivatedTokenIdsChanged: noop,
-      onWcNewContractCall: noop
-    }
-    const engineOpts: EdgeCurrencyEngineOptions = {
-      callbacks,
-      customTokens: {},
-      enabledTokenIds: [],
-      log: fakeLog,
-      userSettings: {},
-      walletLocalDisklet: fakeIo.disklet,
-      walletLocalEncryptedDisklet: fakeIo.disklet,
-      walletSettings: {}
-    }
-    const networkInfo: EthereumNetworkInfo = {
-      addressQueryLookbackBlocks: 1250,
-      networkAdapterConfigs: [{ type: 'rpc', servers: [rpcServer] }],
-      uriNetworks: ['robinhood'],
-      ercTokenStandard: 'ERC20',
-      chainParams: { chainId: 4663, name: 'Robinhood Chain' },
-      arbitrumRollupParams: {
-        nodeInterfaceAddress: '0x00000000000000000000000000000000000000C8'
-      },
-      supportsEIP1559: true,
-      hdPathCoinType: 60,
-      pluginMnemonicKeyName: 'robinhoodMnemonic',
-      pluginRegularKeyName: 'robinhoodKey',
-      evmGasStationUrl: null,
-      networkFees: {}
-    }
-    const env = {
-      builtinTokens: {},
+    return await makeFakeEthereumEngine({
+      address: WALLET,
+      balance: BALANCE,
       currencyInfo,
-      initOptions: {},
-      io: fakeIo,
-      log: fakeLog,
-      networkInfo
-    } as unknown as PluginEnvironment<EthereumNetworkInfo>
-
-    const engine = new EthereumEngine(
-      env,
-      {} as unknown as EthereumTools,
-      {
-        id: 'robinhood-wallet',
-        type: 'wallet:robinhood',
-        keys: { publicKey: WALLET }
-      },
-      {},
-      engineOpts,
-      currencyInfo
-    )
-    await engine.loadEngine()
-    engine.walletLocalData.totalBalances[''] = BALANCE
-    return engine
+      io: makeFakeIo(),
+      networkInfo: {
+        addressQueryLookbackBlocks: 1250,
+        networkAdapterConfigs: [{ type: 'rpc', servers: [rpcServer] }],
+        uriNetworks: ['robinhood'],
+        ercTokenStandard: 'ERC20',
+        chainParams: { chainId: 4663, name: 'Robinhood Chain' },
+        arbitrumRollupParams: {
+          nodeInterfaceAddress: '0x00000000000000000000000000000000000000C8'
+        },
+        supportsEIP1559: true,
+        hdPathCoinType: 60,
+        pluginMnemonicKeyName: 'robinhoodMnemonic',
+        pluginRegularKeyName: 'robinhoodKey',
+        evmGasStationUrl: null,
+        networkFees: {}
+      }
+    })
   }
 
   /** Signs a native spend of `spent` wei, gas included, and reads its limit */
