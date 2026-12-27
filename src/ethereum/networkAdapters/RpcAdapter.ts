@@ -9,7 +9,8 @@ import {
   isHex,
   padHex,
   redactUrls,
-  removeHexPrefix
+  removeHexPrefix,
+  shortenText
 } from '../../common/utils'
 import ETH_BAL_CHECKER_ABI from '../abi/ETH_BAL_CHECKER_ABI.json'
 import { EthereumEngine } from '../EthereumEngine'
@@ -385,10 +386,11 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
           }
           return contractCallRes
         }).catch((e: unknown) => {
-          // ethers quotes the keyed server URL in its errors:
+          // ethers quotes the keyed server URL in its errors, along with the
+          // request, which names every token:
           throw new Error(
-            `All rpc servers failed eth balance checks: ${String(
-              redactUrls(e, this.config.servers)
+            `All rpc servers failed eth balance checks: ${shortenText(
+              String(redactUrls(e, this.config.servers))
             )}`
           )
         })

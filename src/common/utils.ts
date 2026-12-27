@@ -347,6 +347,16 @@ export function safeErrorMessage(e?: Error): string {
 }
 
 /**
+ * Cuts the middle out of a long text, so an error that quotes a whole request
+ * or reply still logs its reason, which can sit at either end.
+ */
+export function shortenText(text: string, limit: number = 400): string {
+  if (text.length <= limit) return text
+  const half = Math.floor(limit / 2)
+  return `${text.slice(0, half)} ... ${text.slice(-half)}`
+}
+
+/**
  * Merges several JSON objects deeply,
  * preferring the items from later objects.
  */

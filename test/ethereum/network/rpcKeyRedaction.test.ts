@@ -136,6 +136,16 @@ describe('RpcAdapter keyed servers', function () {
 
     try {
       const { engine, lines } = makeEngine(async () => fail())
+      // The request names every token, and ethers quotes the request:
+      for (let i = 0; i < 200; i++) {
+        const tokenId = i.toString(16).padStart(40, '0')
+        engine.allTokensMap[tokenId] = {
+          currencyCode: `T${i}`,
+          denominations: [{ multiplier: '1', name: `T${i}` }],
+          displayName: `Token ${i}`,
+          networkLocation: { contractAddress: `0x${tokenId}` }
+        }
+      }
       const adapter = new RpcAdapter(engine, {
         type: 'rpc',
         servers: [`http://127.0.0.1:${port}/{{alchemyApiKey}}`],
@@ -149,7 +159,10 @@ describe('RpcAdapter keyed servers', function () {
         (error: unknown) => error
       )
 
+      assert.include(String(error), 'All rpc servers failed eth balance checks')
       assert.include(String(error), '"url":"127.0.0.1"')
+      assert.include(String(error), 'code=CALL_EXCEPTION')
+      assert.isBelow(String(error).length, 500)
       assertNoSecret([...lines, String(error), (error as Error).stack ?? ''])
     } finally {
       close()
