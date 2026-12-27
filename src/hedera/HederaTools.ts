@@ -4,6 +4,7 @@ import { entropyToMnemonic, validateMnemonic } from 'bip39'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeFetchFunction,
   EdgeIo,
@@ -16,6 +17,7 @@ import {
 } from 'edge-core-js/types'
 import { base16 } from 'rfc4648'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
 import {
@@ -59,9 +61,31 @@ export class HederaTools implements EdgeCurrencyTools {
     return keys.mnemonic ?? keys.privateKey
   }
 
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { pluginId } = this.currencyInfo
+    const keys = asHederaPrivateKeys(pluginId)(privateWalletInfo.keys)
+    // HashPack imports the DER form. The phrase alone may not restore this
+    // account there, since `importPrivateKey` uses a legacy derivation:
+    return makeKeyParts([
+      { name: 'mnemonic', value: keys.mnemonic, secret: true },
+      { name: 'privateKey', value: keys.privateKey, secret: true }
+    ])
+  }
+
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {
     const { keys } = asSafeHederaWalletInfo(publicWalletInfo)
     return keys.publicKey
+  }
+
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeHederaWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'publicKey', value: keys.publicKey, secret: false }
+    ])
   }
 
   async createPrivateKey(walletType: string): Promise<JsonObject> {

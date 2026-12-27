@@ -4,6 +4,7 @@ import { entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from 'bip39'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeIo,
   EdgeMetaToken,
@@ -14,6 +15,7 @@ import {
 } from 'edge-core-js/types'
 import { base16 } from 'rfc4648'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
 import { getLegacyDenomination, mergeDeeply } from '../common/utils'
@@ -98,9 +100,29 @@ export class CardanoTools implements EdgeCurrencyTools {
     return keys.mnemonic
   }
 
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { pluginId } = this.currencyInfo
+    const keys = asCardanoPrivateKeys(pluginId)(privateWalletInfo.keys)
+    return makeKeyParts([
+      { name: 'mnemonic', value: keys.mnemonic, secret: true }
+    ])
+  }
+
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {
     const { keys } = asSafeCardanoWalletInfo(publicWalletInfo)
     return keys.publicKey
+  }
+
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeCardanoWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.bech32Address, secret: false },
+      { name: 'rootPublicKey', value: keys.publicKey, secret: true }
+    ])
   }
 
   async importPrivateKey(mnemonic: string): Promise<JsonObject> {

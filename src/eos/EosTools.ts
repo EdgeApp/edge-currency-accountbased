@@ -12,6 +12,7 @@ import { div, toFixed } from 'biggystring'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeFetchFunction,
   EdgeIo,
@@ -23,6 +24,7 @@ import {
   EdgeWalletInfo
 } from 'edge-core-js/types'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { asyncWaterfall } from '../common/promiseUtils'
 import {
@@ -83,11 +85,22 @@ export class EosTools implements EdgeCurrencyTools {
   ): Promise<string> {
     const keys = asEosPrivateKeys(privateWalletInfo.keys)
     let out = ''
-    // usage of eosOwnerKey must be protected by conditional
-    // checking for its existence
-    out += 'owner key\n' + String(keys.eosOwnerKey) + '\n\n'
-    out += 'active key\n' + String(keys.eosKey) + '\n\n'
+    // Imported wallets only have an active key:
+    if (keys.eosOwnerKey != null) {
+      out += 'owner key\n' + keys.eosOwnerKey + '\n\n'
+    }
+    out += 'active key\n' + keys.eosKey + '\n\n'
     return out
+  }
+
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const keys = asEosPrivateKeys(privateWalletInfo.keys)
+    return makeKeyParts([
+      { name: 'ownerKey', value: keys.eosOwnerKey, secret: true },
+      { name: 'activeKey', value: keys.eosKey, secret: true }
+    ])
   }
 
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {
@@ -101,6 +114,16 @@ export class EosTools implements EdgeCurrencyTools {
       out += 'active publicKey\n' + String(keys.publicKey) + '\n\n'
     }
     return out
+  }
+
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeEosWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'activePublicKey', value: keys.publicKey, secret: false },
+      { name: 'ownerPublicKey', value: keys.ownerPublicKey, secret: false }
+    ])
   }
 
   async importPrivateKey(privateKey: string): Promise<Object> {

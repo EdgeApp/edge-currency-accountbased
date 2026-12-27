@@ -5,6 +5,7 @@ import * as ed25519 from 'ed25519-hd-key'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeIo,
   EdgeMetaToken,
@@ -15,6 +16,7 @@ import {
 import { serialize } from 'uri-js'
 import parse from 'url-parse'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { makeMetaTokens } from '../common/tokenHelpers'
 import { parseUriCommon } from '../common/uriHelpers'
@@ -66,9 +68,28 @@ export class StellarTools implements EdgeCurrencyTools {
     return `${mnemonicString}Secret key:\n${keys.stellarKey}`
   }
 
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const keys = asStellarPrivateKeys(privateWalletInfo.keys)
+    return makeKeyParts([
+      { name: 'mnemonic', value: keys.stellarMnemonic, secret: true },
+      { name: 'privateKey', value: keys.stellarKey, secret: true }
+    ])
+  }
+
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {
     const { keys } = asSafeStellarWalletInfo(publicWalletInfo)
     return keys.publicKey
+  }
+
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeStellarWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'address', value: keys.publicKey, secret: false }
+    ])
   }
 
   /**

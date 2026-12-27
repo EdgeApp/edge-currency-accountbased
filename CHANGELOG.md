@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- added: `getDisplayPrivateKeyParts` currency tools method, with one named part per private key value
+- added: `getDisplayPublicKeyParts` currency tools method for every currency except Zano, with one named part per public key value
+- changed: (Filecoin) Show a wallet's private and public keys without waiting for its engine to load
+- fixed: (EOS, Telos, WAX) Stop showing "undefined" as the owner key in the private key display of a wallet that has no owner key
+
 ## 4.111.0 (2026-12-16)
 
 - added: (Zcash) Custom lightwalletd server setting for wallet sync; when enabled, wallets sync through the first custom server

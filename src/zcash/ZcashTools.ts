@@ -4,6 +4,7 @@ import { Buffer } from 'buffer'
 import {
   EdgeCurrencyInfo,
   EdgeCurrencyTools,
+  EdgeDisplayKeyPart,
   EdgeEncodeUri,
   EdgeIo,
   EdgeMetaToken,
@@ -14,6 +15,7 @@ import {
 } from 'edge-core-js/types'
 import { base64url } from 'rfc4648'
 
+import { makeKeyParts } from '../common/displayKeyParts'
 import { PluginEnvironment } from '../common/innerPlugin'
 import { asIntegerString } from '../common/types'
 import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
@@ -67,9 +69,30 @@ export class ZcashTools implements EdgeCurrencyTools {
     return `Seed Phrase:\n${keys.mnemonic}\n\nBirthday Height:\n${keys.birthdayHeight}`
   }
 
+  async getDisplayPrivateKeyParts(
+    privateWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { pluginId } = this.currencyInfo
+    const keys = asZcashPrivateKeys(pluginId)(privateWalletInfo.keys)
+    return makeKeyParts([
+      { name: 'mnemonic', value: keys.mnemonic, secret: true },
+      { name: 'birthdayHeight', value: keys.birthdayHeight, secret: false }
+    ])
+  }
+
   async getDisplayPublicKey(publicWalletInfo: EdgeWalletInfo): Promise<string> {
     const { keys } = asSafeZcashWalletInfo(publicWalletInfo)
     return keys.publicKey
+  }
+
+  async getDisplayPublicKeyParts(
+    publicWalletInfo: EdgeWalletInfo
+  ): Promise<EdgeDisplayKeyPart[]> {
+    const { keys } = asSafeZcashWalletInfo(publicWalletInfo)
+    return makeKeyParts([
+      { name: 'viewingKey', value: keys.publicKey, secret: true },
+      { name: 'birthdayHeight', value: keys.birthdayHeight, secret: false }
+    ])
   }
 
   async getNewWalletBirthdayBlockheight(): Promise<number> {
