@@ -862,6 +862,15 @@ export class CurrencyEngine<
     this.tasks.delete(name)
   }
 
+  /**
+   * Stops and forgets every periodic task. A stopped task that is still
+   * running delays its next start until it returns, so an engine that may
+   * have one stuck can call this and then schedule its tasks afresh.
+   */
+  protected clearLoops(): void {
+    for (const name of [...this.tasks.keys()]) this.removeFromLoop(name)
+  }
+
   // Called by EthereumNetwork
   getTokenInfo(tokenId: EdgeTokenId): EdgeToken | undefined {
     if (tokenId == null) return undefined
