@@ -1169,6 +1169,16 @@ export class CurrencyEngine<
   async saveTx(edgeTransaction: EdgeTransaction): Promise<void> {
     // add the transaction to disk and fire off callback (alert in GUI)
     this.addTransaction(edgeTransaction.tokenId, edgeTransaction)
+    this.logSavedTx(edgeTransaction)
+
+    this.sendTransactionEvents()
+  }
+
+  /**
+   * Logs what saveTx is about to report. An engine whose transactions hold
+   * private details overrides this to leave them out.
+   */
+  protected logSavedTx(edgeTransaction: EdgeTransaction): void {
     this.transactionEvents.forEach(txEvent =>
       this.warn(
         `executing back in saveTx and this.transactionsChangedArray is: ${cleanTxLogs(
@@ -1176,8 +1186,6 @@ export class CurrencyEngine<
         )}`
       )
     )
-
-    this.sendTransactionEvents()
   }
 
   //

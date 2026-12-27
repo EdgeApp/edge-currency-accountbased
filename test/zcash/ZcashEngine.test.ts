@@ -471,3 +471,125 @@ describe('ZcashEngine max spendable', function () {
     }
   })
 })
+
+describe('ZcashEngine logs', function () {
+  it('keeps the payment URI out of the log', async function () {
+    const { log, infos, warnings } = makeRecordingLog()
+    const engine = await makeEngine(
+      { proposeFulfillingPaymentURI: async () => proposal },
+      true,
+      log
+    )
+    await engine.makeSpend({
+      ...spendInfo,
+      otherParams: { zip321Uri: `zcash:${ADDRESS}?amount=0.0001&memo=c2VjcmV0` }
+    })
+    const lines = [...infos, ...warnings]
+    expect(lines).to.include('[ZEC propose] Using the payment URI')
+    expect(lines.filter(line => line.includes('memo='))).deep.equals([])
+  })
+
+  it('logs the fee of a proposal, without the proposal itself', async function () {
+    const { log, infos, warnings } = makeRecordingLog()
+    const engine = await makeEngine(
+      { proposeTransfer: async () => proposal },
+      true,
+      log
+    )
+    await engine.makeSpend(spendInfo)
+    const lines = [...infos, ...warnings]
+    expect(lines).to.include('[ZEC propose] Proposal ready, fee 10000')
+    expect(
+      lines.filter(
+        line =>
+          line.includes('proposalBase64') ||
+          line.includes(proposal.proposalBase64)
+      )
+    ).deep.equals([])
+  })
+
+  it('logs a broadcast by its txid, without the signed transaction', async function () {
+    const { log, infos, warnings } = makeRecordingLog()
+    const engine = await makeEngine(
+      { broadcastTransfer: async txid => txid },
+      true,
+      log
+    )
+    const signedTx = {
+      txid: 'fake-txid',
+      signedTx: 'fake-signed-tx',
+      otherParams: {}
+    } as unknown as EdgeTransaction
+    await engine.broadcastTx(signedTx)
+    expect(infos).to.include('SUCCESS broadcastTx fake-txid')
+    expect(
+      [...infos, ...warnings].filter(line => line.includes('fake-signed-tx'))
+    ).deep.equals([])
+  })
+
+  it('names the transaction whose broadcast failed', async function () {
+    const { log, warnings } = makeRecordingLog()
+    const engine = await makeEngine(
+      {
+        broadcastTransfer: async () => {
+          throw new Error('Server refused')
+        }
+      },
+      true,
+      log
+    )
+    const signedTx = {
+      txid: 'fake-txid',
+      signedTx: 'fake-signed-tx',
+      otherParams: {}
+    } as unknown as EdgeTransaction
+    const error = await rejection(engine.broadcastTx(signedTx))
+    expect(error.message).equals('Server refused')
+    expect(
+      warnings.filter(line => line.includes('broadcastTx fake-txid failed'))
+    ).has.length(1)
+  })
+
+  it('saves a sent transaction, logging only its txid', async function () {
+    const { log, infos, warnings } = makeRecordingLog()
+    const saved: string[] = []
+    const engine = await makeEngine({}, true, log, {
+      ...fakeEngineCallbacks,
+      onTransactions(events) {
+        saved.push(...events.map(event => event.transaction.txid))
+      }
+    })
+    await engine.saveTx({
+      blockHeight: 0,
+      currencyCode: 'ZEC',
+      date: 1,
+      isSend: true,
+      memos: [],
+      nativeAmount: '-20000',
+      networkFee: '10000',
+      networkFees: [],
+      ourReceiveAddresses: [],
+      signedTx: 'fake-signed-tx',
+      spendTargets: [
+        {
+          currencyCode: 'ZEC',
+          memo: undefined,
+          nativeAmount: '10000',
+          publicAddress: ADDRESS,
+          uniqueIdentifier: undefined
+        }
+      ],
+      tokenId: null,
+      txid: 'fake-txid',
+      walletId: 'wallet-1'
+    })
+    expect(saved).deep.equals(['fake-txid'])
+    const lines = [...infos, ...warnings]
+    expect(lines).to.include('saveTx fake-txid')
+    expect(
+      lines.filter(
+        line => line.includes('fake-signed-tx') || line.includes(ADDRESS)
+      )
+    ).deep.equals([])
+  })
+})

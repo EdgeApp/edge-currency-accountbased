@@ -28,7 +28,7 @@ import type {
 
 import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
-import { cleanTxLogs, getOtherParams, matchJson } from '../common/utils'
+import { getOtherParams, matchJson } from '../common/utils'
 import type { ZcashIo, ZcashSynchronizer } from './zcashIo'
 import { isIronwoodMigrationSpend, mapMigrationStatus } from './zcashMigration'
 import { makeZcashSyncTracker, ZcashSyncTracker } from './ZcashSyncTracker'
@@ -973,7 +973,7 @@ export class ZcashEngine extends CurrencyEngine<
     const zip321Uri: string | undefined = (edgeSpendInfo.otherParams as any)
       ?.zip321Uri
     if (zip321Uri != null) {
-      this.log(`[ZEC propose] zip321Uri ${zip321Uri}`)
+      this.log('[ZEC propose] Using the payment URI')
     }
 
     const proposal =
@@ -992,9 +992,7 @@ export class ZcashEngine extends CurrencyEngine<
     this.logSpendAllowed()
 
     const networkFee = proposal.totalFee
-    this.log(
-      '[ZEC propose] proposal result ' + JSON.stringify(proposal, null, 2)
-    )
+    this.log(`[ZEC propose] Proposal ready, fee ${networkFee}`)
 
     const totalTxAmount = add(nativeAmount, networkFee)
 
@@ -1094,18 +1092,26 @@ export class ZcashEngine extends CurrencyEngine<
       }
       edgeTransaction.date = Date.now() / 1000
 
-      this.warn(`SUCCESS broadcastTx\n${cleanTxLogs(edgeTransaction)}`)
+      this.log(`SUCCESS broadcastTx ${edgeTransaction.txid}`)
     } catch (e: unknown) {
       // A not-yet-spendable refusal only needs waiting, and is logged already:
       if (asMaybePendingFundsError(e) == null) {
         this.warn(
-          'FAILURE broadcastTx failed: ',
+          `FAILURE broadcastTx ${edgeTransaction.txid} failed: `,
           e instanceof Error ? e : new Error(String(e))
         )
       }
       throw e
     }
     return edgeTransaction
+  }
+
+  /**
+   * Logs only the txid: a shielded payment's recipient, amount and raw
+   * transaction stay out of support logs.
+   */
+  protected logSavedTx(edgeTransaction: EdgeTransaction): void {
+    this.log(`saveTx ${edgeTransaction.txid}`)
   }
 
   async getAddresses(): Promise<EdgeAddress[]> {
