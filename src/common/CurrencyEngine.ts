@@ -98,6 +98,7 @@ export class CurrencyEngine<
 
   transactionListDirty: boolean
   transactionsLoaded: boolean
+  private transactionsLoading?: Promise<void>
   transactionList: TransactionList
   txIdMap: TxidMap // Maps txid to index of tx in
   txIdList: TxidList // Map of array of txids in chronological order
@@ -368,8 +369,21 @@ export class CurrencyEngine<
       this.log('Transactions already loaded')
       return
     }
-    this.transactionsLoaded = true
+    // A caller that arrives during the read must wait for it. A save would
+    // otherwise replace the stored history with a partial list:
+    if (this.transactionsLoading == null) {
+      this.transactionsLoading = this.readTransactions()
+        .then(() => {
+          this.transactionsLoaded = true
+        })
+        .finally(() => {
+          this.transactionsLoading = undefined
+        })
+    }
+    await this.transactionsLoading
+  }
 
+  private async readTransactions(): Promise<void> {
     const disklet = this.walletLocalDisklet
 
     let txIdList: TxidList | undefined

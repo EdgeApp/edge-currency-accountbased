@@ -7,6 +7,7 @@
 - changed: (HyperEVM) Show the network name as "HyperEVM"
 - fixed: (EVM) Accelerated transactions report their new fee in `networkFees`
 - fixed: Retry failed transaction saves
+- fixed: Saving while stored transactions load no longer drops history
 - removed: (HyperEVM) Unsupported Routescan server
 
 ## 4.96.1 (2026-09-29)
