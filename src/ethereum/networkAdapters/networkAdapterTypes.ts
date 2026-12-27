@@ -121,7 +121,8 @@ export abstract class NetworkAdapter<
   abstract multicastRpc:
     | ((
         method: string,
-        params: any[]
+        params: any[],
+        rateLimitRetries?: number
       ) => Promise<{ result: any; server: string }>)
     | null
 

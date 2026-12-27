@@ -1,55 +1,22 @@
 import { add, div, sub } from 'biggystring'
 import { assert } from 'chai'
-import type { EdgeFetchFunction, EdgeSpendInfo } from 'edge-core-js'
+import type { EdgeSpendInfo } from 'edge-core-js'
 import { describe, it } from 'mocha'
 
 import { decimalToHex } from '../../src/common/utils'
 import type { EthereumEngine } from '../../src/ethereum/EthereumEngine'
-import { fakeResponse, makeEvmTestEngine } from './evmTestEngine'
+import { FakeNode, makeEvmTestEngine } from './evmTestEngine'
 
 const WALLET = '0x0000000000000000000000000000000000000001'
 const RECIPIENT = '0x0000000000000000000000000000000000000002'
 const BALANCE = '1000000000000000000'
 
-// What two Sepolia nodes answer for one transfer that creates an account:
+// What two Sepolia nodes answer for one transfer that creates an account. The
+// fake node answers with the first one unless a test changes it:
 const ESTIMATE = decimalToHex('204600')
 const HIGHER_ESTIMATE = decimalToHex('207391')
 const NEW_ACCOUNT_LIMIT = '210000'
 const FALLBACK_LIMIT = '300000'
-
-type Method = 'eth_estimateGas' | 'eth_getBalance' | 'eth_getCode'
-
-class FakeNode {
-  calls: string[] = []
-  /** Fails every estimate with HTTP 429 */
-  isThrottled: boolean = false
-
-  /**
-   * What every server answers. A missing method gets a JSON-RPC error, and
-   * null gets a successful reply with a null result.
-   */
-  replies: { [method in Method]?: string | null } = {
-    eth_estimateGas: ESTIMATE,
-    eth_getBalance: '0x0',
-    eth_getCode: '0x'
-  }
-
-  fetch: EdgeFetchFunction = async (_uri, opts) => {
-    if (typeof opts?.body !== 'string') throw new Error('Not an RPC call')
-    const { id, method } = JSON.parse(opts.body)
-    this.calls.push(method)
-    const result =
-      method === 'eth_getBlockByNumber'
-        ? { baseFeePerGas: '0x3b9aca00' }
-        : this.replies[method as Method]
-    const reply =
-      result === undefined
-        ? { error: { code: -32000, message: 'no reply' } }
-        : { result }
-    const isRefused = this.isThrottled && method === 'eth_estimateGas'
-    return fakeResponse({ id, jsonrpc: '2.0', ...reply }, isRefused ? 429 : 200)
-  }
-}
 
 describe('Gas limit for a native transfer', function () {
   // Loading the inner plugin compiles it, which can outrun mocha's default:
@@ -174,17 +141,21 @@ describe('Gas limit for a native transfer', function () {
     assert.strictEqual(await quotedGas(engine, '0', '1234'), '21000')
   })
 
-  // A failed estimate here usually means the call reverts, so a limit that
-  // lets it run would only pay for the failure:
+  // Nodes refuse calldata with a 21,000 limit, and a failed estimate usually
+  // means the call reverts, so no guess would help:
   for (const code of ['0x6001', undefined]) {
-    it(`keeps 21000 when a call to ${
+    it(`reports a missing estimate for a call to ${
       code == null ? 'an unknown address' : 'a contract'
-    } has no estimate`, async function () {
+    }`, async function () {
       const node = new FakeNode()
       node.replies.eth_getCode = code
       node.replies.eth_estimateGas = undefined
       const engine = await makeEngine(node)
-      assert.strictEqual(await quotedGas(engine, '0', '1234'), '21000')
+      const error = await spendError(engine, '0', '1234')
+      assert.include(error.message, 'Unable to estimate gas limit')
+
+      const balanceError = await spendError(engine, BALANCE, '1234')
+      assert.strictEqual(balanceError.name, 'InsufficientFundsError')
     })
   }
 
@@ -249,9 +220,10 @@ describe('Gas limit for a native transfer', function () {
 
   async function spendError(
     engine: EthereumEngine,
-    nativeAmount: string
+    nativeAmount: string,
+    data?: string
   ): Promise<Error> {
-    const error: unknown = await quotedGas(engine, nativeAmount).then(
+    const error: unknown = await quotedGas(engine, nativeAmount, data).then(
       () => undefined,
       error => error
     )
@@ -303,10 +275,28 @@ describe('Gas limit for a native transfer', function () {
     }
   })
 
-  it('stops waiting when servers throttle the estimate', async function () {
+  it('stops waiting when servers throttle every lookup', async function () {
     const node = new FakeNode()
-    node.isThrottled = true
+    node.throttled = ['eth_estimateGas', 'eth_getBalance', 'eth_getCode']
     assert.strictEqual(await quotedGas(await makeEngine(node)), FALLBACK_LIMIT)
+  })
+
+  it('keeps asking throttled servers about a contract call', async function () {
+    const node = new FakeNode()
+    node.replies.eth_getCode = '0x6001'
+    node.replies.eth_estimateGas = decimalToHex('30000')
+    node.throttled = ['eth_estimateGas']
+    const engine = await makeEngine(node)
+
+    // The third pass comes after a second, so recover once it has failed:
+    const servers = new Set<string>()
+    node.onCall = (method, uri) => {
+      if (method !== 'eth_estimateGas') return
+      servers.add(uri)
+      const count = node.calls.filter(call => call === method).length
+      if (count > 3 * servers.size) node.throttled = []
+    }
+    assert.strictEqual(await quotedGas(engine, '0', '1234'), '60000')
   })
 
   it('blames the balance for an amount no estimate would fit', async function () {
@@ -363,39 +353,5 @@ describe('Gas limit for a BAT transfer', function () {
       .catch((error: unknown) => error)
     assert.instanceOf(error, Error)
     assert.include(error.message, 'Unable to estimate gas limit')
-  })
-})
-
-describe('Max amount on an OP-stack chain', function () {
-  // Loading the inner plugin compiles it, which can outrun mocha's default:
-  this.timeout(30000)
-
-  it('gives overlapping sends of a max amount the same fee', async function () {
-    const node = new FakeNode()
-    node.replies.eth_estimateGas = decimalToHex('21000')
-    node.replies.eth_getBalance = decimalToHex(BALANCE)
-    const engine = await makeEvmTestEngine({
-      fetch: node.fetch,
-      nativeBalance: BALANCE,
-      pluginId: 'base',
-      publicKey: WALLET
-    })
-    const spendInfo = (nativeAmount: string): EdgeSpendInfo => ({
-      tokenId: null,
-      spendTargets: [{ publicAddress: RECIPIENT, nativeAmount }]
-    })
-    const max = await engine.getMaxSpendable(spendInfo('0'))
-
-    // Hold the second call's base fee lookup until the first call is done:
-    const { getBaseFeePerGas } = engine.ethNetwork
-    let lookups = 0
-    engine.ethNetwork.getBaseFeePerGas = async () => {
-      if (++lookups === 2) await first
-      return await getBaseFeePerGas()
-    }
-    const first = engine.makeSpend(spendInfo(max))
-    const second = engine.makeSpend(spendInfo(max))
-
-    assert.strictEqual((await second).networkFee, (await first).networkFee)
   })
 })

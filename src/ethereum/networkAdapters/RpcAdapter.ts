@@ -136,17 +136,12 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
 
   multicastRpc = async (
     method: string,
-    params: any[]
+    params: any[],
+    rateLimitRetries?: number
   ): Promise<{ result: any; server: string }> => {
     const {
       chainParams: { chainId }
     } = this.ethEngine.networkInfo
-
-    // Every node refuses an estimate for a call that would fail, which leaves
-    // nothing to wait for behind one throttled server. The engine has a
-    // fallback, so ask the servers only once more:
-    const rateLimitRetries =
-      method === 'eth_estimateGas' ? 1 : this.rateLimitRetries
 
     return await this.serialServers(async baseUrl => {
       const result = await this.fetchPostRPC(method, params, chainId, baseUrl)

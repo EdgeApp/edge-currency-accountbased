@@ -272,10 +272,18 @@ export class EthereumNetwork {
     return broadcastResults
   }
 
-  multicastRpc = async (method: RpcMethod, params: any[]): Promise<any> => {
+  /**
+   * Asks one server after another. Throttled servers are retried until one
+   * answers, unless `rateLimitRetries` sets a limit.
+   */
+  multicastRpc = async (
+    method: RpcMethod,
+    params: any[],
+    rateLimitRetries?: number
+  ): Promise<any> => {
     const funcs = this.qualifyNetworkAdapters('multicastRpc').map(
       adapter => async () => {
-        return await adapter.multicastRpc(method, params)
+        return await adapter.multicastRpc(method, params, rateLimitRetries)
       }
     )
 
