@@ -8,8 +8,12 @@ import {
   PolkadotNetworkInfo
 } from '../polkadotTypes'
 
-const networkInfo: PolkadotNetworkInfo = {
-  rpcNodes: ['wss://polkadot-asset-hub-rpc.polkadot.io'],
+export const polkadotNetworkInfo: PolkadotNetworkInfo = {
+  rpcNodes: [
+    'wss://polkadot-asset-hub-rpc.polkadot.io',
+    'wss://asset-hub-polkadot-rpc.n.dwellir.com',
+    'wss://dot-rpc.stakeworld.io/assethub'
+  ],
   ss58Format: 0,
   subscanBaseUrls: [
     'https://polkadot.api.subscan.io/api',
@@ -55,7 +59,7 @@ export const polkadot = makeOuterPlugin<
 >({
   currencyInfo,
   asInfoPayload: asPolkadotInfoPayload,
-  networkInfo,
+  networkInfo: polkadotNetworkInfo,
 
   checkEnvironment: () => {
     if (global.BigInt == null) {
