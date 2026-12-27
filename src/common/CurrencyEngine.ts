@@ -45,6 +45,7 @@ import {
 } from './types'
 import {
   cleanTxLogs,
+  makeMutex,
   matchJson,
   normalizeAddress,
   safeErrorMessage
@@ -112,6 +113,8 @@ export class CurrencyEngine<
     { causes: Set<string>; count: number }
   >()
 
+  /** An older save must not finish after a newer one. */
+  private readonly saveMutex = makeMutex()
   walletId: string
   log: EdgeLog
   warn: (message: string, e?: Error) => void
@@ -805,6 +808,10 @@ export class CurrencyEngine<
    * Save the wallet data store.
    */
   protected async saveWalletLoop(): Promise<void> {
+    await this.saveMutex(async () => await this.saveWalletFiles())
+  }
+
+  private async saveWalletFiles(): Promise<void> {
     if (this.transactionListDirty) await this.loadTransactions()
 
     // Take both files from the same moment. The wallet data can say how far

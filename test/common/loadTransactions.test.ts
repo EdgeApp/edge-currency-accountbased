@@ -3,6 +3,7 @@ import { describe, it } from 'mocha'
 
 import { CurrencyEngine } from '../../src/common/CurrencyEngine'
 import { TRANSACTION_STORE_FILE } from '../../src/common/types'
+import { makeMutex } from '../../src/common/utils'
 import { fakeLog } from '../fake/fakeLog'
 
 /** Only the members the load and save reach through `this`. */
@@ -11,6 +12,7 @@ const makeEngine = (files: Map<string, string>): any =>
     currencyInfo: { currencyCode: 'TEST', pluginId: 'test' },
     error: () => {},
     problems: new Map(),
+    saveMutex: makeMutex(),
     getTxCheckpoint: () => '0',
     log: fakeLog,
     selectSeenTxCheckpoint: () => '0',

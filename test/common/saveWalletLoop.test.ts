@@ -3,6 +3,7 @@ import { describe, it } from 'mocha'
 
 import { CurrencyEngine } from '../../src/common/CurrencyEngine'
 import { DATA_STORE_FILE, TRANSACTION_STORE_FILE } from '../../src/common/types'
+import { makeMutex } from '../../src/common/utils'
 import { fakeLog } from '../fake/fakeLog'
 
 /** Only the members `saveWalletLoop` reaches through `this`. */
@@ -10,6 +11,7 @@ const makeEngine = (failing: Set<string>, saved: Map<string, string>): any =>
   Object.assign(Object.create(CurrencyEngine.prototype), {
     error: () => {},
     problems: new Map(),
+    saveMutex: makeMutex(),
     loadTransactions: async () => {},
     log: fakeLog,
     otherData: { cursor: 5 },
@@ -87,6 +89,27 @@ describe('saveWalletLoop', function () {
       engine.logProblem('error', 'topic', 'It failed:', `request ${i}`)
     }
     assert.equal(errors, 10)
+  })
+
+  it('never lets an older save finish after a newer one', async function () {
+    const saved = new Map<string, string>()
+    const engine = makeEngine(new Set(), saved)
+    const { setText } = engine.walletLocalDisklet
+    let delay = 20
+    engine.walletLocalDisklet.setText = async (path: string, text: string) => {
+      await new Promise(resolve => setTimeout(resolve, delay))
+      await setText(path, text)
+    }
+
+    const older = engine.saveWalletLoop()
+    await new Promise(resolve => setTimeout(resolve, 1))
+    delay = 0
+    engine.otherData = { cursor: 0 }
+    engine.walletLocalDataDirty = true
+    await Promise.all([older, engine.saveWalletLoop()])
+    assert.deepEqual(JSON.parse(saved.get(DATA_STORE_FILE) ?? ''), {
+      otherData: { cursor: 0 }
+    })
   })
 
   it('saves changes made during a save on the next pass', async function () {
