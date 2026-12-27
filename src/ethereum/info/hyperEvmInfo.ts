@@ -163,7 +163,7 @@ const currencyInfo: EdgeCurrencyInfo = {
   customFeeTemplate: evmCustomFeeTemplate,
   customTokenTemplate: evmCustomTokenTemplate,
   assetDisplayName: 'HYPE',
-  chainDisplayName: 'HYPE',
+  chainDisplayName: 'HyperEVM',
   memoOptions: evmMemoOptions,
   pluginId: 'hyperevm',
   walletType: 'wallet:hyperevm',
