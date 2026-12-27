@@ -53,6 +53,8 @@ import { validateMemos } from './validateMemos'
 
 const SAVE_DATASTORE_MILLISECONDS = 10000
 const MAX_TRANSACTIONS = 2500
+/** A problem whose text always changes must not log forever. */
+const MAX_LOGGED_CAUSES = 10
 const DROPPED_TX_TIME_GAP = 3600 * 24 // 1 Day
 
 interface TxidList {
@@ -103,6 +105,12 @@ export class CurrencyEngine<
   currencyInfo: EdgeCurrencyInfo
   currentSettings: any
   private readonly tasks = new Map<string, PeriodicTask>()
+  /** Problems that have not cleared yet, by topic. */
+  private readonly problems = new Map<
+    string,
+    { causes: Set<string>; count: number }
+  >()
+
   walletId: string
   log: EdgeLog
   warn: (message: string, e?: Error) => void
@@ -749,47 +757,107 @@ export class CurrencyEngine<
   }
 
   /**
+   * Logs a problem that can repeat on every pass once per distinct cause.
+   */
+  protected logProblem(
+    level: 'warn' | 'error',
+    topic: string,
+    message: string,
+    error?: unknown
+  ): void {
+    const { causes, count } = this.problems.get(topic) ?? {
+      causes: new Set<string>(),
+      count: 0
+    }
+    this.problems.set(topic, { causes, count: count + 1 })
+
+    // Servers are tried in random order, so the URL does not make it new:
+    const cause = `${message} ${String(error)}`.replace(/https?:\/\/\S+/g, '')
+    if (causes.has(cause) || causes.size >= MAX_LOGGED_CAUSES) return
+    causes.add(cause)
+    const label = count > 0 ? `${message} (failure ${count + 1})` : message
+    this.log[level](label, error ?? '')
+  }
+
+  /** Call this when the topic works, so the next problem is logged again. */
+  protected clearProblem(topic: string): void {
+    const problem = this.problems.get(topic)
+    if (problem == null) return
+    this.problems.delete(topic)
+    this.log(`Recovered: ${topic}, after ${problem.count} failures`)
+  }
+
+  /**
    * Save the wallet data store.
    */
   protected async saveWalletLoop(): Promise<void> {
-    const disklet = this.walletLocalDisklet
-    const promises = []
-    if (this.transactionListDirty) {
-      await this.loadTransactions()
-      this.log('transactionListDirty. Saving...')
-      let jsonString = JSON.stringify(this.transactionList)
-      promises.push(
-        disklet.setText(TRANSACTION_STORE_FILE, jsonString).catch(e => {
-          this.error('Error saving transactionList ', e)
-        })
-      )
-      jsonString = JSON.stringify(this.txIdList)
-      promises.push(
-        disklet.setText(TXID_LIST_FILE, jsonString).catch(e => {
-          this.error('Error saving txIdList ', e)
-        })
-      )
-      jsonString = JSON.stringify(this.txIdMap)
-      promises.push(
-        disklet.setText(TXID_MAP_FILE, jsonString).catch(e => {
-          this.error('Error saving txIdMap ', e)
-        })
-      )
-      await Promise.all(promises)
-      this.transactionListDirty = false
-    }
+    if (this.transactionListDirty) await this.loadTransactions()
+
+    // Take both files from the same moment. The wallet data can say how far
+    // history was read, which must never run ahead of the saved transactions:
+    let walletLocalDataText: string | undefined
     if (this.walletLocalDataDirty) {
-      this.log('walletLocalDataDirty. Saving...')
+      if (!this.isRetryingSave()) this.log('walletLocalDataDirty. Saving...')
       this.walletLocalData.otherData = this.otherData
-      const jsonString = JSON.stringify(this.walletLocalData)
-      await disklet
-        .setText(DATA_STORE_FILE, jsonString)
-        .then(() => {
-          this.walletLocalDataDirty = false
-        })
-        .catch(e => {
-          this.error('Error saving walletLocalData ', e)
-        })
+      walletLocalDataText = JSON.stringify(this.walletLocalData)
+      this.walletLocalDataDirty = false
+    }
+
+    if (this.transactionListDirty) {
+      if (!this.isRetryingSave()) this.log('transactionListDirty. Saving...')
+      const files = {
+        transactionList: [TRANSACTION_STORE_FILE, this.transactionList],
+        txIdList: [TXID_LIST_FILE, this.txIdList],
+        txIdMap: [TXID_MAP_FILE, this.txIdMap]
+      } as const
+      // Changes made during the save set this again:
+      this.transactionListDirty = false
+      const results = await Promise.all(
+        Object.entries(files).map(
+          async ([name, [file, data]]) =>
+            await this.saveText(name, file, JSON.stringify(data))
+        )
+      )
+      if (results.includes(false)) {
+        // Try both again on the next pass:
+        this.transactionListDirty = true
+        if (walletLocalDataText != null) this.walletLocalDataDirty = true
+        return
+      }
+    }
+
+    if (
+      walletLocalDataText != null &&
+      !(await this.saveText(
+        'walletLocalData',
+        DATA_STORE_FILE,
+        walletLocalDataText
+      ))
+    ) {
+      this.walletLocalDataDirty = true
+    }
+  }
+
+  private isRetryingSave(): boolean {
+    return [...this.problems.keys()].some(topic => topic.startsWith('saving '))
+  }
+
+  /**
+   * Writes one file and returns whether that worked. The save loop retries a
+   * failure on every pass.
+   */
+  private async saveText(
+    name: string,
+    file: string,
+    text: string
+  ): Promise<boolean> {
+    try {
+      await this.walletLocalDisklet.setText(file, text)
+      this.clearProblem(`saving ${name}`)
+      return true
+    } catch (error: unknown) {
+      this.logProblem('error', `saving ${name}`, `Error saving ${name}`, error)
+      return false
     }
   }
 

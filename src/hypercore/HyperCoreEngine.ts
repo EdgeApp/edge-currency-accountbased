@@ -90,9 +90,6 @@ const HASH_LOOKUP_DELAY_MS = 1000
  */
 const MAX_NONCE_LEAD_MS = 24 * 60 * 60 * 1000
 
-/** A problem whose text always changes must not log forever. */
-const MAX_LOGGED_CAUSES = 10
-
 const HOUR_MS = 60 * 60 * 1000
 
 /** How many skipped history rows one log line names. */
@@ -290,12 +287,6 @@ export class HyperCoreEngine extends CurrencyEngine<
 
   private bridgePrices?: BridgePrices
 
-  /** Problems that have not cleared yet, by topic. */
-  private readonly problems = new Map<
-    string,
-    { causes: Set<string>; count: number }
-  >()
-
   /** Stand-in nonces known to be on the ledger. */
   private readonly settledNonces = new Set<string>()
 
@@ -321,37 +312,6 @@ export class HyperCoreEngine extends CurrencyEngine<
     const unresolvedNonces = this.otherData?.unresolvedNonces
     this.otherData = asHyperCoreWalletOtherData(raw)
     Object.assign(this.otherData.unresolvedNonces, unresolvedNonces)
-  }
-
-  /**
-   * Logs a problem that can repeat on every pass once per distinct cause.
-   */
-  private logProblem(
-    level: 'warn' | 'error',
-    topic: string,
-    message: string,
-    error?: unknown
-  ): void {
-    const { causes, count } = this.problems.get(topic) ?? {
-      causes: new Set<string>(),
-      count: 0
-    }
-    this.problems.set(topic, { causes, count: count + 1 })
-
-    // Servers are tried in random order, so the URL does not make it new:
-    const cause = `${message} ${String(error)}`.replace(/https?:\/\/\S+/g, '')
-    if (causes.has(cause) || causes.size >= MAX_LOGGED_CAUSES) return
-    causes.add(cause)
-    const label = count > 0 ? `${message} (failure ${count + 1})` : message
-    this.log[level](label, error ?? '')
-  }
-
-  /** Call this when the topic works, so the next problem is logged again. */
-  private clearProblem(topic: string): void {
-    const problem = this.problems.get(topic)
-    if (problem == null) return
-    this.problems.delete(topic)
-    this.log(`Recovered: ${topic}, after ${problem.count} failures`)
   }
 
   /** Logs which history rows are missing from the wallet, and why. */
