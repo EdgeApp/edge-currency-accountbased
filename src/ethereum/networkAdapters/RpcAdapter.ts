@@ -145,7 +145,7 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
       const result = await this.fetchPostRPC(method, params, chainId, baseUrl)
       // Check if successful http response was actually an error
       if (result.error != null) {
-        this.ethEngine.error(
+        this.ethEngine.warn(
           `Successful ${method} response object from ${
             parse(baseUrl).hostname
           } included an error ${JSON.stringify(result.error)}`
