@@ -8,6 +8,7 @@ import {
   asOptional,
   asString,
   asTuple,
+  asUndefined,
   asUnknown,
   asValue,
   Cleaner
@@ -48,9 +49,32 @@ export interface ReferenceBlock {
   timestamp: number
 }
 
+export interface TronResource {
+  available: number
+  total: number
+}
+
+/**
+ * The bandwidth pools are separate because the chain never combines them. It
+ * pays for a whole transaction from staked bandwidth, then from free bandwidth,
+ * and burns TRX when neither pool covers it alone. A TRX send that creates the
+ * recipient's account cannot use free bandwidth.
+ */
 export interface TronAccountResources {
-  BANDWIDTH: number
-  ENERGY: number
+  freeBandwidth: TronResource
+  stakedBandwidth: TronResource
+  energy: TronResource
+}
+
+export interface TronOtherMethods {
+  /**
+   * Queries what the account has left to spend, and its limits. Rejects if the
+   * read fails. An account that is not on chain yet has zeros.
+   *
+   * Add the two bandwidth pools only to show one number. The sum does not say
+   * whether a send is free, because one pool has to cover all of it.
+   */
+  getAccountResources: () => Promise<TronAccountResources>
 }
 
 export interface TronNetworkFees {
@@ -266,11 +290,27 @@ export const asTronBlockHeight = asObject({
   })
 })
 
+/**
+ * The node returns an empty `{}` for an account that is not on chain yet. Any
+ * field with a value fails this cleaner.
+ */
+export const asMissingAccount = asObject(asUndefined)
+
+/** What the node returns, with status 200, for a request it refused */
+export const asErrorResponse = asObject({ Error: asString })
+
+/**
+ * The node leaves out the optional fields when they are zero. `freeNetLimit`
+ * has to stay required, because an answer without it is an error or an account
+ * that is not on chain yet.
+ */
 export const asAccountResources = asObject({
-  freeNetUsed: asMaybe(asNumber, 0), // 983,
+  freeNetUsed: asOptional(asNumber, 0), // 983,
   freeNetLimit: asNumber, // 1500,
-  EnergyUsed: asMaybe(asNumber, 0),
-  EnergyLimit: asMaybe(asNumber, 0) // 474699462,
+  NetUsed: asOptional(asNumber, 0), // staked bandwidth
+  NetLimit: asOptional(asNumber, 0),
+  EnergyUsed: asOptional(asNumber, 0),
+  EnergyLimit: asOptional(asNumber, 0) // 474699462,
 })
 
 const asUnfrozenV2 = asArray(

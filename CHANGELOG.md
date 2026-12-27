@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- added: (Tron) `otherMethods.getAccountResources` to read energy, free bandwidth, and staked bandwidth, each as available and total
+- fixed: (Tron) Count staked bandwidth when quoting fees
+- fixed: (Tron) Stop overstating token send fees after unstaking energy that was already used
+
 ## 4.111.0 (2026-12-16)
 
 - added: (Zcash) Custom lightwalletd server setting for wallet sync; when enabled, wallets sync through the first custom server
