@@ -240,8 +240,9 @@ export class ZcashEngine extends CurrencyEngine<
   }
 
   initSubscriptions(): void {
-    if (this.synchronizer == null) return
-    this.synchronizer.on('update', async payload => {
+    const { synchronizer } = this
+    if (synchronizer == null) return
+    synchronizer.on('update', async payload => {
       const { scanProgress, networkBlockHeight } = payload
       this.updateBlockHeight(networkBlockHeight)
 
@@ -262,10 +263,10 @@ export class ZcashEngine extends CurrencyEngine<
       this.syncTracker.updateProgress(scanProgress)
       await this.checkAutoshielding()
     })
-    this.synchronizer.on('statusChanged', async payload => {
+    synchronizer.on('statusChanged', async payload => {
       this.synchronizerStatus = payload.name
     })
-    this.synchronizer.on('balanceChanged', async payload => {
+    synchronizer.on('balanceChanged', async payload => {
       const {
         transparentAvailableZatoshi,
         transparentTotalZatoshi,
@@ -301,7 +302,7 @@ export class ZcashEngine extends CurrencyEngine<
       this.updateBalance(null, total)
       await this.checkAutoshielding()
     })
-    this.synchronizer.on('transactionsChanged', async payload => {
+    synchronizer.on('transactionsChanged', async payload => {
       const { transactions } = payload
       transactions.forEach(tx => {
         // Check if the autoshielding transaction has confirmed
@@ -317,12 +318,15 @@ export class ZcashEngine extends CurrencyEngine<
       })
       this.sendTransactionEvents()
     })
-    this.synchronizer.on('error', async payload => {
+    synchronizer.on('error', async payload => {
       this.log.warn(`Synchronizer error: ${payload.message}`)
-      if (payload.level === 'critical') {
-        await this.killEngine()
-        await this.startEngine()
-      }
+      if (payload.level !== 'critical') return
+      await this.runRestartQueued(async () => {
+        // A restart, pause or logout while this waited has already dropped
+        // the synchronizer that failed:
+        if (!this.engineOn || this.synchronizer !== synchronizer) return
+        await this.restartEngine('the restart after a synchronizer error')
+      })
     })
   }
 
@@ -704,6 +708,23 @@ export class ZcashEngine extends CurrencyEngine<
     }
   }
 
+  /**
+   * Stops and starts the engine, unless core stops it in between. `during`
+   * names the restart in the log.
+   */
+  private async restartEngine(during: string): Promise<void> {
+    // Read the generation this call's own killEngine sets, so a kill from
+    // core (pause, logout) landing during the await is not undone:
+    const killing = this.killEngine()
+    const generation = this.synchronizerGeneration
+    await killing
+    if (generation !== this.synchronizerGeneration) {
+      this.log.warn(`Engine stopped during ${during}; not restarting`)
+      return
+    }
+    await this.startEngine()
+  }
+
   async changeUserSettings(userSettings: JsonObject): Promise<void> {
     const newSettings = asMaybe(asZcashUserSettings)(userSettings)
     if (newSettings == null) return
@@ -722,16 +743,7 @@ export class ZcashEngine extends CurrencyEngine<
           oldPick
         )} -> ${describeLightwalletdPick(newPick)}); restarting`
       )
-      // Read the generation this run's own killEngine sets, so a kill from
-      // core (pause, logout) landing during the await is not undone:
-      const killing = this.killEngine()
-      const generation = this.synchronizerGeneration
-      await killing
-      if (generation !== this.synchronizerGeneration) {
-        this.log.warn('Engine stopped during the server change; not restarting')
-        return
-      }
-      await this.startEngine()
+      await this.restartEngine('the server change')
     })
   }
 

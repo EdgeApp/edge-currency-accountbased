@@ -6,7 +6,7 @@ import {
   makeFakeIo
 } from 'edge-core-js'
 import { describe, it } from 'mocha'
-import type { InitializerConfig, UpdateEvent } from 'zcash-native'
+import type { ErrorEvent, InitializerConfig, UpdateEvent } from 'zcash-native'
 
 import { PluginEnvironment } from '../../src/common/innerPlugin'
 import { ZcashEngine } from '../../src/zcash/ZcashEngine'
@@ -59,6 +59,8 @@ interface FakeSynchronizer {
   subscribeCalls: number
   shieldCalls: number
   rescanCalls: number
+  /** Reports a critical failure to the engine. */
+  fail: () => Promise<void>
   /** Reports scan progress to the engine, as the SDK's poll does. */
   progress: (scanProgress: number) => Promise<void>
 }
@@ -72,8 +74,19 @@ function makeFakeSynchronizer(
   opts: FakeSynchronizerOpts = {}
 ): FakeSynchronizer {
   type OnUpdate = (event: UpdateEvent) => Promise<void>
+  type OnError = (event: ErrorEvent) => Promise<void>
   const updateListeners: OnUpdate[] = []
+  const errorListeners: OnError[] = []
   const out: FakeSynchronizer = {
+    fail: async () => {
+      for (const listener of errorListeners) {
+        await listener({
+          alias: 'fake',
+          level: 'critical',
+          message: 'fake critical error'
+        })
+      }
+    },
     progress: async scanProgress => {
       for (const listener of updateListeners) {
         await listener({
@@ -88,8 +101,9 @@ function makeFakeSynchronizer(
     shieldCalls: 0,
     rescanCalls: 0,
     synchronizer: {
-      on: (name: string, listener: OnUpdate) => {
+      on: (name: string, listener: OnUpdate & OnError) => {
         if (name === 'update') updateListeners.push(listener)
+        if (name === 'error') errorListeners.push(listener)
         return () => {}
       },
       subscribe: async () => {
@@ -1066,6 +1080,75 @@ describe('ZcashEngine custom lightwalletd server', function () {
       await engine.changeUserSettings(customOff)
       expect(test.restarts).equals(1)
       expect(engine.currentSettings).deep.equals(customOff)
+    })
+  })
+
+  describe('critical synchronizer error', function () {
+    async function makeFailingEngine(
+      fake: FakeSynchronizer
+    ): Promise<TestEngine & { starts: () => number }> {
+      const test = await makeEngine(customOff, async () => fake.synchronizer)
+      let starts = 0
+      test.engine.startEngine = async () => {
+        test.engine.engineOn = true
+        ++starts
+      }
+      test.engine.synchronizer = fake.synchronizer
+      test.engine.initSubscriptions()
+      return { ...test, starts: () => starts }
+    }
+
+    it('restarts the engine', async function () {
+      const fake = makeFakeSynchronizer()
+      const { engine, starts } = await makeFailingEngine(fake)
+      await fake.fail()
+
+      expect(fake.stopCalls).equals(1)
+      expect(starts()).equals(1)
+      expect(engine.engineOn).equals(true)
+    })
+
+    it('stays off when core stops the engine during the restart', async function () {
+      const stopping = makeDeferred<string>()
+      const fake = makeFakeSynchronizer()
+      const stop = fake.synchronizer.stop
+      fake.synchronizer.stop = async () => {
+        await stop()
+        return await stopping.promise
+      }
+      const { engine, starts, warnings } = await makeFailingEngine(fake)
+      const failure = fake.fail()
+      await waitUntil(() => fake.stopCalls === 1)
+      const pause = engine.killEngine()
+      stopping.resolve('')
+      await Promise.all([failure, pause])
+
+      expect(starts()).equals(0)
+      expect(engine.engineOn).equals(false)
+      expect(warnings).includes(
+        'Engine stopped during the restart after a synchronizer error; not restarting'
+      )
+    })
+
+    it('leaves a stopped engine off', async function () {
+      const fake = makeFakeSynchronizer()
+      const { engine, starts } = await makeFailingEngine(fake)
+      await engine.killEngine()
+      await fake.fail()
+
+      expect(starts()).equals(0)
+      expect(engine.engineOn).equals(false)
+    })
+
+    it('ignores an error from a synchronizer already replaced', async function () {
+      const fake = makeFakeSynchronizer()
+      const { engine, starts } = await makeFailingEngine(fake)
+      const next = makeFakeSynchronizer()
+      engine.synchronizer = next.synchronizer
+      await fake.fail()
+
+      expect(next.stopCalls).equals(0)
+      expect(starts()).equals(0)
     })
   })
 
