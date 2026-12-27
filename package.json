@@ -55,7 +55,7 @@
     "precommit": "lint-staged && npm-run-all types test",
     "prepare": "husky install && patch-package && npm-run-all clean node types webpack",
     "start": "webpack serve",
-    "test": "nyc mocha",
+    "test": "node -r sucrase/register --test Masonfile.test.ts && nyc mocha",
     "nettest": "nyc mocha --config .nettest.mocharc.json",
     "types": "tsc",
     "webpack": "webpack && cp -r android/src/main/assets/edge-currency-accountbased dist",
@@ -125,6 +125,7 @@
   },
   "devDependencies": {
     "@babel/core": "^7.17.8",
+    "@edge.app/mason-types": "2.9.1",
     "@emurgo/cardano-serialization-lib-asmjs": "^14.1.2",
     "@grpc/grpc-js": "^1.12.6",
     "@grpc/proto-loader": "^0.7.3",

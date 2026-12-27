@@ -19,6 +19,7 @@
 - **Error Handling**: Use `asError` pattern, never throw raw strings
 - **Structure**: One class per file, co-locate types with implementations
 - **Tests**: Mocha + Chai, use `describe`/`it` blocks, fixtures in `test/fixtures/`
+- **Masonfile tests**: `Masonfile.test.ts` runs on `node:test` and `node:assert`, because the same file is shared across the Edge libraries' pack workflows; `npm test` runs it before Mocha, and `npm run types` type-checks the Masonfile with the rest of the repository
 
 ## Git Conventions
 
