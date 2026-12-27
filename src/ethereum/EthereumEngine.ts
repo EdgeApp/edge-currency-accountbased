@@ -1447,10 +1447,14 @@ export class EthereumEngine extends CurrencyEngine<
     }
 
     const edgeToken = tokenId != null ? this.builtinTokens[tokenId] : null
-    const useCachedFees =
+    // Read once, since another call can replace or clear the cache while this
+    // one waits on the network:
+    const cachedMax =
       this.optimismRollupParams != null &&
       tokenId == null &&
       this.lastMaxSpendable?.nativeAmount === nativeAmount
+        ? this.lastMaxSpendable
+        : undefined
     const networkBaseFeeWeiHex = await this.ethNetwork.getBaseFeePerGas()
     const currentBaseFeeWei =
       networkBaseFeeWeiHex != null
@@ -1458,12 +1462,12 @@ export class EthereumEngine extends CurrencyEngine<
         : undefined
     const miningFees = calcMiningFees(
       this.networkInfo,
-      useCachedFees
+      cachedMax != null
         ? {
             ...edgeSpendInfo,
             networkFeeOption: 'custom',
             customNetworkFee: {
-              gasLimit: this.lastMaxSpendable?.gasLimit
+              gasLimit: cachedMax.gasLimit
             }
           }
         : edgeSpendInfo,
@@ -1475,8 +1479,8 @@ export class EthereumEngine extends CurrencyEngine<
       miningFees.useEstimatedGasLimit = true
 
     // Lock gas price to the cached value when available
-    if (useCachedFees && this.lastMaxSpendable != null) {
-      miningFees.gasPrice = this.lastMaxSpendable.gasPrice
+    if (cachedMax != null) {
+      miningFees.gasPrice = cachedMax.gasPrice
     }
 
     // Translate legacy transaction types to EIP-1559 transaction type
@@ -1560,8 +1564,8 @@ export class EthereumEngine extends CurrencyEngine<
       otherParams.gas = estimate.gasLimit
       isFallbackGasLimit = estimate.isFallback
       // Ensure we never drop below cached gasLimit if present
-      if (useCachedFees && this.lastMaxSpendable?.gasLimit != null) {
-        otherParams.gas = max(otherParams.gas, this.lastMaxSpendable.gasLimit)
+      if (cachedMax != null) {
+        otherParams.gas = max(otherParams.gas, cachedMax.gasLimit)
       }
     }
 
@@ -1577,11 +1581,13 @@ export class EthereumEngine extends CurrencyEngine<
     if (this.optimismRollupParams != null) {
       // Use cached L1 fee if this is the same max-spend amount to avoid
       // re-pricing between getMaxSpendable and makeSpend.
-      if (tokenId == null && useCachedFees && this.lastMaxSpendable != null) {
-        l1Fee = this.lastMaxSpendable.l1Fee
+      if (cachedMax != null) {
+        l1Fee = cachedMax.l1Fee
         // Use cached L1 fee matching prior max-spend calculation
-        // Clear after use
-        this.lastMaxSpendable = undefined
+        // Clear after use, unless a newer max quote took its place
+        if (this.lastMaxSpendable === cachedMax) {
+          this.lastMaxSpendable = undefined
+        }
       } else {
         const txData: CalcOptimismRollupFeeParams = {
           baseFee: this.optimismRollupParams.baseFee,
@@ -1626,7 +1632,7 @@ export class EthereumEngine extends CurrencyEngine<
       if (
         this.optimismRollupParams != null &&
         tokenId == null &&
-        useCachedFees
+        cachedMax != null
       ) {
         try {
           const rpcBal = await this.fetchRpcBalance(
