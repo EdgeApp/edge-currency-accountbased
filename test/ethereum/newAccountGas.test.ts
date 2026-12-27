@@ -1,10 +1,11 @@
+import { add, div, sub } from 'biggystring'
 import { assert } from 'chai'
 import type { EdgeFetchFunction, EdgeSpendInfo } from 'edge-core-js'
 import { describe, it } from 'mocha'
 
 import { decimalToHex } from '../../src/common/utils'
 import type { EthereumEngine } from '../../src/ethereum/EthereumEngine'
-import { makeEvmTestEngine } from './evmTestEngine'
+import { fakeResponse, makeEvmTestEngine } from './evmTestEngine'
 
 const WALLET = '0x0000000000000000000000000000000000000001'
 const RECIPIENT = '0x0000000000000000000000000000000000000002'
@@ -20,6 +21,8 @@ type Method = 'eth_estimateGas' | 'eth_getBalance' | 'eth_getCode'
 
 class FakeNode {
   calls: string[] = []
+  /** Fails every estimate with HTTP 429 */
+  isThrottled: boolean = false
 
   /**
    * What every server answers. A missing method gets a JSON-RPC error, and
@@ -43,15 +46,8 @@ class FakeNode {
       result === undefined
         ? { error: { code: -32000, message: 'no reply' } }
         : { result }
-    const text = JSON.stringify({ id, jsonrpc: '2.0', ...reply })
-    return {
-      headers: { forEach() {}, get: () => null, has: () => false },
-      ok: true,
-      status: 200,
-      arrayBuffer: async () => new ArrayBuffer(0),
-      json: async () => JSON.parse(text),
-      text: async () => text
-    }
+    const isRefused = this.isThrottled && method === 'eth_estimateGas'
+    return fakeResponse({ id, jsonrpc: '2.0', ...reply }, isRefused ? 429 : 200)
   }
 }
 
@@ -273,6 +269,46 @@ describe('Gas limit for a native transfer', function () {
     assert.include(error.message, 'Unable to estimate gas limit')
   })
 
+  it('blames the estimate when it fails for a max amount', async function () {
+    const node = new FakeNode()
+    const engine = await makeEngine(node)
+
+    // The gas price follows the balance, so price the fee of the 210,000 limit
+    // from a balance close to it:
+    const balance = '10000000000000000'
+    engine.walletLocalData.totalBalances[''] = balance
+    const max = await engine.getMaxSpendable(spendInfo('0'))
+    const fee = sub(balance, max)
+    node.replies.eth_estimateGas = undefined
+
+    // Enough for the 210,000 limit but not for the fallback, then too little
+    // for any transfer:
+    for (const [balance, isEstimateError] of [
+      [add(fee, '1'), true],
+      [div(fee, '20'), false]
+    ] as const) {
+      engine.walletLocalData.totalBalances[''] = balance
+      const error: unknown = await engine
+        .getMaxSpendable(spendInfo('0'))
+        .catch((error: unknown) => error)
+      assert.instanceOf(error, Error)
+      assert.strictEqual(
+        error.message.includes('Unable to estimate gas limit'),
+        isEstimateError
+      )
+      assert.strictEqual(
+        error.name === 'InsufficientFundsError',
+        !isEstimateError
+      )
+    }
+  })
+
+  it('stops waiting when servers throttle the estimate', async function () {
+    const node = new FakeNode()
+    node.isThrottled = true
+    assert.strictEqual(await quotedGas(await makeEngine(node)), FALLBACK_LIMIT)
+  })
+
   it('blames the balance for an amount no estimate would fit', async function () {
     const node = new FakeNode()
     const engine = await makeEngine(node)
@@ -301,18 +337,31 @@ describe('Gas limit for a BAT transfer', function () {
     await engine.changeEnabledTokenIds([tokenId])
     engine.walletLocalData.totalBalances[tokenId] = BALANCE
 
+    const spendInfo: EdgeSpendInfo = {
+      tokenId,
+      spendTargets: [{ publicAddress: RECIPIENT, nativeAmount: '1' }]
+    }
+
     // A first-time holder, measured on Sepolia, which already charges the
     // EIP-2780 prices, then a recipient that already holds BAT:
+    let fee = '0'
     for (const estimate of [142191, 35000]) {
       node.replies.eth_estimateGas = decimalToHex(estimate.toString())
-      const transaction = await engine.makeSpend({
-        tokenId,
-        spendTargets: [{ publicAddress: RECIPIENT, nativeAmount: '1' }]
-      })
+      const transaction = await engine.makeSpend(spendInfo)
       assert.strictEqual(
         transaction.otherParams?.gas,
         (2 * estimate).toString()
       )
+      fee = transaction.parentNetworkFee ?? '0'
     }
+
+    // This balance pays for the last transfer but not for the fallback limit:
+    engine.walletLocalData.totalBalances[''] = fee
+    node.replies.eth_estimateGas = undefined
+    const error: unknown = await engine
+      .makeSpend(spendInfo)
+      .catch((error: unknown) => error)
+    assert.instanceOf(error, Error)
+    assert.include(error.message, 'Unable to estimate gas limit')
   })
 })
