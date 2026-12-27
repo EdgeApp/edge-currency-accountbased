@@ -4,7 +4,10 @@
 
 - added: Set `EdgeCurrencyInfo.hasTokenDetection` on chains that detect received tokens automatically
 - changed: (Zcash) Stop offering a Sapling receive address, since NU8 (ZIP 219) closes the Sapling pool to deposits from other pools
+- fixed: (EVM) Drop balances and transactions that arrive after a wallet stops or resyncs
 - fixed: (Solana) Keep API keys in RPC URLs out of network error messages
+- fixed: (Solana) Report history as synced only after a node lists the wallet's transactions
+- fixed: (Solana) Keep all transactions when the user resyncs during a sync
 
 ## 4.110.0 (2026-12-15)
 

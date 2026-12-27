@@ -37,7 +37,8 @@ import {
   getLegacyDenomination,
   makeEngineFetch,
   mergeDeeply,
-  redactText
+  redactText,
+  shortenText
 } from '../common/utils'
 import {
   asSafeSolanaWalletInfo,
@@ -321,10 +322,7 @@ export class SolanaTools implements EdgeCurrencyTools {
           const info = await connection.getAccountInfo(
             new PublicKey(contractAddress)
           )
-          if (info == null) {
-            resolve([])
-            return
-          }
+          if (info == null) return
 
           const unpackedMint = unpackMint(
             new PublicKey(contractAddress),
@@ -353,10 +351,7 @@ export class SolanaTools implements EdgeCurrencyTools {
         const tokenNameAndSymbolFuncs = connections.map(
           connection => async () => {
             const accountInfo = await connection.getAccountInfo(metadataPDA)
-            if (accountInfo == null) {
-              resolve([])
-              return
-            }
+            if (accountInfo == null) return
 
             const serializer = getMetadataAccountDataSerializer()
             const [metadata] = serializer.deserialize(accountInfo.data)
@@ -368,10 +363,13 @@ export class SolanaTools implements EdgeCurrencyTools {
           }
         )
 
-        const { tokenProgram, decimals } = await asyncWaterfall(
-          tokenProgramFuncs
-        )
-        const { name, symbol } = await asyncWaterfall(tokenNameAndSymbolFuncs)
+        // The address could hold no account, or a mint with no metadata:
+        const mint = await asyncWaterfall(tokenProgramFuncs)
+        if (mint == null) return resolve([])
+        const metadata = await asyncWaterfall(tokenNameAndSymbolFuncs)
+        if (metadata == null) return resolve([])
+        const { tokenProgram, decimals } = mint
+        const { name, symbol } = metadata
 
         const token: EdgeToken = {
           currencyCode: symbol,
@@ -386,7 +384,14 @@ export class SolanaTools implements EdgeCurrencyTools {
         }
         resolve([token])
       }
-      _getTokenDetails().catch(() => resolve([]))
+      _getTokenDetails().catch((error: unknown) => {
+        this.log.warn(
+          `getTokenDetails failed for ${contractAddress}: ${shortenText(
+            String(error)
+          )}`
+        )
+        resolve([])
+      })
     })
   }
 

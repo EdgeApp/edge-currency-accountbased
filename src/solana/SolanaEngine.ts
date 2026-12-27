@@ -56,9 +56,12 @@ import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
 import { MakeTxParams } from '../common/types'
 import {
   cache,
+  cleanServerUrl,
   cleanTxLogs,
   getOtherParams,
   makeEngineFetch,
+  redactText,
+  shortenText,
   snooze
 } from '../common/utils'
 import { SolanaTools } from './SolanaTools'
@@ -201,8 +204,15 @@ export class SolanaEngine extends CurrencyEngine<
       serverUrl = this.tools.rpcWithApiKey(serverUrl)
       const res = await this.fetch(serverUrl, options)
       if (!res.ok) {
+        const methods = requests.map(req => req.method).join(', ')
+        const text = await res.text()
+        // The reply could quote the URL, which can carry an API key. Hide the
+        // key before cutting the text, since half a URL no longer matches:
+        const reply = shortenText(redactText(text, [serverUrl]))
         throw new Error(
-          `fetchRpc ${options.method} failed error: ${res.status}`
+          `fetchRpcBulk ${methods} failed at ${cleanServerUrl(
+            serverUrl
+          )}: HTTP ${res.status}: ${reply}`
         )
       }
       const out = await res.json()

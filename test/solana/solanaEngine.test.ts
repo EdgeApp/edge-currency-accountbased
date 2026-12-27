@@ -173,6 +173,52 @@ describe('SolanaEngine', function () {
     assert.notInclude(String(error), FAKE_SOLANA_KEY)
   })
 
+  it('says which node refused which request and why', async function () {
+    const { engine } = await makeEngine(
+      async url =>
+        new Response(`Too many requests to ${url} ${'.'.repeat(1000)}`, {
+          status: 429
+        })
+    )
+
+    const error = await engine
+      .fetchRpcBulk([
+        { method: 'getBalance', params: [] },
+        { method: 'getTokenAccountsByOwner', params: [] }
+      ])
+      .then(
+        () => assert.fail('fetchRpcBulk should reject'),
+        (error: unknown) => String(error)
+      )
+
+    assert.include(
+      error,
+      'fetchRpcBulk getBalance, getTokenAccountsByOwner failed at https://helius.test: HTTP 429: Too many requests to helius.test '
+    )
+    assert.notInclude(error, FAKE_SOLANA_KEY)
+    assert.isBelow(error.length, 550)
+  })
+
+  it('keeps the API key out of a long reply that quotes it late', async function () {
+    const { engine } = await makeEngine(
+      async url =>
+        // The cut falls inside the URL:
+        new Response(`${'.'.repeat(170)}${url}${'.'.repeat(1000)}`, {
+          status: 403
+        })
+    )
+
+    const error = await engine
+      .fetchRpcBulk([{ method: 'getBalance', params: [] }])
+      .then(
+        () => assert.fail('fetchRpcBulk should reject'),
+        (error: unknown) => String(error)
+      )
+
+    assert.include(error, 'helius.test')
+    assert.notInclude(error, FAKE_SOLANA_KEY.slice(0, 6))
+  })
+
   it('leaves history unfinished while no node lists transactions', async function () {
     const answers: FakeAnswers = {
       getBalance: async () => BALANCE,
