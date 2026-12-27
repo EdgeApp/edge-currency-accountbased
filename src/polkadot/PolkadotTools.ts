@@ -11,6 +11,7 @@ import {
   EdgeCurrencyTools,
   EdgeEncodeUri,
   EdgeIo,
+  EdgeLog,
   EdgeMetaToken,
   EdgeParsedUri,
   EdgeToken,
@@ -21,9 +22,14 @@ import {
 import { base16 } from 'rfc4648'
 
 import { PluginEnvironment } from '../common/innerPlugin'
+import { timeout } from '../common/promiseUtils'
 import { asMaybeContractLocation, validateToken } from '../common/tokenHelpers'
 import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
 import { getLegacyDenomination, isHex, mergeDeeply } from '../common/utils'
+import {
+  makePolkadotConnection,
+  PolkadotConnection
+} from './polkadotConnection'
 import {
   asPolkapolkadotPrivateKeys,
   asSafePolkadotWalletInfo,
@@ -34,24 +40,39 @@ import {
 const { ed25519PairFromSeed, isAddress, mnemonicToMiniSecret, encodeAddress } =
   utilCrypto
 
+/** How long a closed socket gets to open before it is replaced. */
+const API_OPEN_WAIT_MILLISECONDS = 10000
+
+/** How long an open socket gets to load the API before it is replaced. */
+const API_LOAD_WAIT_MILLISECONDS = 60000
+
 export class PolkadotTools implements EdgeCurrencyTools {
   io: EdgeIo
+  log: EdgeLog
   builtinTokens: EdgeTokenMap
   currencyInfo: EdgeCurrencyInfo
   networkInfo: PolkadotNetworkInfo
 
-  // The SDK is wallet-agnostic and we need to track how many wallets are relying on it and disconnect if zero
-  polkadotApi!: ApiPromise
-  polkadotApiSubscribers: Set<string>
+  /**
+   * The running engines, which share one node connection. The connection is
+   * open for as long as this has members.
+   */
+  private readonly apiSubscribers = new Set<object>()
+  private connection: PolkadotConnection | undefined
+
+  /** Checks to run when `getApi` might start returning an API. */
+  private readonly apiListeners = new Set<() => void>()
+
+  apiLoadWaitMs: number = API_LOAD_WAIT_MILLISECONDS
+  apiOpenWaitMs: number = API_OPEN_WAIT_MILLISECONDS
 
   constructor(env: PluginEnvironment<PolkadotNetworkInfo>) {
-    const { builtinTokens, currencyInfo, io, networkInfo } = env
+    const { builtinTokens, currencyInfo, io, log, networkInfo } = env
     this.builtinTokens = builtinTokens
     this.currencyInfo = currencyInfo
     this.io = io
+    this.log = log
     this.networkInfo = networkInfo
-
-    this.polkadotApiSubscribers = new Set()
   }
 
   async getDisplayPrivateKey(
@@ -184,24 +205,85 @@ export class PolkadotTools implements EdgeCurrencyTools {
     return encodedUri
   }
 
-  async connectApi(walletId: string): Promise<ApiPromise> {
-    if (this.polkadotApi == null) {
-      this.polkadotApi = await ApiPromise.create({
-        initWasm: false,
-        provider: new WsProvider(this.networkInfo.rpcNodes[0])
-      })
-    }
-    this.polkadotApiSubscribers.add(walletId)
-    return this.polkadotApi
+  /**
+   * Builds an API whose provider starts connecting at once, and reports why
+   * it could not load.
+   */
+  makeApi(onLoadError: (error: unknown) => void): ApiPromise {
+    const api = new ApiPromise({
+      initWasm: false,
+      provider: new WsProvider(this.networkInfo.rpcNodes[0])
+    })
+    api.isReadyOrError.catch(onLoadError)
+    return api
   }
 
-  async disconnectApi(walletId: string): Promise<void> {
-    this.polkadotApiSubscribers.delete(walletId)
-    if (this.polkadotApiSubscribers.size === 0) {
-      await this.polkadotApi.disconnect()
-      // @ts-expect-error
-      this.polkadotApi = undefined
+  /**
+   * Adds an engine to the shared node connection, opening it for the first
+   * one. Returns without waiting for the node to answer.
+   */
+  connectApi(subscriber: object): void {
+    this.apiSubscribers.add(subscriber)
+    this.connection ??= makePolkadotConnection({
+      loadWaitMs: this.apiLoadWaitMs,
+      log: this.log,
+      makeApi: onLoadError => this.makeApi(onLoadError),
+      onUsable: () => this.checkApiListeners(),
+      openWaitMs: this.apiOpenWaitMs
+    })
+    this.checkApiListeners()
+  }
+
+  /**
+   * Releases an engine. The last one out closes the connection, or stops
+   * opening it, so that no socket stays open after a logout.
+   */
+  async disconnectApi(subscriber: object): Promise<void> {
+    this.apiSubscribers.delete(subscriber)
+    if (this.apiSubscribers.size > 0) return
+
+    // Forget the connection before closing it,
+    // so that a `connectApi` during the close opens a fresh one:
+    const { connection } = this
+    this.connection = undefined
+    await connection?.close()
+  }
+
+  /**
+   * Waits up to `waitMs` for a usable API, through any reconnect or restart.
+   * Returns undefined if none arrives while the subscriber is connected.
+   */
+  async waitForApi(
+    subscriber: object,
+    waitMs: number
+  ): Promise<ApiPromise | undefined> {
+    let check = (): void => {}
+    const usable = new Promise<ApiPromise>(resolve => {
+      check = () => {
+        if (!this.apiSubscribers.has(subscriber)) return
+        const api = this.connection?.getApi()
+        if (api != null) resolve(api)
+      }
+    })
+    this.apiListeners.add(check)
+    check()
+    try {
+      return await timeout(usable, waitMs)
+    } catch {
+      // `usable` never rejects, so this is the timeout:
+      return undefined
+    } finally {
+      this.apiListeners.delete(check)
     }
+  }
+
+  /** Replaces an API that lost the node without its socket closing. */
+  reportLostApi(api: ApiPromise, error: Error): void {
+    this.connection?.reportLost(api, error)
+  }
+
+  private checkApiListeners(): void {
+    for (const check of [...this.apiListeners]) check()
   }
 
   async getTokenId(token: EdgeToken): Promise<string> {

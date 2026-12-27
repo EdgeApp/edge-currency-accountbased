@@ -1,6 +1,10 @@
 import type { ApiPromise } from '@polkadot/api'
 import { EventEmitter } from 'events'
 
+import { PluginEnvironment } from '../../src/common/innerPlugin'
+import { PolkadotTools } from '../../src/polkadot/PolkadotTools'
+import type { PolkadotNetworkInfo } from '../../src/polkadot/polkadotTypes'
+
 export interface FakePolkadotNode {
   api: ApiPromise
   /** Opens the socket and loads the API, as when the node answers. */
@@ -61,4 +65,23 @@ export function makeFakePolkadotNode(methods: object = {}): FakePolkadotNode {
     isDisconnected: () => isDisconnected,
     openSocket
   }
+}
+
+/** Builds `PolkadotTools` whose node connections the test finishes by hand. */
+export function makeFakePolkadotTools<Node extends FakePolkadotNode>(
+  env: PluginEnvironment<PolkadotNetworkInfo>,
+  makeNode: () => Node
+): {
+  tools: PolkadotTools
+  /** Every node API the tools made, oldest first. */
+  nodes: Node[]
+} {
+  const tools = new PolkadotTools(env)
+  const nodes: Node[] = []
+  tools.makeApi = () => {
+    const node = makeNode()
+    nodes.push(node)
+    return node.api
+  }
+  return { tools, nodes }
 }

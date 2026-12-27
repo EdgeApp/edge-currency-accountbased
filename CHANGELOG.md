@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- fixed: (Polkadot) Report a `NetworkError` instead of crashing when a spend starts before the node connects
+- fixed: (Polkadot) Reconnect to the node after an outage instead of staying offline until restart
+
 ## 4.111.1 (2026-12-26)
 
 - added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release. The published library behaves the same.

@@ -38,6 +38,7 @@ const EMPTY = {
 
 /** Answers the node queries `startEngine` makes, for an empty account. */
 const fakeApi = {
+  isConnected: true,
   consts: {
     balances: { existentialDeposit: { toString: () => '10000000000' } }
   },
@@ -160,10 +161,8 @@ async function makeFakePolkadot(
   }
 
   const tools = new PolkadotTools(env)
-  tools.connectApi = async () => {
-    tools.polkadotApi = fakeApi
-    return fakeApi
-  }
+  tools.connectApi = () => {}
+  tools.waitForApi = async () => fakeApi
 
   const engine = new PolkadotEngine(
     env,

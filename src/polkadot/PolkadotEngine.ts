@@ -19,6 +19,7 @@ import {
   EdgeWalletInfo,
   InsufficientFundsError,
   JsonObject,
+  NetworkError,
   NoAmountSpecifiedError
 } from 'edge-core-js/types'
 import { base16 } from 'rfc4648'
@@ -67,6 +68,19 @@ const TRANSACTION_POLL_MILLISECONDS = getRandomDelayMs(20000)
 const SUBSCAN_RETRY_LIMIT = 3
 const SUBSCAN_RETRY_MILLISECONDS = 1000
 
+/**
+ * How long a spend waits for the node connection before it reports the
+ * network as unreachable.
+ */
+const API_CONNECT_WAIT_MILLISECONDS = 10000
+
+/**
+ * What the Polkadot provider throws when a socket closes under a call, is
+ * already closed, or goes silent. The errors carry no code to match on.
+ */
+const CONNECTION_ERROR =
+  /^(disconnected from |WebSocket is not connected|No response received from RPC endpoint)/
+
 export class PolkadotEngine extends CurrencyEngine<
   PolkadotTools,
   SafePolkadotWalletInfo,
@@ -76,11 +90,21 @@ export class PolkadotEngine extends CurrencyEngine<
   initOptions: PolkadotInitOptions
   networkInfo: PolkadotNetworkInfo
   otherData!: PolkadotWalletOtherData
-  api!: ApiPromise
   keypair!: Keyring
   lightMode: boolean
-  nonce: number
   private readonly queryTxMutex = makeMutex()
+
+  /** How long to wait for the node connection. */
+  apiConnectWaitMs: number = API_CONNECT_WAIT_MILLISECONDS
+
+  /** Counts `killEngine` calls, to spot a kill during other work. */
+  private killCount = 0
+
+  /** The current run of failures of each node poll, to log a cause once. */
+  private readonly pollFailures = new Map<
+    string,
+    { count: number; message: string }
+  >()
 
   constructor(
     env: PluginEnvironment<PolkadotNetworkInfo>,
@@ -93,20 +117,74 @@ export class PolkadotEngine extends CurrencyEngine<
     this.initOptions = asPolkadotInitOptions(env.initOptions)
     this.networkInfo = env.networkInfo
     this.lightMode = opts.lightMode ?? false
-    this.nonce = 0
   }
 
   setOtherData(raw: any): void {
     this.otherData = asPolkadotWalletOtherData(raw)
   }
 
-  getRecipientBalance = async (recipient: string): Promise<string> => {
+  async getRecipientBalance(
+    api: ApiPromise,
+    recipient: string
+  ): Promise<string> {
+    // The API returns a valid response for empty accounts, so an error means
+    // the balance is unknown:
+    const account = await this.reportDrop(
+      api,
+      api.query.system.account(recipient)
+    )
+    return account.data.free.toString()
+  }
+
+  /**
+   * Waits a bounded time for a usable node API. Returns undefined if the
+   * engine is not started, or while the network is unreachable. The tools log
+   * an unreachable network.
+   */
+  private async waitForApi(): Promise<ApiPromise | undefined> {
+    const api = await this.tools.waitForApi(this, this.apiConnectWaitMs)
+    if (api != null) {
+      this.minimumAddressBalance =
+        api.consts.balances.existentialDeposit.toString()
+    }
+    return api
+  }
+
+  /**
+   * Returns a usable node API for a spend. The connection opens in
+   * `startEngine`, so a spend can arrive before it exists, and its socket can
+   * drop while the engine runs.
+   */
+  private async getApi(): Promise<ApiPromise> {
+    const api = await this.waitForApi()
+    if (api == null) throw this.makeUnreachableError()
+    return api
+  }
+
+  private makeUnreachableError(): NetworkError {
+    return new NetworkError(
+      `Unable to connect to the ${this.currencyInfo.chainDisplayName} network. Wait for the wallet to connect, then try again.`
+    )
+  }
+
+  /**
+   * Reports a node call that lost its connection as a `NetworkError`, and
+   * has the tools replace the API if its socket went silent. Passes every
+   * other failure through.
+   */
+  private async reportDrop<T>(
+    api: ApiPromise,
+    call: Promise<T>,
+    networkError?: NetworkError
+  ): Promise<T> {
     try {
-      const account = await this.api.query.system.account(recipient)
-      return account.data.free.toString()
-    } catch (e: any) {
-      // API returns valid response for empty accounts. For other errors just assume the recipient's account is sufficient.
-      return this.minimumAddressBalance
+      return await call
+    } catch (error: unknown) {
+      if (error instanceof Error && CONNECTION_ERROR.test(error.message)) {
+        this.tools.reportLostApi(api, error)
+        throw networkError ?? this.makeUnreachableError()
+      }
+      throw error
     }
   }
 
@@ -164,39 +242,76 @@ export class PolkadotEngine extends CurrencyEngine<
     return asSubscanResponse(out)
   }
 
-  async queryBalance(): Promise<void> {
-    const accountBalanceRes = await this.api.query.system.account(
-      this.walletInfo.keys.publicKey
-    )
-    this.nonce = accountBalanceRes.nonce.toNumber()
-    this.updateBalance(null, accountBalanceRes.data.free.toString())
-
-    for (const tokenId of this.enabledTokenIds) {
-      const token = this.allTokensMap[tokenId]
-      if (token == null) continue
-      const networkLocation = asMaybeContractLocation(token.networkLocation)
-      if (networkLocation == null) continue
-
-      const tokenBalanceRes = await this.api.query.assets.account<
-        Option<PalletAssetsAssetAccount>
-      >(networkLocation.contractAddress, this.walletInfo.keys.publicKey)
-
-      let tokenBalance = '0'
-      if (tokenBalanceRes.isSome) {
-        tokenBalance = tokenBalanceRes.unwrap().balance.toString()
+  /**
+   * Runs one poll against the node, once one is usable. A poll that keeps
+   * failing for the same reason logs it once.
+   */
+  private async pollNode(
+    name: string,
+    query: (api: ApiPromise) => Promise<void>
+  ): Promise<void> {
+    const api = await this.waitForApi()
+    if (api == null) return
+    try {
+      await query(api)
+    } catch (error: unknown) {
+      // Stopping the engine closes the connection under the call:
+      if (!this.engineOn) return
+      const { count, message } = this.pollFailures.get(name) ?? {
+        count: 0,
+        message: ''
       }
-      this.updateBalance(tokenId, tokenBalance)
+      if (message !== String(error)) {
+        this.log.error(`${name} failed with error:`, error)
+      }
+      this.pollFailures.set(name, { count: count + 1, message: String(error) })
+      return
     }
+    const failures = this.pollFailures.get(name)
+    if (failures == null) return
+    this.log(`${name} works after ${failures.count} failures`)
+    this.pollFailures.delete(name)
+  }
+
+  async queryBalance(): Promise<void> {
+    await this.pollNode('queryBalance', async api => {
+      const accountBalanceRes = await this.reportDrop(
+        api,
+        api.query.system.account(this.walletInfo.keys.publicKey)
+      )
+      if (!this.engineOn) return
+      this.updateBalance(null, accountBalanceRes.data.free.toString())
+
+      for (const tokenId of this.enabledTokenIds) {
+        const token = this.allTokensMap[tokenId]
+        if (token == null) continue
+        const networkLocation = asMaybeContractLocation(token.networkLocation)
+        if (networkLocation == null) continue
+
+        const tokenBalanceRes = await this.reportDrop(
+          api,
+          api.query.assets.account<Option<PalletAssetsAssetAccount>>(
+            networkLocation.contractAddress,
+            this.walletInfo.keys.publicKey
+          )
+        )
+        if (!this.engineOn) return
+
+        let tokenBalance = '0'
+        if (tokenBalanceRes.isSome) {
+          tokenBalance = tokenBalanceRes.unwrap().balance.toString()
+        }
+        this.updateBalance(tokenId, tokenBalance)
+      }
+    })
   }
 
   async queryBlockheight(): Promise<void> {
-    try {
-      const response = await this.api.rpc.chain.getBlock()
-      const height = response.block.header.number.toNumber()
-      this.updateBlockHeight(height)
-    } catch (e: any) {
-      this.warn('queryBlockheight failed with error: ', e)
-    }
+    await this.pollNode('queryBlockheight', async api => {
+      const response = await this.reportDrop(api, api.rpc.chain.getBlock())
+      if (!this.engineOn) return
+      this.updateBlockHeight(response.block.header.number.toNumber())
+    })
   }
 
   processPolkadotTransaction(tx: SubscanTx, isActiveChain: boolean): void {
@@ -586,10 +701,7 @@ export class PolkadotEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
-    await this.tools.connectApi(this.walletId)
-    this.api = this.tools.polkadotApi
-    this.minimumAddressBalance =
-      this.api.consts.balances.existentialDeposit.toString()
+    this.tools.connectApi(this)
     this.addToLoop('queryBlockheight', BLOCKCHAIN_POLL_MILLISECONDS)
     this.addToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
     // A light-mode wallet, such as the one a sweep creates, only needs a
@@ -613,13 +725,21 @@ export class PolkadotEngine extends CurrencyEngine<
   }
 
   async killEngine(): Promise<void> {
+    ++this.killCount
+    // Leave the connection before the first await, so that a `startEngine`
+    // in the same tick keeps its own place on it:
+    const disconnecting = this.tools.disconnectApi(this)
     await super.killEngine()
-    await this.tools.disconnectApi(this.walletId)
+    await disconnecting
   }
 
   async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
+    const killing = this.killEngine()
+    const { killCount } = this
+    await killing
     await this.clearBlockchainCache()
+    // A logout or another resync took over while the cache cleared:
+    if (this.killCount !== killCount) return
     await this.startEngine()
   }
 
@@ -649,9 +769,10 @@ export class PolkadotEngine extends CurrencyEngine<
       return balance
     }
 
+    const api = await this.getApi()
     const spendableBalance = sub(
       balance,
-      this.api.consts.balances.existentialDeposit.toString()
+      api.consts.balances.existentialDeposit.toString()
     )
 
     const tempSpendTarget = [
@@ -672,12 +793,13 @@ export class PolkadotEngine extends CurrencyEngine<
       const mid = add(min, div(diff, '2'))
 
       // Use actual paymentInfo fee calculation to match makeSpend
-      const transfer = await this.api.tx.balances.transferKeepAlive(
+      const transfer = await api.tx.balances.transferKeepAlive(
         publicAddress,
         mid
       )
-      const paymentInfo = await transfer.paymentInfo(
-        this.walletInfo.keys.publicKey
+      const paymentInfo = await this.reportDrop(
+        api,
+        transfer.paymentInfo(this.walletInfo.keys.publicKey)
       )
       const actualFee = sub(
         paymentInfo.partialFee.toString(),
@@ -712,6 +834,7 @@ export class PolkadotEngine extends CurrencyEngine<
       throw new Error('makeSpend Missing publicAddress')
     if (nativeAmount == null) throw new NoAmountSpecifiedError()
 
+    const api = await this.getApi()
     const balance = this.getBalance({
       tokenId
     })
@@ -724,20 +847,21 @@ export class PolkadotEngine extends CurrencyEngine<
     if (edgeSpendInfo.tokenId == null) {
       const spendableBalance = sub(
         balance,
-        this.api.consts.balances.existentialDeposit.toString()
+        api.consts.balances.existentialDeposit.toString()
       )
 
       if (gt(nativeAmount, spendableBalance)) {
         throw new InsufficientFundsError({ tokenId })
       }
 
-      const transfer = await this.api.tx.balances.transferKeepAlive(
+      const transfer = await api.tx.balances.transferKeepAlive(
         publicAddress,
         nativeAmount
       )
 
-      const paymentInfo = await transfer.paymentInfo(
-        this.walletInfo.keys.publicKey
+      const paymentInfo = await this.reportDrop(
+        api,
+        transfer.paymentInfo(this.walletInfo.keys.publicKey)
       )
 
       // The fee returned from partial fee is always off by some length fee, because reasons
@@ -763,14 +887,15 @@ export class PolkadotEngine extends CurrencyEngine<
         throw new InsufficientFundsError({ tokenId })
       }
       totalTxAmount = nativeAmount
-      const transfer = await this.api.tx.assets.transfer(
+      const transfer = await api.tx.assets.transfer(
         parseInt(edgeSpendInfo.tokenId),
         publicAddress,
         nativeAmount
       )
 
-      const paymentInfo = await transfer.paymentInfo(
-        this.walletInfo.keys.publicKey
+      const paymentInfo = await this.reportDrop(
+        api,
+        transfer.paymentInfo(this.walletInfo.keys.publicKey)
       )
 
       // The fee returned from partial fee is always off by some length fee, because reasons
@@ -792,7 +917,7 @@ export class PolkadotEngine extends CurrencyEngine<
       })
       const spendableFeeBalance = sub(
         feeBalance,
-        this.api.consts.balances.existentialDeposit.toString()
+        api.consts.balances.existentialDeposit.toString()
       )
       if (gt(parentNetworkFee, spendableFeeBalance)) {
         throw new InsufficientFundsError({
@@ -833,6 +958,7 @@ export class PolkadotEngine extends CurrencyEngine<
     edgeTransaction: EdgeTransaction,
     privateKeys: JsonObject
   ): Promise<EdgeTransaction> {
+    const api = await this.getApi()
     const polkadotPrivateKeys = asPolkapolkadotPrivateKeys(
       this.currencyInfo.pluginId
     )(privateKeys)
@@ -846,36 +972,41 @@ export class PolkadotEngine extends CurrencyEngine<
         add(edgeTransaction.nativeAmount, edgeTransaction.networkFee)
       )
       await this.checkRecipientMinimumBalance(
-        this.getRecipientBalance,
+        async recipient => await this.getRecipientBalance(api, recipient),
         nativeAmount,
         publicAddress
       )
-      transfer = await this.api.tx.balances.transferKeepAlive(
+      transfer = await api.tx.balances.transferKeepAlive(
         publicAddress,
         nativeAmount
       )
     } else {
       const nativeAmount = abs(edgeTransaction.nativeAmount)
-      transfer = await this.api.tx.assets.transfer(
+      transfer = await api.tx.assets.transfer(
         parseInt(edgeTransaction.tokenId),
         publicAddress,
         nativeAmount
       )
     }
 
-    const signer = this.api.createType('SignerPayload', {
+    // Ask now rather than trust the last poll, which may not have run yet:
+    const account = await this.reportDrop(
+      api,
+      api.query.system.account(this.walletInfo.keys.publicKey)
+    )
+    const signer = api.createType('SignerPayload', {
       method: transfer,
-      nonce: this.nonce,
-      genesisHash: this.api.genesisHash,
-      blockHash: this.api.genesisHash,
-      runtimeVersion: this.api.runtimeVersion,
-      version: this.api.extrinsicVersion
+      nonce: account.nonce,
+      genesisHash: api.genesisHash,
+      blockHash: api.genesisHash,
+      runtimeVersion: api.runtimeVersion,
+      version: api.extrinsicVersion
     })
 
-    const extrinsicPayload = this.api.createType(
+    const extrinsicPayload = api.createType(
       'ExtrinsicPayload',
       signer.toPayload(),
-      { version: this.api.extrinsicVersion }
+      { version: api.extrinsicVersion }
     )
 
     if (this.keypair == null) {
@@ -908,16 +1039,22 @@ export class PolkadotEngine extends CurrencyEngine<
     edgeTransaction: EdgeTransaction
   ): Promise<EdgeTransaction> {
     try {
-      const txid = await this.api.rpc.author.submitExtrinsic(
-        edgeTransaction.signedTx
+      const api = await this.getApi()
+      // The node may have the transaction by the time the connection drops:
+      const txid = await this.reportDrop(
+        api,
+        api.rpc.author.submitExtrinsic(edgeTransaction.signedTx),
+        new NetworkError(
+          `Lost the connection to the ${this.currencyInfo.chainDisplayName} network while sending. The transaction may still go through.`
+        )
       )
 
       edgeTransaction.txid = txid.toHex()
       edgeTransaction.date = Date.now() / 1000
-      this.warn(`SUCCESS broadcastTx\n${cleanTxLogs(edgeTransaction)}`)
-    } catch (e: any) {
-      this.warn('FAILURE broadcastTx failed: ', e)
-      throw e
+      this.log(`SUCCESS broadcastTx\n${cleanTxLogs(edgeTransaction)}`)
+    } catch (error: unknown) {
+      this.log.error('FAILURE broadcastTx failed:', error)
+      throw error
     }
 
     return edgeTransaction
