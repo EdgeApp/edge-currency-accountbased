@@ -20,7 +20,11 @@ export interface LifecycleManager<T> {
 }
 
 export interface LifecycleManagerOpts<T> {
-  onStart: () => Promise<T>
+  /**
+   * Creates the resource. If `stop` is called before this finishes,
+   * the signal aborts, so a slow startup can quit early by rejecting.
+   */
+  onStart: (signal: AbortSignal) => Promise<T>
   onStop: (value: T) => Promise<void>
   onError?: (error: unknown) => void
 }
@@ -28,6 +32,7 @@ export interface LifecycleManagerOpts<T> {
 interface StartingState<T> {
   type: 'starting'
   transition: Promise<T | undefined>
+  controller: AbortController
 
   // Calling `stop` can cancel this promise,
   // even if the transition still running:
@@ -52,7 +57,7 @@ export function makeLifecycleManager<T>(
   const { onStart, onStop, onError } = opts
   let state: State<T> = { type: 'stopped' }
 
-  const emptyStartingState: StartingState<T> = {
+  const emptyStartingState: Omit<StartingState<T>, 'controller'> = {
     type: 'starting',
     transition: Promise.resolve(undefined),
     valuePromise: Promise.resolve(undefined),
@@ -69,9 +74,13 @@ export function makeLifecycleManager<T>(
       if (state.type === 'started') return Promise.resolve(state.value)
       if (state.type === 'starting') return state.valuePromise
 
-      const newState = { ...emptyStartingState }
+      const controller = new AbortController()
+      const { signal } = controller
+      const newState: StartingState<T> = { ...emptyStartingState, controller }
       newState.transition = (
-        state.type === 'stopping' ? state.transition.then(onStart) : onStart()
+        state.type === 'stopping'
+          ? state.transition.then(() => onStart(signal))
+          : onStart(signal)
       ).then(
         value => {
           if (state === newState) {
@@ -99,7 +108,10 @@ export function makeLifecycleManager<T>(
 
     stop(): undefined {
       if (state.type === 'stopped' || state.type === 'stopping') return
-      if (state.type === 'starting') state.resolve(undefined)
+      if (state.type === 'starting') {
+        state.resolve(undefined)
+        state.controller.abort()
+      }
 
       const newState = { ...emptyStoppingState }
       newState.transition = (

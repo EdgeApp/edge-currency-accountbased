@@ -32,6 +32,36 @@ describe('makeLifecycleManager', () => {
     log.assert('stop ok', 'start') // Only one stop call
   })
 
+  it('aborts a startup that stop interrupts', async () => {
+    const log = makeAssertLog()
+
+    const manager = makeLifecycleManager<string>({
+      async onStart(signal) {
+        if (signal.aborted) throw new Error('aborted early')
+        return await new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('aborted')))
+        })
+      },
+      async onStop(value) {
+        log(`stop ${value}`)
+      },
+      onError(error) {
+        log(String(error))
+      }
+    })
+
+    // Stop one startup while it runs, and the next before its turn comes:
+    const first = manager.get()
+    manager.stop()
+    const second = manager.get()
+    manager.stop()
+    expect(await Promise.all([first, second])).deep.equals([
+      undefined,
+      undefined
+    ])
+    await log.waitFor(2).assert('Error: aborted', 'Error: aborted early')
+  })
+
   it('cancels startup if stop is called', async () => {
     const log = makeAssertLog()
 
