@@ -244,12 +244,13 @@ export class SolanaEngine extends CurrencyEngine<
 
       const balance = asAccountBalance(mainnetBal)
       this.updateBalance(null, balance.result.value.toString())
-      this.usedTokenIdSet.add(null)
 
       const tokenBalances = [
         ...asTokenBalances(tokenBalsRaw).result.value,
         ...asTokenBalances(token2022BalsRaw).result.value
       ].flat()
+      // From here on the set names every token the wallet has used:
+      this.usedTokenIdSet.add(null)
       const tokenBalMap = tokenBalances.reduce(
         (acc: { [key: string]: string }, tokenBal) => {
           acc[tokenBal.account.data.parsed.info.mint] =
@@ -276,11 +277,11 @@ export class SolanaEngine extends CurrencyEngine<
       if (detectedTokenIds.length > 0) {
         this.currencyEngineCallbacks.onNewTokens(detectedTokenIds)
       }
-    } catch (e: any) {
+    } catch (error: unknown) {
       // Nodes will return 0 for uninitiated accounts so thrown errors should be logged
       this.error(
         `Error checking ${this.currencyInfo.pluginId} address balance`,
-        e
+        error instanceof Error ? error : new Error(String(error))
       )
     }
   }
@@ -551,9 +552,12 @@ export class SolanaEngine extends CurrencyEngine<
     }
 
     const mainPubkey = new PublicKey(this.base58PublicKey)
-    await this.queryTransactionsInner(null, mainPubkey)
+    const listed = await this.queryTransactionsInner(null, mainPubkey)
     this.sendTransactionEvents()
-    this.syncTracker.updateHistoryRatio(null, 1)
+    if (listed) this.syncTracker.updateHistoryRatio(null, 1)
+
+    // Until a balance query succeeds, a token with history looks unused:
+    if (this.usedTokenIdSet.size === 0) return
 
     for (const tokenId of this.enabledTokenIds) {
       const token = this.allTokensMap[tokenId]
@@ -567,8 +571,9 @@ export class SolanaEngine extends CurrencyEngine<
           tokenOwnerPubkey,
           new PublicKey(this.networkInfo.associatedTokenPublicKey)
         )
-        await this.queryTransactionsInner(tokenId, pk)
+        const listed = await this.queryTransactionsInner(tokenId, pk)
         this.sendTransactionEvents()
+        if (!listed) continue
       }
       this.syncTracker.updateHistoryRatio(tokenId, 1)
     }
@@ -653,10 +658,15 @@ export class SolanaEngine extends CurrencyEngine<
     return { transactions, unavailable }
   }
 
+  /**
+   * Adds an address's new transactions to the wallet. Returns false when no
+   * node could list them, so the caller leaves the history unfinished until a
+   * later pass succeeds.
+   */
   async queryTransactionsInner(
     tokenId: EdgeTokenId,
     pubkey: PublicKey
-  ): Promise<void> {
+  ): Promise<boolean> {
     const safeTokenId = tokenId ?? ''
     let before: string | undefined
     const until =
@@ -683,14 +693,17 @@ export class SolanaEngine extends CurrencyEngine<
         if (response.length < this.networkInfo.txQueryLimit) break // RPC limit
         before = response[this.networkInfo.txQueryLimit - 1].signature
       }
-    } catch (e: any) {
-      this.error('getTransactionSignatures failed with error: ', e)
-      return
+    } catch (error: unknown) {
+      this.error(
+        'getTransactionSignatures failed with error: ',
+        error instanceof Error ? error : new Error(String(error))
+      )
+      return false
     }
 
     if (txids.length === 0) {
       this.syncTracker.updateHistoryRatio(tokenId, 1)
-      return
+      return true
     }
 
     // Break apart the txids into chunks and query them from oldest to newest
@@ -816,6 +829,7 @@ export class SolanaEngine extends CurrencyEngine<
 
     this.walletLocalDataDirty = true
     this.sendTransactionEvents()
+    return true
   }
 
   // // ****************************************************************************

@@ -3,6 +3,9 @@ import {
   EdgeCurrencyEngineCallbacks,
   EdgeCurrencyEngineOptions,
   EdgeFetchFunction,
+  EdgeToken,
+  EdgeTokenId,
+  EdgeTokenMap,
   makeFakeIo
 } from 'edge-core-js'
 import { describe, it } from 'mocha'
@@ -22,12 +25,55 @@ interface TestEngine {
   engine: SolanaEngine
   /** Every native balance the engine published */
   balances: string[]
+  /** Every sync ratio the engine published */
+  ratios: number[]
 }
 
+/** The JSON-RPC result a fake node gives for each method */
+interface FakeAnswers {
+  [method: string]: (() => Promise<unknown>) | undefined
+}
+
+/** A node that answers from `answers` and refuses every other method */
+const makeNode =
+  (answers: FakeAnswers): EdgeFetchFunction =>
+  async (_url, init = {}) => {
+    const answer = async (request: {
+      id: unknown
+      method: string
+    }): Promise<unknown> => {
+      const { id, method } = request
+      const getResult = answers[method]
+      return getResult == null
+        ? { jsonrpc: '2.0', id, error: { code: -32005, message: 'Unhealthy' } }
+        : { jsonrpc: '2.0', id, result: await getResult() }
+    }
+    const body = JSON.parse(String(init.body))
+    const reply = Array.isArray(body)
+      ? await Promise.all(body.map(answer))
+      : await answer(body)
+    return new Response(JSON.stringify(reply))
+  }
+
+const TOKEN_ID = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+const TOKEN: EdgeToken = {
+  currencyCode: 'USDC',
+  denominations: [{ multiplier: '1000000', name: 'USDC' }],
+  displayName: 'USD Coin',
+  networkLocation: { contractAddress: TOKEN_ID }
+}
+
+const TOKEN_BALANCES = { context: { slot: 1 }, value: [] }
+const BALANCE = { context: { slot: 1 }, value: 5000 }
+
 /** A loaded engine whose requests all go to `fetch` */
-async function makeEngine(fetch: EdgeFetchFunction): Promise<TestEngine> {
+async function makeEngine(
+  fetch: EdgeFetchFunction,
+  builtinTokens: EdgeTokenMap = {}
+): Promise<TestEngine> {
   const io = { ...makeFakeIo(), fetch }
   const balances: string[] = []
+  const ratios: number[] = []
 
   const callbacks: EdgeCurrencyEngineCallbacks = {
     onAddressChanged() {},
@@ -38,7 +84,9 @@ async function makeEngine(fetch: EdgeFetchFunction): Promise<TestEngine> {
     onSeenTxCheckpoint() {},
     onStakingStatusChanged() {},
     onSubscribeAddresses() {},
-    onSyncStatusChanged() {},
+    onSyncStatusChanged({ totalRatio }) {
+      ratios.push(totalRatio)
+    },
     onTokenBalanceChanged(_tokenId, balance) {
       balances.push(balance)
     },
@@ -51,14 +99,18 @@ async function makeEngine(fetch: EdgeFetchFunction): Promise<TestEngine> {
   const engineOptions: EdgeCurrencyEngineOptions = {
     callbacks,
     customTokens: {},
-    enabledTokenIds: [],
+    enabledTokenIds: Object.keys(builtinTokens),
     log: fakeLog,
     userSettings: {},
     walletLocalDisklet: io.disklet,
     walletLocalEncryptedDisklet: io.disklet,
     walletSettings: {}
   }
-  const env = makeFakeSolanaEnv({ ...keyedSolanaEnv, io })
+  const env = makeFakeSolanaEnv({
+    ...keyedSolanaEnv,
+    builtinTokens,
+    io
+  })
   const walletInfo = {
     id: 'solana-wallet',
     type: 'wallet:solana',
@@ -69,7 +121,7 @@ async function makeEngine(fetch: EdgeFetchFunction): Promise<TestEngine> {
   const engine = new SolanaEngine(env, tools, walletInfo, engineOptions)
   await engine.loadEngine()
   balances.length = 0
-  return { engine, balances }
+  return { engine, balances, ratios }
 }
 
 describe('SolanaEngine', function () {
@@ -86,5 +138,43 @@ describe('SolanaEngine', function () {
 
     assert.include(String(error), 'helius.test')
     assert.notInclude(String(error), FAKE_SOLANA_KEY)
+  })
+
+  it('leaves history unfinished while no node lists transactions', async function () {
+    const answers: FakeAnswers = {
+      getBalance: async () => BALANCE,
+      getTokenAccountsByOwner: async () => TOKEN_BALANCES
+    }
+    const { engine, ratios } = await makeEngine(makeNode(answers))
+    await engine.tools.connectClient()
+
+    await engine.queryTransactions()
+    assert.deepEqual(ratios, [0.5])
+
+    answers.getSignaturesForAddress = async () => []
+    await engine.queryTransactions()
+    assert.deepEqual(ratios, [0.5, 1])
+  })
+
+  it('leaves token history unfinished until a balance arrives', async function () {
+    const answers: FakeAnswers = {
+      getSignaturesForAddress: async () => []
+    }
+    const { engine } = await makeEngine(makeNode(answers), {
+      [TOKEN_ID]: TOKEN
+    })
+    await engine.tools.connectClient()
+    const finished: EdgeTokenId[] = []
+    engine.syncTracker.updateHistoryRatio = (tokenId, ratio) => {
+      if (ratio === 1) finished.push(tokenId)
+    }
+
+    await engine.queryTransactions()
+    assert.notInclude(finished, TOKEN_ID)
+
+    answers.getBalance = async () => BALANCE
+    answers.getTokenAccountsByOwner = async () => TOKEN_BALANCES
+    await engine.queryTransactions()
+    assert.include(finished, TOKEN_ID)
   })
 })
