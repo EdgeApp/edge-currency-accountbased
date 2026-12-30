@@ -1922,10 +1922,14 @@ export class EthereumEngine extends CurrencyEngine<
       const txid = normalizeAddress(txOtherParams.replacedTxid)
       const index = this.findTransaction(edgeTransaction.tokenId, txid)
 
-      if (index !== -1) {
-        const replacedEdgeTransaction =
-          this.transactionList[edgeTransaction.tokenId ?? ''][index]
+      const replacedEdgeTransaction: EdgeTransaction | undefined =
+        this.transactionList[edgeTransaction.tokenId ?? '']?.[index]
 
+      // The original may have been mined before its replacement went out
+      if (
+        replacedEdgeTransaction != null &&
+        isPendingTransaction(replacedEdgeTransaction)
+      ) {
         // Use the RBF metadata because metadata for replaced transaction is not
         // present in edge-currency-accountbased state
         const metadata = edgeTransaction.metadata
@@ -1934,13 +1938,11 @@ export class EthereumEngine extends CurrencyEngine<
         const updatedEdgeTransaction: EdgeTransaction = {
           ...replacedEdgeTransaction,
           metadata,
-          confirmations: 'dropped'
+          confirmations: 'dropped',
+          nativeAmount: '0'
         }
 
-        this.addTransaction(
-          updatedEdgeTransaction.tokenId,
-          updatedEdgeTransaction
-        )
+        this.replaceTransaction(edgeTransaction.tokenId, updatedEdgeTransaction)
       }
     }
 

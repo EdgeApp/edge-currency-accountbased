@@ -49,7 +49,56 @@ describe('EVM pending transactions', function () {
       })
     }
   })
+
+  describe('saveTx with a replacement', function () {
+    it('drops the original so only the replacement blocks', async function () {
+      const { engine, events } = await makeOfflineEvmEngine()
+      const original = makePendingSend()
+      engine.addTransaction(null, original)
+      const replacement = makeReplacement(original)
+      events.length = 0
+      await engine.saveTx(replacement)
+
+      const [row] = rowsOf(engine, original.txid)
+      assert.equal(row.confirmations, 'dropped')
+      assert.equal(row.nativeAmount, '0')
+      assert.deepEqual(
+        engine.getUnconfirmedTxs().map(tx => tx.txid),
+        [replacement.txid]
+      )
+      assert.include(
+        events.map(event => event.transaction.txid),
+        original.txid
+      )
+    })
+
+    it('leaves an original that was mined first alone', async function () {
+      const { engine } = await makeOfflineEvmEngine()
+      const original = makePendingSend({ blockHeight: 20000000 })
+      engine.addTransaction(null, original)
+      await engine.saveTx(makeReplacement(original))
+
+      const [row] = rowsOf(engine, original.txid)
+      assert.equal(row.confirmations, 'confirmed')
+      assert.equal(row.blockHeight, 20000000)
+      assert.equal(row.nativeAmount, original.nativeAmount)
+    })
+  })
 })
+
+function makeReplacement(original: EdgeTransaction): EdgeTransaction {
+  return makePendingSend({
+    otherParams: { ...original.otherParams, replacedTxid: original.txid },
+    txid: `0x${'22'.repeat(32)}`
+  })
+}
+
+/** Every stored row with this txid, on any asset */
+function rowsOf(engine: EthereumEngine, txid: string): EdgeTransaction[] {
+  return Object.values(engine.transactionList)
+    .flat()
+    .filter(tx => tx.txid === txid)
+}
 
 /** Whether the engine refuses to build a send because of a pending one */
 async function isBlocked(engine: EthereumEngine): Promise<boolean> {

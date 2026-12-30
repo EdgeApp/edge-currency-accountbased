@@ -639,7 +639,7 @@ export class CurrencyEngine<
     this.txIdList[safeTokenId] = txIdList
   }
 
-  protected getUnconfirmedTxs(): EdgeTransaction[] {
+  getUnconfirmedTxs(): EdgeTransaction[] {
     const transactions: EdgeTransaction[] = []
     for (const tokenId of Object.keys(this.transactionList)) {
       for (const tx of this.transactionList[tokenId]) {
@@ -745,6 +745,17 @@ export class CurrencyEngine<
       }
     }
     this.sendTransactionEvents()
+  }
+
+  /**
+   * Overwrites a stored transaction, matched by txid, and queues its change
+   * event. Unlike `addTransaction`, this always takes the new version, so it
+   * can settle a row whose block height does not change.
+   */
+  replaceTransaction(tokenId: EdgeTokenId, tx: EdgeTransaction): void {
+    const index = this.findTransaction(tokenId, normalizeAddress(tx.txid))
+    if (index === -1) return
+    this.updateTransaction(tokenId, tx, index)
   }
 
   protected updateTransaction(
