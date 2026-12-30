@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- added: (Polkadot) Fallback RPC nodes
+- fixed: Transactions missing after the app stops in the middle of a save
+- fixed: (Liberland) History not reloading after a Resync during a sync
+- fixed: (Polkadot) Transaction history not loading
+- fixed: (Polkadot) Resync failing with "undefined is not an object (evaluating 'this.polkadotApi.disconnect')"
+- fixed: (Polkadot) New transactions missing from wallets with 100 or more transfers
+- fixed: (Polkadot) Wallets stuck on startup or Resync while the node is unreachable
+
 ## 4.111.1 (2026-12-26)
 
 - added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release. The published library behaves the same.

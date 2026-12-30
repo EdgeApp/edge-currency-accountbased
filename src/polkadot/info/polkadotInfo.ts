@@ -8,14 +8,19 @@ import {
   PolkadotNetworkInfo
 } from '../polkadotTypes'
 
-const networkInfo: PolkadotNetworkInfo = {
-  rpcNodes: ['wss://polkadot-asset-hub-rpc.polkadot.io'],
+export const polkadotNetworkInfo: PolkadotNetworkInfo = {
+  rpcNodes: [
+    'wss://polkadot-asset-hub-rpc.polkadot.io',
+    'wss://asset-hub-polkadot-rpc.n.dwellir.com',
+    'wss://dot-rpc.stakeworld.io/assethub'
+  ],
   ss58Format: 0,
   subscanBaseUrls: [
     'https://polkadot.api.subscan.io/api',
     'https://assethub-polkadot.api.subscan.io/api'
   ],
-  subscanQueryLimit: 100,
+  // Some Subscan plans reject pages over 25 rows with 403 row_limit_exceeded:
+  subscanQueryLimit: 25,
   partialFeeOffsetMultiplier: '1',
   lengthFeePerByte: '1000000',
   liberlandScanUrl: undefined
@@ -54,7 +59,7 @@ export const polkadot = makeOuterPlugin<
 >({
   currencyInfo,
   asInfoPayload: asPolkadotInfoPayload,
-  networkInfo,
+  networkInfo: polkadotNetworkInfo,
 
   checkEnvironment: () => {
     if (global.BigInt == null) {

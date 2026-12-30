@@ -28,14 +28,30 @@ export interface PolkadotNetworkInfo {
   partialFeeOffsetMultiplier: string
 }
 
+/** How far we have read one chain's history. */
+export interface SubscanProgress {
+  /**
+   * True until a pass reaches the end of the chain's history.
+   * Older versions only moved on to the next chain once this one was done,
+   * so it is false for the chains they saved.
+   */
+  isUnfinished: boolean
+  txCount: number
+}
+
 export const asPolkadotWalletOtherData = asObject({
-  subscanUrlMap: asMaybe<Record<string, { txCount: number }>>(
+  // True once `subscanUrlMap` counts transfers from the oldest one.
+  // Older versions counted from the newest:
+  countsOldestFirst: asMaybe(asBoolean, false),
+  subscanUrlMap: asMaybe<Record<string, SubscanProgress>>(
     asObject(
       asMaybe(
         asObject({
+          isUnfinished: asMaybe(asBoolean, false),
           txCount: asMaybe(asNumber, 0)
         }),
         () => ({
+          isUnfinished: false,
           txCount: 0
         })
       )

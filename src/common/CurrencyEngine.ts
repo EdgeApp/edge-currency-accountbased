@@ -28,8 +28,10 @@ import {
   SpendToSelfError
 } from 'edge-core-js/types'
 
+import { FailureLog, makeFailureLog } from './failureLog'
 import { PluginEnvironment } from './innerPlugin'
 import { makePeriodicTask, PeriodicTask } from './periodicTask'
+import { makeSerialQueue } from './promiseUtils'
 import type { SyncEngine, SyncTracker } from './SyncTracker'
 import { makeMetaTokens, validateToken } from './tokenHelpers'
 import {
@@ -52,6 +54,7 @@ import {
 import { validateMemos } from './validateMemos'
 
 const SAVE_DATASTORE_MILLISECONDS = 10000
+/** The most transactions an engine keeps per token. */
 const MAX_TRANSACTIONS = 2500
 const DROPPED_TX_TIME_GAP = 3600 * 24 // 1 Day
 
@@ -95,7 +98,6 @@ export class CurrencyEngine<
   highestSeenCheckpoint: string | undefined
 
   transactionListDirty: boolean
-  transactionsLoaded: boolean
   transactionList: TransactionList
   txIdMap: TxidMap // Maps txid to index of tx in
   txIdList: TxidList // Map of array of txids in chronological order
@@ -103,6 +105,18 @@ export class CurrencyEngine<
   currencyInfo: EdgeCurrencyInfo
   currentSettings: any
   private readonly tasks = new Map<string, PeriodicTask>()
+  private readonly saveQueue = makeSerialQueue()
+
+  /** The first read of the saved transactions, once it has begun. */
+  private transactionsReading: Promise<void> | undefined
+
+  /** The empty wallet data from a Resync, until it reaches the disk. */
+  private clearedWalletData: string | undefined
+
+  /** What to do with a full list: drop its oldest entry, or the new one. */
+  protected keepsNewestTransactions = false
+
+  protected readonly failureLog: FailureLog
   walletId: string
   log: EdgeLog
   warn: (message: string, e?: Error) => void
@@ -147,6 +161,7 @@ export class CurrencyEngine<
 
     this.tools = tools
     this.log = log
+    this.failureLog = makeFailureLog(log)
     this.warn = (message, e?) => this.log.warn(message + safeErrorMessage(e))
     this.error = (message, e?) => this.log.error(message + safeErrorMessage(e))
     this.engineOn = false
@@ -158,7 +173,6 @@ export class CurrencyEngine<
     this.subscribedAddresses = opts.subscribedAddresses ?? []
     this.transactionEvents = []
     this.transactionListDirty = false
-    this.transactionsLoaded = false
     this.walletInfo = walletInfo
     this.walletId = walletInfo.id
     this.currencyInfo = currencyInfo
@@ -355,50 +369,62 @@ export class CurrencyEngine<
     return migrated
   }
 
-  protected async loadTransactions(): Promise<void> {
-    if (this.transactionsLoaded) {
-      this.log('Transactions already loaded')
-      return
-    }
-    this.transactionsLoaded = true
+  get transactionsLoaded(): boolean {
+    return this.transactionsReading != null
+  }
 
+  protected async loadTransactions(): Promise<void> {
+    if (this.transactionsReading != null) {
+      return await this.transactionsReading
+    }
+    this.transactionsReading = this.readTransactions().catch(
+      (error: unknown) => {
+        // Let the next caller try again:
+        this.transactionsReading = undefined
+        throw error
+      }
+    )
+    await this.transactionsReading
+  }
+
+  /**
+   * Reads a saved transaction file, and creates it on a new device.
+   * Throws if the file is there but the read fails, since taking that for an
+   * empty history would let the next save replace the real one.
+   */
+  private async readTransactionFile<T>(
+    file: string,
+    initialData: T
+  ): Promise<T | undefined> {
     const disklet = this.walletLocalDisklet
 
-    let txIdList: TxidList | undefined
+    let text: string
     try {
-      const result = await disklet.getText(TXID_LIST_FILE)
-      txIdList = JSON.parse(result)
-    } catch (e: any) {
-      this.log('Could not load txidList file. Failure is ok on new device')
-      await disklet.setText(TXID_LIST_FILE, JSON.stringify(this.txIdList))
+      text = await disklet.getText(file)
+    } catch (error: unknown) {
+      // Each platform words a missing file differently, so look for it:
+      const listing = await disklet.list(file)
+      if (listing[file] != null) throw error
+      this.log(`Could not load ${file}. Failure is ok on new device`)
+      await disklet.setText(file, JSON.stringify(initialData))
+      return
     }
 
-    let txIdMap: TxidMap | undefined
     try {
-      const result = await disklet.getText(TXID_MAP_FILE)
-      txIdMap = JSON.parse(result)
-    } catch (e: any) {
-      this.log('Could not load txidMap file. Failure is ok on new device')
-      await disklet.setText(TXID_MAP_FILE, JSON.stringify(this.txIdMap))
+      return JSON.parse(text)
+    } catch (error: unknown) {
+      // Reading a damaged file again won't help, so go on without it:
+      this.log.crash(error, { currencyPluginId: this.currencyInfo.pluginId })
     }
+  }
 
-    let transactionList: TransactionList | undefined
-    try {
-      const result = await disklet.getText(TRANSACTION_STORE_FILE)
-      transactionList = JSON.parse(result)
-    } catch (e: any) {
-      if (e.code === 'ENOENT' || e.message?.includes('No such file') === true) {
-        this.log(
-          'Could not load transactionList file. Failure is ok on new device'
-        )
-        await disklet.setText(
-          TRANSACTION_STORE_FILE,
-          JSON.stringify(this.transactionList)
-        )
-      } else {
-        this.log.crash(e, { currencyPluginId: this.currencyInfo.pluginId })
-      }
-    }
+  private async readTransactions(): Promise<void> {
+    let txIdList = await this.readTransactionFile(TXID_LIST_FILE, this.txIdList)
+    let txIdMap = await this.readTransactionFile(TXID_MAP_FILE, this.txIdMap)
+    let transactionList = await this.readTransactionFile(
+      TRANSACTION_STORE_FILE,
+      this.transactionList
+    )
 
     // Migrate old data from currency codes to tokenIds if needed
     const needsMigration =
@@ -505,7 +531,13 @@ export class CurrencyEngine<
     // This will set up `highestSeenCheckpoint`, which gets copied to
     // `seenTxCheckpoint` when the sync completes.
     if (this.seenTxCheckpoint == null) {
-      await this.loadTransactions()
+      try {
+        await this.loadTransactions()
+      } catch (error: unknown) {
+        // The wallet can start without its history, and load it later:
+        this.failureLog.report('Loading transactions', error)
+        return
+      }
       // We still need an initial checkpoint,
       // even if we don't have any txs:
       if (this.highestSeenCheckpoint == null) {
@@ -559,7 +591,14 @@ export class CurrencyEngine<
       if (typeof this.transactionList[safeTokenId] === 'undefined') {
         this.transactionList[safeTokenId] = []
       } else if (this.transactionList[safeTokenId].length >= MAX_TRANSACTIONS) {
-        return
+        if (!this.keepsNewestTransactions) return
+        // The list is sorted newest first:
+        const transactions = this.transactionList[safeTokenId]
+        const oldest = transactions[transactions.length - 1]
+        if (edgeTransaction.date <= oldest.date) return
+        transactions.pop()
+        // The sort below fills this in again:
+        this.txIdMap[safeTokenId] = {}
       }
       // add transaction to list of tx's, and array of changed transactions
       this.transactionList[safeTokenId].push(edgeTransaction)
@@ -750,47 +789,84 @@ export class CurrencyEngine<
 
   /**
    * Save the wallet data store.
+   *
+   * The wallet data says how far the engine has read the chain. If it reached
+   * the disk without the transactions it counts, the next launch would skip
+   * them, so save it last, and only if the transactions were saved.
+   * Saves take turns, so an older one never overwrites a newer one.
    */
   protected async saveWalletLoop(): Promise<void> {
-    const disklet = this.walletLocalDisklet
-    const promises = []
+    await this.saveQueue(async () => await this.saveWallet())
+  }
+
+  private async saveWallet(): Promise<void> {
     if (this.transactionListDirty) {
-      await this.loadTransactions()
-      this.log('transactionListDirty. Saving...')
-      let jsonString = JSON.stringify(this.transactionList)
-      promises.push(
-        disklet.setText(TRANSACTION_STORE_FILE, jsonString).catch(e => {
-          this.error('Error saving transactionList ', e)
-        })
-      )
-      jsonString = JSON.stringify(this.txIdList)
-      promises.push(
-        disklet.setText(TXID_LIST_FILE, jsonString).catch(e => {
-          this.error('Error saving txIdList ', e)
-        })
-      )
-      jsonString = JSON.stringify(this.txIdMap)
-      promises.push(
-        disklet.setText(TXID_MAP_FILE, jsonString).catch(e => {
-          this.error('Error saving txIdMap ', e)
-        })
-      )
-      await Promise.all(promises)
-      this.transactionListDirty = false
+      try {
+        await this.loadTransactions()
+      } catch (error: unknown) {
+        // Saving now would replace the history we could not read:
+        this.failureLog.report('Loading transactions', error)
+        return
+      }
+      this.failureLog.clear('Loading transactions')
     }
+
+    // After a Resync the old progress has to go first. Emptying the
+    // transactions while the disk still counts them would skip them for good:
+    const { clearedWalletData } = this
+    if (clearedWalletData != null) {
+      if (!(await this.saveFile(DATA_STORE_FILE, clearedWalletData))) return
+      this.clearedWalletData = undefined
+    }
+
+    // Capture everything at once, since the engine keeps running while we
+    // write. Changes from now on set the dirty flags again:
+    const transactionFiles: Array<[string, string]> = this.transactionListDirty
+      ? [
+          [TRANSACTION_STORE_FILE, JSON.stringify(this.transactionList)],
+          [TXID_LIST_FILE, JSON.stringify(this.txIdList)],
+          [TXID_MAP_FILE, JSON.stringify(this.txIdMap)]
+        ]
+      : []
+    let walletDataFile: string | undefined
     if (this.walletLocalDataDirty) {
-      this.log('walletLocalDataDirty. Saving...')
       this.walletLocalData.otherData = this.otherData
-      const jsonString = JSON.stringify(this.walletLocalData)
-      await disklet
-        .setText(DATA_STORE_FILE, jsonString)
-        .then(() => {
-          this.walletLocalDataDirty = false
-        })
-        .catch(e => {
-          this.error('Error saving walletLocalData ', e)
-        })
+      walletDataFile = JSON.stringify(this.walletLocalData)
     }
+    this.transactionListDirty = false
+    this.walletLocalDataDirty = false
+
+    if (transactionFiles.length > 0) {
+      let failed = false
+      await Promise.all(
+        transactionFiles.map(async ([file, text]) => {
+          if (!(await this.saveFile(file, text))) failed = true
+        })
+      )
+      if (failed) {
+        this.transactionListDirty = true
+        if (walletDataFile != null) this.walletLocalDataDirty = true
+        return
+      }
+    }
+
+    if (walletDataFile != null) {
+      if (!(await this.saveFile(DATA_STORE_FILE, walletDataFile))) {
+        this.walletLocalDataDirty = true
+      }
+    }
+  }
+
+  /** Writes one file, and returns false if that fails. */
+  private async saveFile(file: string, text: string): Promise<boolean> {
+    try {
+      await this.walletLocalDisklet.setText(file, text)
+    } catch (error: unknown) {
+      this.failureLog.report(`Saving ${file}`, error)
+      return false
+    }
+    this.failureLog.clear(`Saving ${file}`)
+    return true
   }
 
   protected doInitialBalanceCallback(): void {
@@ -848,6 +924,15 @@ export class CurrencyEngine<
   protected removeFromLoop(name: string): void {
     this.tasks.get(name)?.stop()
     this.tasks.delete(name)
+  }
+
+  /**
+   * Stops and forgets every periodic task. A stopped task that is still
+   * running delays its next start until it returns, so an engine that may
+   * have one stuck can call this and then schedule its tasks afresh.
+   */
+  protected clearLoops(): void {
+    for (const name of [...this.tasks.keys()]) this.removeFromLoop(name)
   }
 
   // Called by EthereumNetwork
@@ -957,17 +1042,26 @@ export class CurrencyEngine<
   }
 
   protected async clearBlockchainCache(): Promise<void> {
+    // A read that finished later would bring the old transactions back:
+    await this.loadTransactions().catch((error: unknown) => {
+      this.failureLog.report('Loading transactions', error)
+    })
+    this.transactionsReading = Promise.resolve()
+
+    // Clear everything in one step, since queries may still be running:
     this.walletLocalData = asWalletLocalData({
       publicKey: this.walletLocalData.publicKey
     })
     this.walletLocalDataDirty = true
     this.syncComplete = false
     this.syncTracker.resetSync()
-    this.transactionList = {}
-    this.txIdList = {}
-    this.txIdMap = {}
+    this.transactionList = { '': [] }
+    this.txIdList = { '': [] }
+    this.txIdMap = { '': {} }
     this.transactionListDirty = true
     this.setOtherData({})
+    this.walletLocalData.otherData = this.otherData
+    this.clearedWalletData = JSON.stringify(this.walletLocalData)
     await this.saveWalletLoop()
   }
 

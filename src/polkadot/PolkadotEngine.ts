@@ -11,6 +11,7 @@ import {
   EdgeCurrencyEngineOptions,
   EdgeDenomination,
   EdgeFetchFunction,
+  EdgeFetchResponse,
   EdgeFreshAddress,
   EdgeSpendInfo,
   EdgeTokenId,
@@ -67,6 +68,27 @@ const TRANSACTION_POLL_MILLISECONDS = getRandomDelayMs(20000)
 const SUBSCAN_RETRY_LIMIT = 3
 const SUBSCAN_RETRY_MILLISECONDS = 1000
 
+/** Enough of a failed reply to name the problem, but not a whole HTML page. */
+const ERROR_TEXT_LENGTH = 200
+
+/** How many transfers older versions asked Subscan for in one page. */
+const NEWEST_FIRST_PAGE_SIZE = 100
+
+/** Throws a failed reply's status and the start of its text. */
+async function checkResponse(
+  response: EdgeFetchResponse,
+  label: string
+): Promise<void> {
+  if (response.ok) return
+  const text = await response.text()
+  throw new Error(
+    `${label} failed with ${response.status}: ${text.slice(
+      0,
+      ERROR_TEXT_LENGTH
+    )}`
+  )
+}
+
 export class PolkadotEngine extends CurrencyEngine<
   PolkadotTools,
   SafePolkadotWalletInfo,
@@ -76,11 +98,24 @@ export class PolkadotEngine extends CurrencyEngine<
   initOptions: PolkadotInitOptions
   networkInfo: PolkadotNetworkInfo
   otherData!: PolkadotWalletOtherData
-  api!: ApiPromise
   keypair!: Keyring
   lightMode: boolean
   nonce: number
-  private readonly queryTxMutex = makeMutex()
+  private queryTxMutex = makeMutex()
+
+  /** Goes up each time the engine stops, so older work knows to quit. */
+  private syncGeneration = 0
+
+  private nodeApi: ApiPromise | undefined
+
+  /** True once the node has told us this wallet's nonce. */
+  private isNonceLoaded = false
+
+  /** Subscan's count includes transfers that no longer fit in the list. */
+  protected keepsNewestTransactions = true
+
+  /** True once a pass has read the whole transaction history. */
+  private isHistoryLoaded = false
 
   constructor(
     env: PluginEnvironment<PolkadotNetworkInfo>,
@@ -94,6 +129,17 @@ export class PolkadotEngine extends CurrencyEngine<
     this.networkInfo = env.networkInfo
     this.lightMode = opts.lightMode ?? false
     this.nonce = 0
+  }
+
+  /**
+   * The node connection, for spending. Throws until this wallet's balance
+   * loads, since a spend also needs our own nonce.
+   */
+  get api(): ApiPromise {
+    if (this.nodeApi == null || !this.isNonceLoaded) {
+      throw new Error('Polkadot node is not connected')
+    }
+    return this.nodeApi
   }
 
   setOtherData(raw: any): void {
@@ -132,10 +178,13 @@ export class PolkadotEngine extends CurrencyEngine<
     }
 
     const response = await this.engineFetch(endpoint, options)
-    if (!response.ok) {
-      throw new Error(`Liberland API failed with status ${response.status}`)
-    }
+    const label = `Liberland ${operationName} at ${endpoint}`
+    await checkResponse(response, label)
     const out = await response.json()
+    // GraphQL reports its own errors in a successful reply:
+    if (out?.errors != null) {
+      throw new Error(`${label} failed: ${JSON.stringify(out.errors)}`)
+    }
     return out
   }
 
@@ -156,19 +205,52 @@ export class PolkadotEngine extends CurrencyEngine<
       headers,
       body: JSON.stringify(body)
     }
-    const response = await this.engineFetch(baseSubscanUrl + endpoint, options)
-    if (!response.ok) {
-      throw new Error(`Subscan ${endpoint} failed with ${response.status}`)
+    const uri = baseSubscanUrl + endpoint
+    const response = await this.engineFetch(uri, options)
+    await checkResponse(response, `Subscan ${uri}`)
+    const out = asSubscanResponse(await response.json())
+    if (out.code !== 0) {
+      throw new Error(
+        `Subscan ${uri} failed with code ${out.code}: ${out.message}`
+      )
     }
-    const out = await response.json()
-    return asSubscanResponse(out)
+    return out
+  }
+
+  /** Runs a query, and logs a lasting failure once. */
+  private async runQuery(
+    name: string,
+    query: (generation: number) => Promise<void>
+  ): Promise<void> {
+    const generation = this.syncGeneration
+    try {
+      await query(generation)
+      if (generation === this.syncGeneration) this.failureLog.clear(name)
+    } catch (error: unknown) {
+      // Stopping the engine can close the connection under a query:
+      if (generation === this.syncGeneration)
+        this.failureLog.report(name, error)
+    }
   }
 
   async queryBalance(): Promise<void> {
-    const accountBalanceRes = await this.api.query.system.account(
+    await this.runQuery('queryBalance', async generation => {
+      if (this.nodeApi == null) return
+      await this.loadBalance(this.nodeApi, generation)
+    })
+  }
+
+  private async loadBalance(
+    api: ApiPromise,
+    generation: number
+  ): Promise<void> {
+    const accountBalanceRes = await api.query.system.account(
       this.walletInfo.keys.publicKey
     )
+    if (generation !== this.syncGeneration) return
     this.nonce = accountBalanceRes.nonce.toNumber()
+    // Set this first, since a full sync tells the user they can spend:
+    this.isNonceLoaded = true
     this.updateBalance(null, accountBalanceRes.data.free.toString())
 
     for (const tokenId of this.enabledTokenIds) {
@@ -177,9 +259,10 @@ export class PolkadotEngine extends CurrencyEngine<
       const networkLocation = asMaybeContractLocation(token.networkLocation)
       if (networkLocation == null) continue
 
-      const tokenBalanceRes = await this.api.query.assets.account<
+      const tokenBalanceRes = await api.query.assets.account<
         Option<PalletAssetsAssetAccount>
       >(networkLocation.contractAddress, this.walletInfo.keys.publicKey)
+      if (generation !== this.syncGeneration) return
 
       let tokenBalance = '0'
       if (tokenBalanceRes.isSome) {
@@ -190,13 +273,13 @@ export class PolkadotEngine extends CurrencyEngine<
   }
 
   async queryBlockheight(): Promise<void> {
-    try {
-      const response = await this.api.rpc.chain.getBlock()
+    await this.runQuery('queryBlockheight', async generation => {
+      if (this.nodeApi == null) return
+      const response = await this.nodeApi.rpc.chain.getBlock()
+      if (generation !== this.syncGeneration) return
       const height = response.block.header.number.toNumber()
       this.updateBlockHeight(height)
-    } catch (e: any) {
-      this.warn('queryBlockheight failed with error: ', e)
-    }
+    })
   }
 
   processPolkadotTransaction(tx: SubscanTx, isActiveChain: boolean): void {
@@ -249,6 +332,12 @@ export class PolkadotEngine extends CurrencyEngine<
   }
 
   async queryLiberlandTransactions(): Promise<void> {
+    await this.runQuery('Liberland history', async generation => {
+      await this.loadLiberlandTransactions(generation)
+    })
+  }
+
+  private async loadLiberlandTransactions(generation: number): Promise<void> {
     let hasNextPage = true
     let endCursor = null
     let processedCount = 0
@@ -308,60 +397,56 @@ export class PolkadotEngine extends CurrencyEngine<
         }
       }`
 
-      try {
-        const transfersResponse = await this.fetchLiberlandScan(
-          endpoint,
-          transfersOperationName,
-          transfersQuery,
-          {
-            userId,
-            cursor: endCursor
-          }
-        )
-        const cleanTransfersResponse =
-          asLiberlandTransfersResponse(transfersResponse)
-
-        const transfers = cleanTransfersResponse.data.transfers.nodes
-        hasNextPage = cleanTransfersResponse.data.transfers.pageInfo.hasNextPage
-        endCursor = cleanTransfersResponse.data.transfers.pageInfo.endCursor
-
-        for (const tx of transfers) {
-          const edgeTransaction = processLiberlandTransaction(
-            {
-              walletId: this.walletId,
-              walletInfo: this.walletInfo,
-              getCurrencyCode: this.getCurrencyCode.bind(this),
-              getDenomination: this.getDenomination.bind(this),
-              tokenId: null
-            },
-            tx
-          )
-          if (edgeTransaction != null) {
-            const safeLldTokenId = ''
-            if (
-              this.otherData.newestTxid[safeLldTokenId] === edgeTransaction.txid
-            ) {
-              hasNextPage = false
-              break
-            }
-
-            this.otherData.newestTxid[safeLldTokenId] = edgeTransaction.txid
-            this.addTransaction(null, edgeTransaction)
-          }
+      const transfersResponse = await this.fetchLiberlandScan(
+        endpoint,
+        transfersOperationName,
+        transfersQuery,
+        {
+          userId,
+          cursor: endCursor
         }
+      )
+      if (generation !== this.syncGeneration) return
+      const cleanTransfersResponse =
+        asLiberlandTransfersResponse(transfersResponse)
 
-        // Update progress
-        const totalCount = cleanTransfersResponse.data.transfers.totalCount
-        processedCount += transfers.length
+      const transfers = cleanTransfersResponse.data.transfers.nodes
+      hasNextPage = cleanTransfersResponse.data.transfers.pageInfo.hasNextPage
+      endCursor = cleanTransfersResponse.data.transfers.pageInfo.endCursor
 
-        this.syncTracker.updateHistoryRatio(
-          null,
-          totalCount === 0 ? 1 : processedCount / totalCount
+      for (const tx of transfers) {
+        const edgeTransaction = processLiberlandTransaction(
+          {
+            walletId: this.walletId,
+            walletInfo: this.walletInfo,
+            getCurrencyCode: this.getCurrencyCode.bind(this),
+            getDenomination: this.getDenomination.bind(this),
+            tokenId: null
+          },
+          tx
         )
-      } catch (e: any) {
-        this.warn(`Error fetching Liberland transactions: ${e.message}`)
-        throw e
+        if (edgeTransaction != null) {
+          const safeLldTokenId = ''
+          if (
+            this.otherData.newestTxid[safeLldTokenId] === edgeTransaction.txid
+          ) {
+            hasNextPage = false
+            break
+          }
+
+          this.otherData.newestTxid[safeLldTokenId] = edgeTransaction.txid
+          this.addTransaction(null, edgeTransaction)
+        }
       }
+
+      // Update progress
+      const totalCount = cleanTransfersResponse.data.transfers.totalCount
+      processedCount += transfers.length
+
+      this.syncTracker.updateHistoryRatio(
+        null,
+        totalCount === 0 ? 1 : processedCount / totalCount
+      )
     }
 
     this.syncTracker.updateHistoryRatio(null, 1)
@@ -413,110 +498,163 @@ export class PolkadotEngine extends CurrencyEngine<
         }
       }`
 
-      try {
-        const meritsResponses = await this.fetchLiberlandScan(
-          endpoint,
-          meritsOperationName,
-          meritsQuery,
-          {
-            userId,
-            cursor: endCursor
-          }
-        )
-        const cleanMeritsResponse = asLiberlandMeritsResponse(meritsResponses)
-
-        const totalCount = cleanMeritsResponse.data.merits.totalCount
-        const meritTransfers = cleanMeritsResponse.data.merits.nodes
-        hasNextPage = cleanMeritsResponse.data.merits.pageInfo.hasNextPage
-        endCursor = cleanMeritsResponse.data.merits.pageInfo.endCursor
-
-        for (const tx of meritTransfers) {
-          const edgeTransaction = processLiberlandTransaction(
-            {
-              walletId: this.walletId,
-              walletInfo: this.walletInfo,
-              getCurrencyCode: this.getCurrencyCode.bind(this),
-              getDenomination: this.getDenomination.bind(this),
-              tokenId: llmTokenId
-            },
-            tx
-          )
-          if (edgeTransaction != null) {
-            if (
-              this.otherData.newestTxid[llmTokenId] === edgeTransaction.txid
-            ) {
-              hasNextPage = false
-              break
-            }
-
-            this.otherData.newestTxid[llmTokenId] = edgeTransaction.txid
-            this.addTransaction(llmTokenId, edgeTransaction)
-          }
+      const meritsResponses = await this.fetchLiberlandScan(
+        endpoint,
+        meritsOperationName,
+        meritsQuery,
+        {
+          userId,
+          cursor: endCursor
         }
+      )
+      if (generation !== this.syncGeneration) return
+      const cleanMeritsResponse = asLiberlandMeritsResponse(meritsResponses)
 
-        // Update progress
-        processedCount += meritTransfers.length
+      const totalCount = cleanMeritsResponse.data.merits.totalCount
+      const meritTransfers = cleanMeritsResponse.data.merits.nodes
+      hasNextPage = cleanMeritsResponse.data.merits.pageInfo.hasNextPage
+      endCursor = cleanMeritsResponse.data.merits.pageInfo.endCursor
 
-        this.syncTracker.updateHistoryRatio(
-          llmTokenId,
-          totalCount === 0 ? 1 : processedCount / totalCount
+      for (const tx of meritTransfers) {
+        const edgeTransaction = processLiberlandTransaction(
+          {
+            walletId: this.walletId,
+            walletInfo: this.walletInfo,
+            getCurrencyCode: this.getCurrencyCode.bind(this),
+            getDenomination: this.getDenomination.bind(this),
+            tokenId: llmTokenId
+          },
+          tx
         )
-      } catch (e: any) {
-        this.warn(`Error fetching Liberland transactions: ${e.message}`)
-        throw e
+        if (edgeTransaction != null) {
+          if (this.otherData.newestTxid[llmTokenId] === edgeTransaction.txid) {
+            hasNextPage = false
+            break
+          }
+
+          this.otherData.newestTxid[llmTokenId] = edgeTransaction.txid
+          this.addTransaction(llmTokenId, edgeTransaction)
+        }
       }
+
+      // Update progress
+      processedCount += meritTransfers.length
+
+      this.syncTracker.updateHistoryRatio(
+        llmTokenId,
+        totalCount === 0 ? 1 : processedCount / totalCount
+      )
     }
 
+    this.isHistoryLoaded = true
     this.syncTracker.updateHistoryRatio(llmTokenId, 1)
     this.sendTransactionEvents()
+    // The sync may have completed before the history did:
+    if (this.syncComplete) this.updateSeenTxCheckpoint()
+  }
+
+  /**
+   * Reporting transactions normally moves the checkpoint past them. The first
+   * sync reads history oldest first, so moving it partway through would make
+   * the rest of the old history look new. Wait for the end instead.
+   */
+  updateSeenTxCheckpoint(): void {
+    if (this.seenTxCheckpoint == null && !this.isHistoryLoaded) return
+    super.updateSeenTxCheckpoint()
   }
 
   async queryTransactions(): Promise<void> {
+    const generation = this.syncGeneration
     return await this.queryTxMutex(async () => {
+      if (generation !== this.syncGeneration) return
+      this.upgradeTransferCounts()
+
       // The last subscan url in the array will be the active one where the transactions can be appropriately compared to the network blockheight.
       // Legacy chains have different heights and their transactions will be marked confirmed
+      const { subscanBaseUrls } = this.networkInfo
+      const { subscanUrlMap } = this.otherData
 
-      for (let i = 0; i < this.networkInfo.subscanBaseUrls.length; i++) {
-        const isActiveChain = i === this.networkInfo.subscanBaseUrls.length - 1
-        if (
-          !isActiveChain &&
-          this.otherData.subscanUrlMap[
-            this.networkInfo.subscanBaseUrls[i + 1]
-          ] != null
-        )
-          continue
+      let hasFailed = false
+      for (let i = 0; i < subscanBaseUrls.length; i++) {
+        const subscanBaseUrl = subscanBaseUrls[i]
+        const isActiveChain = i === subscanBaseUrls.length - 1
+        const queryName = `History from ${subscanBaseUrl}`
 
-        const subscanBaseUrl = this.networkInfo.subscanBaseUrls[i]
+        // A legacy chain gets no new transfers, so read it only until done.
+        // An entry for the next chain means an older version finished this one:
+        const isStarted = subscanUrlMap[subscanBaseUrls[i + 1]] != null
+        const { isUnfinished = false, txCount = 0 } =
+          subscanUrlMap[subscanBaseUrl] ?? {}
+        if (!isActiveChain && isStarted && !isUnfinished) continue
 
-        if (this.otherData.subscanUrlMap[subscanBaseUrl] == null) {
-          this.otherData.subscanUrlMap[subscanBaseUrl] = {
-            txCount: 0
-          }
+        const isNew = subscanUrlMap[subscanBaseUrl] == null
+        if (isNew || (!isActiveChain && !isUnfinished)) {
+          subscanUrlMap[subscanBaseUrl] = { isUnfinished: true, txCount }
           this.walletLocalDataDirty = true
         }
 
-        // If the next subscan url has an entry, that means we can skip this one
-        if (
-          this.otherData.subscanUrlMap[
-            this.networkInfo.subscanBaseUrls[i + 1]
-          ] != null
-        ) {
+        try {
+          await this.queryTransactionsInner(
+            subscanBaseUrl,
+            isActiveChain,
+            generation
+          )
+        } catch (error: unknown) {
+          if (generation !== this.syncGeneration) return
+          // One chain failing should not hide the other's transfers:
+          this.failureLog.report(queryName, error)
+          hasFailed = true
           continue
         }
-
-        await this.queryTransactionsInner(subscanBaseUrl, isActiveChain)
+        if (generation !== this.syncGeneration) return
+        this.failureLog.clear(queryName)
+        if (subscanUrlMap[subscanBaseUrl].isUnfinished) {
+          subscanUrlMap[subscanBaseUrl].isUnfinished = false
+          this.walletLocalDataDirty = true
+        }
       }
 
+      // Show what we did find, even if we have to come back for the rest:
+      if (hasFailed) {
+        this.sendTransactionEvents()
+        return
+      }
+
+      this.isHistoryLoaded = true
       this.syncTracker.updateHistoryRatio(null, 1)
       this.sendTransactionEvents()
     })
   }
 
-  async queryTransactionsInner(
+  /**
+   * Forgets transfer counts that an older version may have gotten wrong.
+   *
+   * Older versions read pages newest first, and skipped pages based on the
+   * count. Past the first page this could miss transfers but count them
+   * anyway, so read those histories again. Smaller counts are correct.
+   */
+  private upgradeTransferCounts(): void {
+    if (this.otherData.countsOldestFirst) return
+    const counts = Object.values(this.otherData.subscanUrlMap)
+    if (counts.some(({ txCount }) => txCount >= NEWEST_FIRST_PAGE_SIZE)) {
+      this.log('Reading history again, since saved counts may be wrong')
+      this.otherData.subscanUrlMap = {}
+    }
+    this.otherData.countsOldestFirst = true
+    this.walletLocalDataDirty = true
+  }
+
+  /**
+   * Reads one chain's new transfers.
+   * Returns early, writing nothing more, if the engine stops meanwhile.
+   */
+  private async queryTransactionsInner(
     subscanBaseUrl: string,
-    isActiveChain: boolean
+    isActiveChain: boolean,
+    generation: number
   ): Promise<void> {
-    // Skip pages we don't need
+    // Pages run oldest first, so new transfers land at the end and a pass
+    // resumes at the page holding the first transfer it has not seen:
     let page = Math.floor(
       this.otherData.subscanUrlMap[subscanBaseUrl].txCount /
         this.networkInfo.subscanQueryLimit
@@ -527,7 +665,8 @@ export class PolkadotEngine extends CurrencyEngine<
       const payload = {
         row: this.networkInfo.subscanQueryLimit,
         page,
-        address: this.walletInfo.keys.publicKey
+        address: this.walletInfo.keys.publicKey,
+        order: 'asc'
       }
 
       let count = 0
@@ -541,42 +680,75 @@ export class PolkadotEngine extends CurrencyEngine<
         const cleanResponse = asTransactions(response.data)
         count = cleanResponse.count
         transfers = cleanResponse.transfers
-      } catch (e: any) {
-        this.log.warn('Subscan error:', String(e.message))
-        if (retries >= SUBSCAN_RETRY_LIMIT) throw e
+
+        // Stopping here would mark history complete without these transfers:
+        const { txCount } = this.otherData.subscanUrlMap[subscanBaseUrl]
+        if (transfers.length === 0 && count > txCount) {
+          throw new Error(
+            `Subscan ${subscanBaseUrl} sent no transfers for page ${page}, but has ${count} and we have read ${txCount}`
+          )
+        }
+      } catch (error: unknown) {
+        if (generation !== this.syncGeneration) return
+        if (retries >= SUBSCAN_RETRY_LIMIT) {
+          const cause = error instanceof Error ? error.message : String(error)
+          throw new Error(`${cause} (${retries + 1} tries)`)
+        }
         ++retries
         await snooze(SUBSCAN_RETRY_MILLISECONDS)
+        if (generation !== this.syncGeneration) return
         continue
       }
+      if (generation !== this.syncGeneration) return
       retries = 0
 
-      // count is the total number of transactions ever for an account
-      // If we've already seen all the transfers we don't need to bother processing or page through older ones
+      // count is the total number of transactions ever for an account.
+      // If we've already seen all of them, there is nothing new to process:
       if (count === this.otherData.subscanUrlMap[subscanBaseUrl].txCount) break
+      if (transfers.length === 0) {
+        // Subscan has fewer transfers than we read, so its list shrank. Its
+        // next transfer lands at the new end, which our count is past:
+        this.log.warn(
+          `${subscanBaseUrl} went from ${this.otherData.subscanUrlMap[subscanBaseUrl].txCount} transfers to ${count}`
+        )
+        this.otherData.subscanUrlMap[subscanBaseUrl].txCount = count
+        this.walletLocalDataDirty = true
+        break
+      }
 
-      // Process txs (newest first)
+      // Process txs (oldest first)
+      let unreadable = 0
       transfers.forEach(tx => {
-        if (tx == null) return
+        if (tx == null) {
+          ++unreadable
+          return
+        }
         this.processPolkadotTransaction(tx, isActiveChain)
       })
+      if (unreadable > 0) {
+        this.log.warn(
+          `Skipped ${unreadable} transfers in an unknown format on page ${page} of ${subscanBaseUrl}`
+        )
+      }
 
-      // If we haven't reached the end, Update local txCount and progress and then query the next page
+      // Save our place, so an interrupted pass resumes after this page:
       this.otherData.subscanUrlMap[subscanBaseUrl].txCount =
         page * this.networkInfo.subscanQueryLimit + transfers.length
+      this.walletLocalDataDirty = true
 
-      // Only update txCount and progress for the current chain
+      // Only the current chain counts for progress. The caller reports the
+      // end, once every chain is done:
       if (isActiveChain) {
         this.syncTracker.updateHistoryRatio(
           null,
           Math.min(
-            1,
-            count === 0
-              ? 1
-              : this.otherData.subscanUrlMap[subscanBaseUrl].txCount / count
+            0.99,
+            this.otherData.subscanUrlMap[subscanBaseUrl].txCount / count
           )
         )
       }
 
+      if (this.otherData.subscanUrlMap[subscanBaseUrl].txCount >= count) break
       page++
     }
   }
@@ -586,12 +758,8 @@ export class PolkadotEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
-    await this.tools.connectApi(this.walletId)
-    this.api = this.tools.polkadotApi
-    this.minimumAddressBalance =
-      this.api.consts.balances.existentialDeposit.toString()
-    this.addToLoop('queryBlockheight', BLOCKCHAIN_POLL_MILLISECONDS)
-    this.addToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
+    // History does not come from the node, so it must not wait for one:
+    this.addToLoop('connectNode', ACCOUNT_POLL_MILLISECONDS)
     // A light-mode wallet, such as the one a sweep creates, only needs a
     // balance and the ability to spend it, so it skips history:
     if (!this.lightMode && this.networkInfo.liberlandScanUrl != null) {
@@ -607,19 +775,55 @@ export class PolkadotEngine extends CurrencyEngine<
     ) {
       this.addToLoop('queryTransactions', TRANSACTION_POLL_MILLISECONDS)
     } else {
+      if (!this.lightMode && this.networkInfo.subscanBaseUrls.length > 0) {
+        this.log.warn('No Subscan API key, so there is no transaction history')
+      }
+      // Liberland reports full progress up front, but still has to load:
+      this.isHistoryLoaded =
+        this.lightMode || this.networkInfo.liberlandScanUrl == null
       this.syncTracker.setHistoryRatios([null, ...this.enabledTokenIds], 1)
     }
     await super.startEngine()
   }
 
+  /**
+   * Connects to a node, and then starts the queries that need one.
+   * The loop runs this again if it fails.
+   */
+  async connectNode(): Promise<void> {
+    const generation = this.syncGeneration
+    const api = await this.tools.connectApi(this.walletId)
+    if (api == null || generation !== this.syncGeneration) return
+
+    await this.runQuery('connectNode', async () => {
+      this.minimumAddressBalance =
+        api.consts.balances.existentialDeposit.toString()
+      this.nodeApi = api
+      this.addToLoop('queryBlockheight', BLOCKCHAIN_POLL_MILLISECONDS)
+      this.addToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
+      this.removeFromLoop('connectNode')
+    })
+  }
+
   async killEngine(): Promise<void> {
+    // Work already in flight cannot be cancelled, so make it stale. The next
+    // start gets fresh loops and a fresh mutex instead of waiting for it:
+    ++this.syncGeneration
+    this.isHistoryLoaded = false
+    this.nodeApi = undefined
+    this.isNonceLoaded = false
+    this.queryTxMutex = makeMutex()
     await super.killEngine()
+    this.clearLoops()
     await this.tools.disconnectApi(this.walletId)
   }
 
   async resyncBlockchain(): Promise<void> {
+    // A kill from outside while we work must win:
+    const generation = this.syncGeneration + 1
     await this.killEngine()
     await this.clearBlockchainCache()
+    if (generation !== this.syncGeneration) return
     await this.startEngine()
   }
 
