@@ -306,4 +306,31 @@ describe(`processEvmScanTransaction`, function () {
       )
     })
   }
+  describe('a reverted native transaction', function () {
+    const { context, rawTx } = testCases[0].input
+    const process = (forWhichAddress: string): EdgeTransaction =>
+      processEvmScanTransaction(
+        { ...context, forWhichAddress },
+        asEvmScanTransaction({
+          ...(rawTx as object),
+          isError: '1',
+          value: '1000000000000000000'
+        }),
+        '0'
+      )
+
+    it('costs the sender only the fee', function () {
+      const tx = process(context.forWhichAddress)
+      assert.equal(tx.confirmations, 'failed')
+      assert.equal(tx.networkFee, '247658803965488')
+      assert.equal(tx.nativeAmount, '-247658803965488')
+    })
+
+    it('brings the receiver nothing', function () {
+      const tx = process('0x2260fac5e5542a773aa44fbcfedf7c193bc2c599')
+      assert.equal(tx.confirmations, 'failed')
+      assert.equal(tx.nativeAmount, '0')
+      assert.equal(tx.networkFee, '0')
+    })
+  })
 })

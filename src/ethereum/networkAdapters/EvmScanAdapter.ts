@@ -622,13 +622,16 @@ export function processEvmScanTransaction(
   const nativeNetworkFee: string =
     gasPrice != null ? mul(gasPrice, tx.gasUsed) : '0'
 
+  // A reverted transaction moves no value, though its sender still pays the fee
+  const value = tx.isError === '1' ? '0' : tx.value
+
   let nativeAmount: string
   let networkFee: string
   let parentNetworkFee: string | undefined
 
   if (isSpend) {
     if (tokenTx) {
-      nativeAmount = sub('0', tx.value)
+      nativeAmount = sub('0', value)
       networkFee = '0'
       parentNetworkFee = add(nativeNetworkFee, l1RollupFee)
     } else {
@@ -637,15 +640,12 @@ export function processEvmScanTransaction(
         nativeAmount = sub(sub('0', nativeNetworkFee), l1RollupFee)
         networkFee = add(nativeNetworkFee, l1RollupFee)
       } else {
-        nativeAmount = sub(
-          sub(sub('0', tx.value), nativeNetworkFee),
-          l1RollupFee
-        )
+        nativeAmount = sub(sub(sub('0', value), nativeNetworkFee), l1RollupFee)
         networkFee = add(nativeNetworkFee, l1RollupFee)
       }
     }
   } else {
-    nativeAmount = tx.value
+    nativeAmount = value
     networkFee = '0'
     ourReceiveAddresses.push(context.forWhichAddress)
   }
