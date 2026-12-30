@@ -8,7 +8,8 @@
 - `npm test` - Run all tests
 - `npm run test -- test/path/to/file.test.ts` - Run single test
 - `npm run nettest` - Run network tests
-- `npm run verify` - Full verification (prepare + lint + types + test)
+- `npm run bundletest` - Start every chain's engine from the built webpack bundle, offline
+- `npm run verify` - Full verification (prepare + lint + types + test + bundletest)
 
 ## Code Style Guidelines
 

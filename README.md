@@ -110,6 +110,8 @@ npm run npm install prepare
 
 Run `npm run test` to run the unit tests.
 
+Run `npm run bundletest` to start every chain's engine from the Webpack bundle, offline. It tests the bundle that `npm run prepare` or `npm run webpack` last built.
+
 To test your changes in the full Edge wallet app, run `npm run start` to start a web server, and then set `DEBUG_ACCOUNTBASED` in your env.json to use the web server instead of the bundled library.
 
 You can also do `updot edge-currency-accountbased` from within `edge-react-gui` to copy your edits in to `node_modules`. Re-build and re-launch the app to use the updated plugins.
