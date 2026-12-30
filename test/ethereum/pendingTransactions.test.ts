@@ -104,6 +104,46 @@ describe('EVM pending transactions', function () {
       assert.deepEqual(engine.getUnconfirmedTxs(), [fresh])
     })
 
+    it('makes a second caller wait for the first load', async function () {
+      const { engine } = await makeOfflineEvmEngine()
+      const stored = makeAgedSend(3600)
+      await storeTransactions(engine, [stored])
+
+      const lists = await Promise.all([
+        engine.getTransactions({ tokenId: null }),
+        engine.getTransactions({ tokenId: null })
+      ])
+      for (const list of lists) {
+        assert.deepEqual(
+          list.map(tx => tx.txid),
+          [stored.txid]
+        )
+      }
+    })
+
+    it('reads the files again after a load that failed', async function () {
+      const { engine } = await makeOfflineEvmEngine()
+      const stored = makeAgedSend(3600)
+      await storeTransactions(engine, [stored])
+      const disklet = engine.walletLocalDisklet
+      const fail = async (): Promise<never> => {
+        throw new Error('Disk is busy')
+      }
+      engine.walletLocalDisklet = { ...disklet, getText: fail, setText: fail }
+      const error = await engine.getTransactions({ tokenId: null }).then(
+        () => undefined,
+        (error: unknown) => error
+      )
+      assert.instanceOf(error, Error)
+
+      engine.walletLocalDisklet = disklet
+      const list = await engine.getTransactions({ tokenId: null })
+      assert.deepEqual(
+        list.map(tx => tx.txid),
+        [stored.txid]
+      )
+    })
+
     it('does not expire a row the engine just saw', async function () {
       const { engine } = await makeOfflineEvmEngine()
       const old = makeAgedSend(25 * 3600)

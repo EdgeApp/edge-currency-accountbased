@@ -108,6 +108,8 @@ export class CurrencyEngine<
 
   transactionListDirty: boolean
   transactionsLoaded: boolean
+  /** The load that is reading files now, for later callers to wait on */
+  private historyLoad: Promise<void> | undefined
   /** Raised by each clear, so a load can tell its files are out of date */
   private historyClearCount = 0
   transactionList: TransactionList
@@ -371,11 +373,26 @@ export class CurrencyEngine<
 
   protected async loadTransactions(): Promise<void> {
     if (this.transactionsLoaded) {
+      await this.historyLoad
       this.log('Transactions already loaded')
       return
     }
     this.transactionsLoaded = true
+    const load = this.readTransactions()
+    this.historyLoad = load
+    try {
+      await load
+    } catch (error: unknown) {
+      // Let the next caller try again, unless a clear has replaced the history
+      if (this.historyLoad === load) this.transactionsLoaded = false
+      throw error
+    } finally {
+      if (this.historyLoad === load) this.historyLoad = undefined
+    }
+  }
 
+  /** Adds the history on disk to the lists in memory */
+  private async readTransactions(): Promise<void> {
     const disklet = this.walletLocalDisklet
     const clearCount = this.historyClearCount
 
@@ -1017,6 +1034,7 @@ export class CurrencyEngine<
     // The empty list is the current history, so the save must not load the
     // files it is about to overwrite:
     this.transactionsLoaded = true
+    this.historyLoad = undefined
     this.historyClearCount++
     this.setOtherData({})
     await this.saveWalletLoop()
