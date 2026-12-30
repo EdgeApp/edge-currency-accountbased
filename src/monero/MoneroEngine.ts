@@ -1248,13 +1248,16 @@ export class MoneroEngine extends CurrencyEngine<
 
   async resyncBlockchain(): Promise<void> {
     this.warn('init: resyncBlockchain: deleting the native wallet')
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.tools.cppBridge.deleteWallet(
-      asNativeWalletId(this.walletId),
-      this.currentWalletSettings.backend
-    )
-    await this.startEngine()
+    try {
+      await this.killEngine()
+      await this.clearBlockchainCache()
+      await this.tools.cppBridge.deleteWallet(
+        asNativeWalletId(this.walletId),
+        this.currentWalletSettings.backend
+      )
+    } finally {
+      await this.startEngine()
+    }
   }
 
   async changeUserSettings(userSettings: JsonObject): Promise<void> {

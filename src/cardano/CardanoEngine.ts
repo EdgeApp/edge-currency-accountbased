@@ -312,12 +312,6 @@ export class CardanoEngine extends CurrencyEngine<
     await super.startEngine()
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
-  }
-
   composeTransaction(
     outputAddress: string,
     outputAmount: string

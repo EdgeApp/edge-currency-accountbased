@@ -871,12 +871,6 @@ export class EthereumEngine extends CurrencyEngine<
     await super.changeUserSettings(userSettings)
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
-  }
-
   async syncNetwork(opts: EdgeEngineSyncNetworkOptions): Promise<number> {
     const { subscribeParam } = opts
 

@@ -747,9 +747,12 @@ export class ZcashEngine extends CurrencyEngine<
         // reads the cleared cache and rebuilds from the seed:
         if (this.synchronizerStarting != null) this.bumpSynchronizerGeneration()
         // Don't bother stopping and restarting the synchronizer for a resync
-        await super.killEngine()
-        await this.clearBlockchainCache()
-        await this.startEngine()
+        try {
+          await super.killEngine()
+          await this.clearBlockchainCache()
+        } finally {
+          await this.startEngine()
+        }
         synchronizer = this.synchronizer
         try {
           await synchronizer?.rescan()

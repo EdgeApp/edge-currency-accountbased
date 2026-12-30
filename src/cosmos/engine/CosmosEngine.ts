@@ -1166,12 +1166,6 @@ export class CosmosEngine extends CurrencyEngine<
     await super.killEngine()
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
-  }
-
   /**
    * Allow sending native asset to any chain
    * Allow sending ibc asset on same chain
