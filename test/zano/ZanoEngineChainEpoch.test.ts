@@ -152,7 +152,7 @@ describe('ZanoEngine chain epoch', () => {
     assert.deepEqual(await first.engine.getTransactions({ tokenId: null }), [])
     assert.deepEqual(
       JSON.parse(await disklet.getText(TRANSACTION_STORE_FILE)),
-      {}
+      { '': [] }
     )
   })
 

@@ -108,6 +108,8 @@ export class CurrencyEngine<
 
   transactionListDirty: boolean
   transactionsLoaded: boolean
+  /** Raised by each clear, so a load can tell its files are out of date */
+  private historyClearCount = 0
   transactionList: TransactionList
   txIdMap: TxidMap // Maps txid to index of tx in
   txIdList: TxidList // Map of array of txids in chronological order
@@ -375,6 +377,7 @@ export class CurrencyEngine<
     this.transactionsLoaded = true
 
     const disklet = this.walletLocalDisklet
+    const clearCount = this.historyClearCount
 
     let txIdList: TxidList | undefined
     try {
@@ -411,6 +414,9 @@ export class CurrencyEngine<
         this.log.crash(e, { currencyPluginId: this.currencyInfo.pluginId })
       }
     }
+
+    // The files no longer matter if the history was cleared during the reads
+    if (clearCount !== this.historyClearCount) return
 
     // Migrate old data from currency codes to tokenIds if needed
     const needsMigration =
@@ -1004,10 +1010,14 @@ export class CurrencyEngine<
     this.walletLocalDataDirty = true
     this.syncComplete = false
     this.syncTracker.resetSync()
-    this.transactionList = {}
-    this.txIdList = {}
-    this.txIdMap = {}
+    this.transactionList = { '': [] }
+    this.txIdList = { '': [] }
+    this.txIdMap = { '': {} }
     this.transactionListDirty = true
+    // The empty list is the current history, so the save must not load the
+    // files it is about to overwrite:
+    this.transactionsLoaded = true
+    this.historyClearCount++
     this.setOtherData({})
     await this.saveWalletLoop()
   }

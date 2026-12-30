@@ -133,6 +133,55 @@ describe('EVM pending transactions', function () {
       assert.equal(row.nativeAmount, '0')
     })
   })
+
+  describe('resyncBlockchain', function () {
+    it('clears history that was never loaded', async function () {
+      const { engine } = await makeOfflineEvmEngine()
+      await storeTransactions(engine, [makeAgedSend(3600)])
+
+      await engine.resyncBlockchain()
+      await engine.killEngine()
+      assert.deepEqual(engine.getUnconfirmedTxs(), [])
+      assert.deepEqual(await engine.getTransactions({ tokenId: null }), [])
+      const saved = await engine.walletLocalDisklet.getText(
+        TRANSACTION_STORE_FILE
+      )
+      assert.deepEqual(JSON.parse(saved), { '': [] })
+    })
+
+    it('discards a load that was still reading', async function () {
+      const { engine } = await makeOfflineEvmEngine()
+      await storeTransactions(engine, [makeAgedSend(3600)])
+      const disklet = engine.walletLocalDisklet
+      let finishRead = (): void => {}
+      const gate = new Promise<void>(resolve => {
+        finishRead = resolve
+      })
+      let startRead = (): void => {}
+      const reading = new Promise<void>(resolve => {
+        startRead = resolve
+      })
+      engine.walletLocalDisklet = {
+        ...disklet,
+        getText: async path => {
+          const text = await disklet.getText(path)
+          if (path === TRANSACTION_STORE_FILE) {
+            startRead()
+            await gate
+          }
+          return text
+        }
+      }
+
+      const load = engine.getTransactions({ tokenId: null })
+      await reading
+      await engine.resyncBlockchain()
+      await engine.killEngine()
+      finishRead()
+      assert.deepEqual(await load, [])
+      assert.deepEqual(engine.getUnconfirmedTxs(), [])
+    })
+  })
 })
 
 function makeAgedSend(secondsAgo: number): EdgeTransaction {
