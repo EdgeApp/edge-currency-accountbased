@@ -12,6 +12,7 @@ export interface AmberdataAdapterConfig {
 export class AmberdataAdapter extends NetworkAdapter<AmberdataAdapterConfig> {
   fetchInternalTxs = null
   batchMulticastRpc = null
+  fetchTxLookup = null
   broadcast = null
   connect = null
   disconnect = null

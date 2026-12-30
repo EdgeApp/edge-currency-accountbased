@@ -12,11 +12,18 @@ import { EdgeTransaction } from 'edge-core-js/types'
 import { hexToDecimal, normalizeAddress } from '../common/utils'
 import { getFeeRateUsed } from './EthereumNetwork'
 
+/** How a mined transaction ended */
+export interface EvmTxOutcome {
+  blockHeight: number
+  /** From the receipt status; undefined on a pre-Byzantium receipt */
+  succeeded: boolean | undefined
+}
+
 /**
  * Sender, nonce and gas figures for one of the wallet's own transactions,
  * as decimal strings.
  */
-export interface EvmTxDetails {
+export interface EvmTxDetails extends EvmTxOutcome {
   from: string
   to: string | null
   nonce: string
@@ -25,9 +32,6 @@ export interface EvmTxDetails {
   gasUsed: string
   /** The data fee an OP Stack rollup adds on top of gas, or '0' */
   l1Fee: string
-  blockHeight: number
-  /** From the receipt status; undefined on a pre-Byzantium receipt */
-  succeeded: boolean | undefined
 }
 
 /**
@@ -51,6 +55,14 @@ export function makeEvmTxDetails(
     gasPrice: hexToDecimal(gasPrice),
     gasUsed: hexToDecimal(receipt.gasUsed),
     l1Fee: hexToDecimal(receipt.l1Fee ?? '0x0'),
+    ...getEvmTxOutcome(receipt)
+  }
+}
+
+export function getEvmTxOutcome(
+  receipt: ReturnType<typeof asEvmReceipt>
+): EvmTxOutcome {
+  return {
     blockHeight: parseInt(receipt.blockNumber, 16),
     succeeded: receipt.status == null ? undefined : receipt.status !== '0x0'
   }
@@ -99,7 +111,7 @@ const asEvmTransaction = asObject({
   gasPrice: asOptional(asString)
 })
 
-const asEvmReceipt = asObject({
+export const asEvmReceipt = asObject({
   blockNumber: asString,
   gasUsed: asString,
   effectiveGasPrice: asOptional(asString),

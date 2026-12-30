@@ -103,6 +103,7 @@ export class EvmScanAdapter<
   protected rateLimitRetries = 3
 
   batchMulticastRpc = null
+  fetchTxLookup = null
   connect = null
   disconnect = null
   fetchTokenBalances = null

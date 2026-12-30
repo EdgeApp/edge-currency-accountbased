@@ -17,6 +17,7 @@ export interface BlockbookAdapterConfig {
 export class BlockbookAdapter extends NetworkAdapter<BlockbookAdapterConfig> {
   fetchInternalTxs = null
   batchMulticastRpc = null
+  fetchTxLookup = null
   connect = null
   disconnect = null
   fetchTokenBalances = null

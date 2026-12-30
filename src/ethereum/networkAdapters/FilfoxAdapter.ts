@@ -24,6 +24,7 @@ export interface FilfoxAdapterConfig {
 export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
   fetchInternalTxs = null
   batchMulticastRpc = null
+  fetchTxLookup = null
   broadcast = null
   connect = null
   disconnect = null

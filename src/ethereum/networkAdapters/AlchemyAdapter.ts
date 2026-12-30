@@ -84,6 +84,7 @@ export interface AlchemyAdapterConfig {
 export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
   fetchInternalTxs = null
   batchMulticastRpc = null
+  fetchTxLookup = null
   broadcast = null
   connect = null
   disconnect = null

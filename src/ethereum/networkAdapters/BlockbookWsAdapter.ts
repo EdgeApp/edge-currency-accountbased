@@ -68,6 +68,7 @@ const BACKOFF_MAX_MS = 60000
 export class BlockbookWsAdapter extends NetworkAdapter<BlockbookWsAdapterConfig> {
   fetchInternalTxs = null
   batchMulticastRpc = null
+  fetchTxLookup = null
   broadcast = null
   fetchBlockheight = null
   fetchNonce = null

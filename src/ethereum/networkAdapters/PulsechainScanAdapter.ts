@@ -22,6 +22,7 @@ export interface PulsechainScanAdapterConfig {
 export class PulsechainScanAdapter extends NetworkAdapter<PulsechainScanAdapterConfig> {
   fetchInternalTxs = null
   batchMulticastRpc = null
+  fetchTxLookup = null
   broadcast = null
   connect = null
   disconnect = null

@@ -18,6 +18,7 @@ export interface BlockchairAdapterConfig {
 export class BlockchairAdapter extends NetworkAdapter<BlockchairAdapterConfig> {
   fetchInternalTxs = null
   batchMulticastRpc = null
+  fetchTxLookup = null
   broadcast = null
   connect = null
   disconnect = null

@@ -1,23 +1,41 @@
 import { add } from 'biggystring'
+import {
+  asEither,
+  asNull,
+  asObject,
+  asOptional,
+  asString,
+  asUnknown
+} from 'cleaners'
 import { EdgeTokenId, EdgeTransaction } from 'edge-core-js/types'
 import { ethers } from 'ethers'
 import parse from 'url-parse'
 
+import { timeout } from '../../common/promiseUtils'
 import { asMaybeContractLocation } from '../../common/tokenHelpers'
 import {
   hexToDecimal,
   isHex,
   padHex,
   redactUrls,
-  removeHexPrefix
+  removeHexPrefix,
+  shuffleArray
 } from '../../common/utils'
 import ETH_BAL_CHECKER_ABI from '../abi/ETH_BAL_CHECKER_ABI.json'
 import { EthereumEngine } from '../EthereumEngine'
 import { BroadcastResults, EthereumNetworkUpdate } from '../EthereumNetwork'
 import { asEtherscanGetBlockHeight } from '../ethereumSchema'
 import { asRpcResultString, RpcResultString } from '../ethereumTypes'
+import {
+  asEvmReceipt,
+  getEvmTxOutcome,
+  makeEvmTxDetails
+} from '../evmTxDetails'
 import { resolveServerApiKey } from './apiKeyTemplate'
-import { NetworkAdapter } from './networkAdapterTypes'
+import { NetworkAdapter, TxLookup } from './networkAdapterTypes'
+
+/** How long one server gets to answer each `fetchTxLookup` request */
+const TX_LOOKUP_TIMEOUT_MS = 10000
 
 export interface RpcAdapterConfig {
   type: 'rpc'
@@ -250,6 +268,36 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
     }
   }
 
+  /**
+   * Asks each server in turn, once, until one has the transaction. Unlike
+   * `serialServers`, a server that does not know it does not end the search,
+   * and a rate limit is not retried.
+   */
+  fetchTxLookup = async (txid: string): Promise<TxLookup> => {
+    const servers = shuffleArray([...new Set(this.config.servers)])
+    let nullAnswers = 0
+    let isMined = false
+    for (const server of servers) {
+      try {
+        const lookup = await this.fetchServerTxLookup(txid, server)
+        if (lookup == null) nullAnswers++
+        else if (lookup === 'no-receipt') isMined = true
+        else return lookup
+      } catch (error: unknown) {
+        this.ethEngine.log(
+          `fetchTxLookup ${parse(server).hostname} failed: ${String(
+            redactUrls(error, this.config.servers)
+          )}`
+        )
+      }
+    }
+    const isMissing = !isMined && nullAnswers > 0
+    if (isMissing && nullAnswers >= Math.min(2, servers.length)) {
+      return { status: 'unknown' }
+    }
+    return { status: 'unavailable', isMissing }
+  }
+
   fetchTokenBalance = async (
     tokenId: EdgeTokenId
   ): Promise<EthereumNetworkUpdate> => {
@@ -430,6 +478,58 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
     return resolveServerApiKey(url, this.ethEngine)
   }
 
+  /**
+   * Returns undefined when the server does not know the transaction, and
+   * `no-receipt` when it has mined it but no longer has, or does not have
+   * yet, the receipt that says how it ended.
+   */
+  private async fetchServerTxLookup(
+    txid: string,
+    server: string
+  ): Promise<TxLookup | 'no-receipt' | undefined> {
+    const call = async (method: string): Promise<unknown> => {
+      const reply = await timeout(
+        this.fetchPostRPC(
+          method,
+          [txid],
+          this.ethEngine.networkInfo.chainParams.chainId,
+          server
+        ),
+        TX_LOOKUP_TIMEOUT_MS
+      )
+      const { error, result } = asTxLookupReply(reply)
+      if (error != null) throw new Error(`${method}: ${JSON.stringify(error)}`)
+      // A server that knows nothing says so with an explicit null:
+      if (result === undefined) throw new Error(`${method}: no result`)
+      return result
+    }
+
+    const rawReceipt = await call('eth_getTransactionReceipt')
+    if (rawReceipt === null) {
+      const rawTransaction = await call('eth_getTransactionByHash')
+      if (rawTransaction === null) return
+      const { blockNumber } = asMinedMarker(rawTransaction)
+      return blockNumber == null ? { status: 'pending' } : 'no-receipt'
+    }
+
+    const receipt = asEvmReceipt(rawReceipt)
+    const rawTransaction = await call('eth_getTransactionByHash').catch(
+      (error: unknown) => {
+        // The receipt alone still says how the transaction ended
+        this.ethEngine.log(
+          `fetchTxLookup ${parse(server).hostname} has no body: ${String(
+            redactUrls(error, this.config.servers)
+          )}`
+        )
+      }
+    )
+    return {
+      status: 'mined',
+      ...getEvmTxOutcome(receipt),
+      details: makeEvmTxDetails(rawTransaction, rawReceipt)
+    }
+  }
+
   // TODO: Clean return type
   private async fetchPostRPC(
     method: string,
@@ -463,3 +563,13 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
     return await response.json()
   }
 }
+
+/** A node leaves out the block number, or sends null, until it is mined */
+const asMinedMarker = asObject({
+  blockNumber: asOptional(asEither(asString, asNull))
+})
+
+const asTxLookupReply = asObject({
+  error: asOptional(asUnknown),
+  result: asUnknown
+})
