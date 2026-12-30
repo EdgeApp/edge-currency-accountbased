@@ -439,7 +439,9 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
       const details = txDetails.get(tx.txid.toLowerCase())
       // Not mined yet, or mined fine (asset transfers report those):
       if (details == null || details.succeeded !== false) continue
-      failed.push(makeFailedSend(tx, details))
+      failed.push(
+        makeFailedSend(tx, details, this.ethEngine.walletLocalData.publicKey)
+      )
     }
     return failed
   }

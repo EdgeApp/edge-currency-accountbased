@@ -1,4 +1,4 @@
-import { mul, sub } from 'biggystring'
+import { add, mul, sub } from 'biggystring'
 import {
   asEither,
   asMaybe,
@@ -9,7 +9,7 @@ import {
 } from 'cleaners'
 import { EdgeTransaction } from 'edge-core-js/types'
 
-import { hexToDecimal } from '../common/utils'
+import { hexToDecimal, normalizeAddress } from '../common/utils'
 import { getFeeRateUsed } from './EthereumNetwork'
 
 /**
@@ -23,6 +23,8 @@ export interface EvmTxDetails {
   gas: string
   gasPrice: string
   gasUsed: string
+  /** The data fee an OP Stack rollup adds on top of gas, or '0' */
+  l1Fee: string
   blockHeight: number
   /** From the receipt status; undefined on a pre-Byzantium receipt */
   succeeded: boolean | undefined
@@ -48,6 +50,7 @@ export function makeEvmTxDetails(
     gas: hexToDecimal(tx.gas),
     gasPrice: hexToDecimal(gasPrice),
     gasUsed: hexToDecimal(receipt.gasUsed),
+    l1Fee: hexToDecimal(receipt.l1Fee ?? '0x0'),
     blockHeight: parseInt(receipt.blockNumber, 16),
     succeeded: receipt.status == null ? undefined : receipt.status !== '0x0'
   }
@@ -55,23 +58,31 @@ export function makeEvmTxDetails(
 
 /**
  * The row for a wallet send whose receipt shows a revert: the value stayed
- * put, the fee was still paid, and the row keeps its pending metadata.
+ * put, the sender still paid the fee, and the row keeps its pending metadata.
+ * A relayed send, such as a gasless swap, costs the wallet nothing.
  */
 export function makeFailedSend(
   pending: EdgeTransaction,
-  details: EvmTxDetails
+  details: EvmTxDetails,
+  ourAddress: string
 ): EdgeTransaction {
-  const fee = mul(details.gasPrice, details.gasUsed)
+  const paidFee =
+    normalizeAddress(details.from) === normalizeAddress(ourAddress)
+  const fee = paidFee
+    ? add(mul(details.gasPrice, details.gasUsed), details.l1Fee)
+    : '0'
   const tokenTx = pending.tokenId != null
   return {
     ...pending,
     blockHeight: details.blockHeight,
     confirmations: 'failed',
-    feeRateUsed: getFeeRateUsed(details.gasPrice, details.gas, details.gasUsed),
+    feeRateUsed: paidFee
+      ? getFeeRateUsed(details.gasPrice, details.gas, details.gasUsed)
+      : undefined,
     isSend: true,
     nativeAmount: tokenTx ? '0' : sub('0', fee),
     networkFee: tokenTx ? '0' : fee,
-    parentNetworkFee: tokenTx ? fee : undefined,
+    parentNetworkFee: tokenTx && paidFee ? fee : undefined,
     otherParams: {
       ...pending.otherParams,
       gasPrice: details.gasPrice,
@@ -92,6 +103,7 @@ const asEvmReceipt = asObject({
   blockNumber: asString,
   gasUsed: asString,
   effectiveGasPrice: asOptional(asString),
+  l1Fee: asOptional(asString),
   /** `0x1` success, `0x0` reverted; absent before Byzantium */
   status: asOptional(asString)
 })

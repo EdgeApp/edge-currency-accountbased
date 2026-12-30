@@ -43,6 +43,7 @@ const spendDetails: EvmTxDetails = {
   gas: '21000',
   gasPrice: '10000000',
   gasUsed: '21000',
+  l1Fee: '0',
   blockHeight: 35308086,
   succeeded: true
 }
@@ -295,12 +296,16 @@ describe('AlchemyAdapter transfer processing', function () {
       txid: hash,
       walletId
     }
-    const failed = makeFailedSend(pending, {
-      ...spendDetails,
-      blockHeight: 53700000,
-      succeeded: false,
-      gasUsed: '23000'
-    })
+    const failed = makeFailedSend(
+      pending,
+      {
+        ...spendDetails,
+        blockHeight: 53700000,
+        succeeded: false,
+        gasUsed: '23000'
+      },
+      ourAddress
+    )
     assert.equal(failed.confirmations, 'failed')
     assert.equal(failed.blockHeight, 53700000)
     assert.equal(failed.nativeAmount, '-230000000000')
@@ -309,7 +314,8 @@ describe('AlchemyAdapter transfer processing', function () {
     assert.equal(failed.otherParams?.nonceUsed, '3')
     const failedToken = makeFailedSend(
       { ...pending, tokenId: usdcTokenId, currencyCode: 'USDC' },
-      { ...spendDetails, blockHeight: 53700001, succeeded: false }
+      { ...spendDetails, blockHeight: 53700001, succeeded: false },
+      ourAddress
     )
     assert.equal(failedToken.nativeAmount, '0')
     assert.equal(failedToken.parentNetworkFee, spendFee)
