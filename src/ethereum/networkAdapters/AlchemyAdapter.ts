@@ -13,6 +13,7 @@ import {
 import { EdgeTokenId, EdgeTransaction, JsonObject } from 'edge-core-js/types'
 import parse from 'url-parse'
 
+import { isPendingTransaction } from '../../common/CurrencyEngine'
 import { asMaybeContractLocation } from '../../common/tokenHelpers'
 import { decimalToHex, hexToDecimal } from '../../common/utils'
 import { EthereumEngine } from '../EthereumEngine'
@@ -438,7 +439,7 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
   ): Promise<EdgeTransaction[]> {
     const pending = (
       this.ethEngine.transactionList[tokenId ?? ''] ?? []
-    ).filter(tx => tx.blockHeight === 0 && tx.isSend)
+    ).filter(tx => isPendingTransaction(tx) && tx.isSend)
     if (pending.length === 0) return []
 
     const txDetails = await this.fetchTxDetails(

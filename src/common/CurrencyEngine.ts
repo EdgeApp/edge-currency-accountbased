@@ -65,6 +65,18 @@ interface TransactionList {
   [tokenId: string]: EdgeTransaction[]
 }
 
+/**
+ * Whether a transaction can still be mined. A dropped or failed one is
+ * settled, even though it may never get a block height.
+ */
+export function isPendingTransaction(tx: EdgeTransaction): boolean {
+  return (
+    tx.blockHeight === 0 &&
+    tx.confirmations !== 'dropped' &&
+    tx.confirmations !== 'failed'
+  )
+}
+
 export class CurrencyEngine<
   Tools extends EdgeCurrencyTools & {
     io: EdgeIo
@@ -631,7 +643,7 @@ export class CurrencyEngine<
     const transactions: EdgeTransaction[] = []
     for (const tokenId of Object.keys(this.transactionList)) {
       for (const tx of this.transactionList[tokenId]) {
-        if (tx.blockHeight === 0) {
+        if (isPendingTransaction(tx)) {
           transactions.push(tx)
         }
       }
