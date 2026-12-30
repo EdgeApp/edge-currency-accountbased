@@ -3,13 +3,15 @@ import { EdgeTransaction } from 'edge-core-js'
 import { describe, it } from 'mocha'
 
 import {
+  EvmTxDetails,
+  makeFailedSend
+} from '../../../src/ethereum/evmTxDetails'
+import {
   builtinTokens,
   currencyInfo
 } from '../../../src/ethereum/info/robinhoodInfo'
 import {
   AlchemyAssetTransfer,
-  AlchemyTxDetails,
-  makeFailedSend,
   processAlchemyTransfers,
   scaleInterfaceTransfers
 } from '../../../src/ethereum/networkAdapters/AlchemyAdapter'
@@ -34,7 +36,7 @@ const usdcContext: TransactionProcessingContext = {
 }
 
 // 21000 gas at 0.01 gwei:
-const spendDetails: AlchemyTxDetails = {
+const spendDetails: EvmTxDetails = {
   from: ourAddress.toLowerCase(),
   to: otherAddress,
   nonce: '2',
