@@ -567,7 +567,7 @@ export class CurrencyEngine<
     }
   }
 
-  protected findTransaction(tokenId: EdgeTokenId, txid: string): number {
+  findTransaction(tokenId: EdgeTokenId, txid: string): number {
     const safeTokenId = tokenId ?? ''
     if (this.txIdMap[safeTokenId] != null) {
       const index = this.txIdMap[safeTokenId][txid]
@@ -755,7 +755,10 @@ export class CurrencyEngine<
       const otherParams = asMaybeOtherParamsLastSeenTime(tx.otherParams)
       if (otherParams != null) {
         const lastSeen = otherParams.lastSeenTime
-        if (Date.now() / 1000 - lastSeen > DROPPED_TX_TIME_GAP) {
+        if (
+          Date.now() / 1000 - lastSeen > DROPPED_TX_TIME_GAP &&
+          this.canTimeOut(tx)
+        ) {
           tx.confirmations = 'dropped'
           tx.nativeAmount = '0'
           return true
@@ -764,6 +767,14 @@ export class CurrencyEngine<
     }
 
     return false
+  }
+
+  /**
+   * Whether a pending transaction nobody has seen for a day may be dropped.
+   * An engine that can look transactions up overrides this to do so first.
+   */
+  protected canTimeOut(tx: EdgeTransaction): boolean {
+    return true
   }
 
   updateBlockHeight(blockHeight: number): void {

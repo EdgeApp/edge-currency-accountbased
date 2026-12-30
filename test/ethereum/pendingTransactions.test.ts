@@ -92,7 +92,14 @@ describe('EVM pending transactions', function () {
 
   describe('loading stored history', function () {
     it('keeps the age of a stored pending transaction', async function () {
-      const { engine } = await makeOfflineEvmEngine()
+      const { engine } = await makeOfflineEvmEngine({
+        // One null is not enough to call a transaction lost
+        rpc: (method, params, server) =>
+          server.includes('one')
+            ? { result: null }
+            : { error: { code: -32000, message: 'broken' } }
+      })
+      engine.engineOn = true
       const old = makeAgedSend(25 * 3600)
       await storeTransactions(engine, [old])
       // A row that is already in memory takes the merging path:
@@ -100,8 +107,17 @@ describe('EVM pending transactions', function () {
       engine.addTransaction(null, fresh)
 
       await engine.getTransactions({ tokenId: null })
+      const [row] = rowsOf(engine, old.txid)
+      assert.equal(row.confirmations, 'unconfirmed')
+      assert.equal(row.otherParams?.lastSeenTime, old.otherParams?.lastSeenTime)
+
+      for (let i = 0; i < 3; ++i) await engine.ethNetwork.checkPendingTxs()
+      engine.updateBlockHeight(20000000)
       assert.equal(rowsOf(engine, old.txid)[0].confirmations, 'dropped')
-      assert.deepEqual(engine.getUnconfirmedTxs(), [fresh])
+      assert.deepEqual(
+        engine.getUnconfirmedTxs().map(tx => tx.txid),
+        [fresh.txid]
+      )
     })
 
     it('makes a second caller wait for the first load', async function () {

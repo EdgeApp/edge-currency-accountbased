@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- fixed: (EVM) Failed, dropped or replaced transactions no longer block new sends
+- fixed: (EVM) Reverted transactions show as failed with only the network fee they cost
+- fixed: Resyncing a wallet no longer restores the transaction history it cleared
+
 ## 4.111.1 (2026-12-26)
 
 - added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release. The published library behaves the same.

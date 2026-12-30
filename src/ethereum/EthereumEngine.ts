@@ -752,11 +752,16 @@ export class EthereumEngine extends CurrencyEngine<
     return out
   }
 
+  protected canTimeOut(tx: EdgeTransaction): boolean {
+    return this.ethNetwork.hasPolledPendingTx(tx.txid)
+  }
+
   // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
   async clearBlockchainCache() {
     await super.clearBlockchainCache()
     this.otherData.nextNonce = '0'
     this.otherData.unconfirmedNextNonce = '0'
+    this.ethNetwork.resetNextNonce()
   }
 
   // ****************************************************************************

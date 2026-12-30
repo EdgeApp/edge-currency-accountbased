@@ -1,4 +1,4 @@
-import { add, div } from 'biggystring'
+import { add, div, lte, max } from 'biggystring'
 import {
   asArray,
   asMaybe,
@@ -17,10 +17,12 @@ import {
   formatAggregateError,
   promiseAny
 } from '../common/promiseUtils'
+import { asMaybeOtherParamsLastSeenTime } from '../common/types'
 import { cleanTxLogs, normalizeAddress } from '../common/utils'
 import { WEI_MULTIPLIER } from './ethereumConsts'
 import { EthereumEngine } from './EthereumEngine'
 import { DecoyAddressConfig, EthereumNetworkInfo } from './ethereumTypes'
+import { EvmTxDetails, makeFailedSend } from './evmTxDetails'
 import { AlchemyAdapter } from './networkAdapters/AlchemyAdapter'
 import { AmberdataAdapter } from './networkAdapters/AmberdataAdapter'
 import { BlockbookAdapter } from './networkAdapters/BlockbookAdapter'
@@ -37,7 +39,8 @@ import {
   GetTxsParams,
   NetworkAdapter,
   NetworkAdapterConfig,
-  NetworkAdapterUpdateMethod
+  NetworkAdapterUpdateMethod,
+  TxLookup
 } from './networkAdapters/networkAdapterTypes'
 import { PulsechainScanAdapter } from './networkAdapters/PulsechainScanAdapter'
 import { RpcAdapter } from './networkAdapters/RpcAdapter'
@@ -45,6 +48,26 @@ import { RpcAdapter } from './networkAdapters/RpcAdapter'
 const BLOCKHEIGHT_POLL_MILLISECONDS = getRandomDelayMs(20000)
 const NEEDS_LOOP_INTERVAL = 1000
 const NONCE_POLL_MILLISECONDS = getRandomDelayMs(20000)
+const PENDING_TX_POLL_MILLISECONDS = getRandomDelayMs(20000)
+
+/** How many polls have to come up empty to drop a transaction */
+const POLLS_TO_DROP = 3
+/**
+ * About an hour of polls that do not settle a transaction, because no server
+ * answers or none has its receipt. The 24 hour timeout applies again after
+ * that, so a chain whose servers are gone cannot block forever.
+ */
+const UNSETTLED_POLLS_TO_DROP = 180
+const TXID_REGEX = /^0x[0-9a-f]{64}$/i
+/** A new transaction can take this long to reach every server */
+const MIN_DROP_AGE_SEC = 10 * 60
+/** How stale `lastSeenTime` gets before a live transaction refreshes it */
+const LAST_SEEN_REFRESH_SEC = 60 * 60
+/**
+ * How long a mined transaction outranks a lower nonce from the nonce poll. A
+ * server that lags catches up sooner, and a reorg can need the nonce again.
+ */
+const MIN_NONCE_MILLISECONDS = 10 * 60 * 1000
 
 const ADDRESS_QUERY_LOOKBACK_SEC = 2 * 60 // ~ 2 minutes
 
@@ -64,6 +87,15 @@ interface EthereumNeeds {
     // subscribeAddressSync handler.
     needsTxids: string[]
   }
+}
+
+/** How the polls for one pending transaction have gone this session */
+interface PendingTxPolls {
+  /** How many polls found a server that does not know it, and none that does */
+  missing: number
+  total: number
+  /** How many of the latest polls in a row found no server that knows it */
+  unknown: number
 }
 
 type NotNull<T> = { [P in keyof T]: Exclude<T[P], null> }
@@ -180,6 +212,13 @@ export class EthereumNetwork {
   walletId: string
   needsLoopTask: PeriodicTask
   networkAdapters: NetworkAdapter[]
+
+  /** By txid, for the transactions that polls look up */
+  private readonly pendingTxPolls = new Map<string, PendingTxPolls>()
+
+  /** One past the highest nonce that lookups have just seen the wallet use */
+  private minNextNonce = '0'
+  private minNextNonceExpires = 0
 
   // Add properties to manage websocket connections and retries
   private readonly adapterConnections: Map<
@@ -342,6 +381,204 @@ export class EthereumNetwork {
     }
   )
 
+  acquirePendingTxs = makeThrottledFunction(
+    PENDING_TX_POLL_MILLISECONDS,
+    async (): Promise<void> => await this.checkPendingTxs()
+  )
+
+  /**
+   * Settles pending transactions that history sync may never report: ones
+   * that reverted, which token history leaves out, and ones the network lost.
+   */
+  async checkPendingTxs(): Promise<void> {
+    if (!this.ethEngine.engineOn) return
+    const [adapter] = this.qualifyNetworkAdapters('fetchTxLookup')
+    const txids = new Set(
+      this.getTxsToCheck()
+        .map(tx => tx.txid)
+        .filter(txid => TXID_REGEX.test(txid))
+    )
+    for (const txid of this.pendingTxPolls.keys()) {
+      if (!txids.has(txid)) this.pendingTxPolls.delete(txid)
+    }
+
+    const lookups = new Map<string, TxLookup>()
+    if (adapter != null) {
+      await Promise.all(
+        [...txids].map(async txid => {
+          lookups.set(txid, await adapter.fetchTxLookup(txid))
+        })
+      )
+    }
+    // The wallet may have logged out in the meantime
+    if (!this.ethEngine.engineOn) return
+
+    for (const [txid, lookup] of lookups) {
+      const { missing, total, unknown } = this.getPendingTxPolls(txid)
+      const isMissing =
+        lookup.status === 'unavailable'
+          ? lookup.isMissing
+          : lookup.status === 'unknown'
+      this.pendingTxPolls.set(txid, {
+        missing: isMissing ? missing + 1 : missing,
+        total: total + 1,
+        unknown: lookup.status === 'unknown' ? unknown + 1 : 0
+      })
+      if (lookup.status === 'mined' && lookup.details != null) {
+        this.raiseNextNonce(lookup.details)
+      }
+    }
+    // Other updates can settle a row during the lookups, so read them only now
+    for (const row of this.getTxsToCheck()) {
+      const lookup = lookups.get(row.txid)
+      const settled =
+        (lookup == null ? undefined : this.settlePendingTx(row, lookup)) ??
+        this.timeOutPendingTx(row)
+      if (settled != null) {
+        this.ethEngine.replaceTransaction(row.tokenId, settled)
+      }
+    }
+    this.ethEngine.sendTransactionEvents()
+  }
+
+  /**
+   * Whether enough polls have looked for a transaction to let the 24 hour
+   * timeout drop it. A wallet that was closed for a day has to ask what became
+   * of its pending transactions first.
+   */
+  hasPolledPendingTx(txid: string): boolean {
+    const { missing, total } = this.getPendingTxPolls(txid)
+    return (
+      !TXID_REGEX.test(txid) ||
+      this.qualifyNetworkAdapters('fetchTxLookup').length === 0 ||
+      missing >= POLLS_TO_DROP ||
+      total >= UNSETTLED_POLLS_TO_DROP
+    )
+  }
+
+  /** Forgets the nonces seen so far, for a resync to start from the chain's */
+  resetNextNonce(): void {
+    this.minNextNonce = '0'
+  }
+
+  /**
+   * The pending transactions, and the ones they replaced. Accelerating drops
+   * the original at once, yet it can still be the one that gets mined.
+   */
+  private getTxsToCheck(): EdgeTransaction[] {
+    const out = new Set(this.ethEngine.getUnconfirmedTxs())
+    // The loop also visits what it adds, so it follows repeated replacements
+    for (const { otherParams, tokenId } of out) {
+      const replacedTxid = asMaybe(asReplacement)(otherParams)?.replacedTxid
+      if (replacedTxid == null) continue
+      const index = this.ethEngine.findTransaction(
+        tokenId,
+        normalizeAddress(replacedTxid)
+      )
+      const replaced = this.ethEngine.transactionList[tokenId ?? '']?.[index]
+      if (replaced?.confirmations === 'dropped') out.add(replaced)
+    }
+    return [...out]
+  }
+
+  private getPendingTxPolls(txid: string): PendingTxPolls {
+    return this.pendingTxPolls.get(txid) ?? { missing: 0, total: 0, unknown: 0 }
+  }
+
+  /**
+   * Applies the 24 hour timeout. Block height updates do so too, but those
+   * skip disabled tokens and stop when no server answers.
+   */
+  private timeOutPendingTx(row: EdgeTransaction): EdgeTransaction | undefined {
+    const timedOut = { ...row }
+    if (this.ethEngine.updateConfirmations(timedOut)) return timedOut
+  }
+
+  /** Returns the new version of a row, or undefined to keep it */
+  private settlePendingTx(
+    row: EdgeTransaction,
+    lookup: TxLookup
+  ): EdgeTransaction | undefined {
+    const now = Date.now() / 1000
+
+    // A replaced original only changes if it was mined and reverted. History
+    // sync brings it back if it succeeded.
+    if (
+      row.confirmations === 'dropped' &&
+      (lookup.status !== 'mined' || lookup.succeeded !== false)
+    ) {
+      return
+    }
+
+    if (lookup.status === 'pending') {
+      // Keep the 24 hour timeout from dropping a transaction that is still
+      // waiting to be mined
+      const lastSeenTime = asMaybeOtherParamsLastSeenTime(
+        row.otherParams
+      )?.lastSeenTime
+      if (lastSeenTime == null || now - lastSeenTime < LAST_SEEN_REFRESH_SEC) {
+        return
+      }
+      return {
+        ...row,
+        otherParams: { ...row.otherParams, lastSeenTime: Math.round(now) }
+      }
+    }
+
+    if (lookup.status === 'unknown') {
+      if (this.getPendingTxPolls(row.txid).unknown < POLLS_TO_DROP) return
+      if (now - row.date < MIN_DROP_AGE_SEC) return
+      return { ...row, confirmations: 'dropped', nativeAmount: '0' }
+    }
+
+    if (lookup.status !== 'mined') return
+    const { blockHeight, details, succeeded } = lookup
+    // Without the body there is no telling who paid the fee, or which nonce
+    // the next send has to follow, so wait
+    if (row.isSend && details == null) return
+    if (succeeded === false) {
+      if (!row.isSend || details == null) {
+        return {
+          ...row,
+          blockHeight,
+          confirmations: 'failed',
+          nativeAmount: '0'
+        }
+      }
+      return makeFailedSend(
+        row,
+        details,
+        this.ethEngine.walletLocalData.publicKey
+      )
+    }
+
+    // History sync fills in the final amounts
+    const confirmed: EdgeTransaction = {
+      ...row,
+      blockHeight,
+      confirmations: 'unconfirmed'
+    }
+    this.ethEngine.updateConfirmations(confirmed)
+    return confirmed
+  }
+
+  /**
+   * Keeps the next send from reusing the nonce of a transaction that was just
+   * mined, before the nonce poll catches up.
+   */
+  private raiseNextNonce(details: EvmTxDetails): void {
+    const { otherData, walletLocalData } = this.ethEngine
+    const isOurs =
+      normalizeAddress(details.from) ===
+      normalizeAddress(walletLocalData.publicKey)
+    if (!isOurs) return
+    this.minNextNonce = max(this.minNextNonce, add(details.nonce, '1'))
+    this.minNextNonceExpires = Date.now() + MIN_NONCE_MILLISECONDS
+    if (lte(this.minNextNonce, otherData.nextNonce)) return
+    otherData.nextNonce = this.minNextNonce
+    this.ethEngine.walletLocalDataDirty = true
+  }
+
   acquireTokenBalance = async (tokenId: EdgeTokenId): Promise<void> => {
     const update = await this.check('fetchTokenBalance', tokenId)
     return this.processEthereumNetworkUpdate(update)
@@ -457,6 +694,14 @@ export class EthereumNetwork {
       console.error(error)
       this.ethEngine.error('needsLoop acquireNonce', error)
     })
+
+    this.acquirePendingTxs().catch((error: unknown) => {
+      console.error(error)
+      this.ethEngine.error(
+        'needsLoop acquirePendingTxs',
+        error instanceof Error ? error : new Error(String(error))
+      )
+    })
   }
 
   /**
@@ -552,7 +797,12 @@ export class EthereumNetwork {
           ethereumNetworkUpdate.server ?? 'no server'
         } won`
       )
-      this.ethEngine.otherData.nextNonce = ethereumNetworkUpdate.newNonce
+      if (now >= this.minNextNonceExpires) this.resetNextNonce()
+      // A server that lags behind can still answer with a nonce already used
+      this.ethEngine.otherData.nextNonce = max(
+        ethereumNetworkUpdate.newNonce,
+        this.minNextNonce
+      )
       this.ethEngine.walletLocalDataDirty = true
     }
 
@@ -890,6 +1140,8 @@ const asBlockResponse = asObject({
     })
   })
 })
+
+const asReplacement = asObject({ replacedTxid: asString })
 
 const asNonceResponses = asObject({
   result: asArray(
