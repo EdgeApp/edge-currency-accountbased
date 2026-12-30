@@ -2,6 +2,11 @@ import { assert } from 'chai'
 import { asMaybePendingFundsError, EdgeTransaction } from 'edge-core-js/types'
 import { describe, it } from 'mocha'
 
+import {
+  TRANSACTION_STORE_FILE,
+  TXID_LIST_FILE,
+  TXID_MAP_FILE
+} from '../../src/common/types'
 import { EthereumEngine } from '../../src/ethereum/EthereumEngine'
 import {
   makeOfflineEvmEngine,
@@ -84,7 +89,76 @@ describe('EVM pending transactions', function () {
       assert.equal(row.nativeAmount, original.nativeAmount)
     })
   })
+
+  describe('loading stored history', function () {
+    it('keeps the age of a stored pending transaction', async function () {
+      const { engine } = await makeOfflineEvmEngine()
+      const old = makeAgedSend(25 * 3600)
+      await storeTransactions(engine, [old])
+      // A row that is already in memory takes the merging path:
+      const fresh = makePendingSend({ txid: `0x${'33'.repeat(32)}` })
+      engine.addTransaction(null, fresh)
+
+      await engine.getTransactions({ tokenId: null })
+      assert.equal(rowsOf(engine, old.txid)[0].confirmations, 'dropped')
+      assert.deepEqual(engine.getUnconfirmedTxs(), [fresh])
+    })
+
+    it('does not expire a row the engine just saw', async function () {
+      const { engine } = await makeOfflineEvmEngine()
+      const old = makeAgedSend(25 * 3600)
+      await storeTransactions(engine, [old])
+      engine.addTransaction(null, makePendingSend({ txid: old.txid }))
+
+      await engine.getTransactions({ tokenId: null })
+      assert.equal(rowsOf(engine, old.txid)[0].confirmations, 'unconfirmed')
+    })
+
+    it('does not revive a row that settled before the load', async function () {
+      const { engine } = await makeOfflineEvmEngine()
+      const stored = makeAgedSend(60)
+      await storeTransactions(engine, [stored])
+      engine.addTransaction(
+        null,
+        makePendingSend({
+          confirmations: 'dropped',
+          nativeAmount: '0',
+          txid: stored.txid
+        })
+      )
+
+      await engine.getTransactions({ tokenId: null })
+      const [row] = rowsOf(engine, stored.txid)
+      assert.equal(row.confirmations, 'dropped')
+      assert.equal(row.nativeAmount, '0')
+    })
+  })
 })
+
+function makeAgedSend(secondsAgo: number): EdgeTransaction {
+  const seen = Math.round(Date.now() / 1000) - secondsAgo
+  const tx = makePendingSend({ date: seen })
+  return { ...tx, otherParams: { ...tx.otherParams, lastSeenTime: seen } }
+}
+
+/** Writes native-asset history to disk, as an earlier session left it */
+async function storeTransactions(
+  engine: EthereumEngine,
+  transactions: EdgeTransaction[]
+): Promise<void> {
+  const txids = transactions.map(tx => tx.txid)
+  const files: Array<[string, unknown]> = [
+    [TRANSACTION_STORE_FILE, { '': transactions }],
+    [TXID_LIST_FILE, { '': txids }],
+    [
+      TXID_MAP_FILE,
+      { '': Object.fromEntries(txids.map((txid, index) => [txid, index])) }
+    ]
+  ]
+  for (const [path, contents] of files) {
+    await engine.walletLocalDisklet.setText(path, JSON.stringify(contents))
+  }
+}
 
 function makeReplacement(original: EdgeTransaction): EdgeTransaction {
   return makePendingSend({

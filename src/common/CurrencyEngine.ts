@@ -467,7 +467,25 @@ export class CurrencyEngine<
       // Manually add transactions via addTransaction()
       for (const tokenId of Object.keys(transactionList)) {
         for (const edgeTransaction of transactionList[tokenId]) {
-          this.addTransaction(tokenId, edgeTransaction)
+          const { txid } = edgeTransaction
+          // The clock for dropping a transaction started when it was last
+          // seen, not when it is loaded, and the copy in memory is newer:
+          const loaded =
+            this.transactionList[tokenId]?.[
+              this.findTransaction(tokenId, normalizeAddress(txid))
+            ]
+          if (
+            edgeTransaction.blockHeight === 0 &&
+            loaded?.blockHeight === 0 &&
+            !isPendingTransaction(loaded)
+          ) {
+            continue
+          }
+          this.addTransaction(
+            tokenId,
+            edgeTransaction,
+            maxLastSeenTime(edgeTransaction, loaded)
+          )
         }
       }
     }
@@ -1231,4 +1249,14 @@ export class CurrencyEngine<
   ): Promise<EdgeTransaction> {
     throw new Error('not implemented')
   }
+}
+
+/** The latest `lastSeenTime` any of these copies of a transaction carries */
+function maxLastSeenTime(
+  ...copies: Array<EdgeTransaction | undefined>
+): number | undefined {
+  const times = copies
+    .map(tx => asMaybeOtherParamsLastSeenTime(tx?.otherParams)?.lastSeenTime)
+    .filter((time): time is number => time != null)
+  return times.length === 0 ? undefined : Math.max(...times)
 }
