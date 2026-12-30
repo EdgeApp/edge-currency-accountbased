@@ -134,12 +134,6 @@ export class FilecoinEngine extends CurrencyEngine<
     await super.clearBlockchainCache()
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
-  }
-
   async getFreshAddress(): Promise<EdgeFreshAddress> {
     const { address: publicAddress } = this.walletInfo.keys
     return {

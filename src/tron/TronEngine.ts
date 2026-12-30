@@ -1522,12 +1522,6 @@ export class TronEngine extends CurrencyEngine<
     return { ...this.stakingStatus }
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
-  }
-
   async getMaxSpendable(spendInfo: EdgeSpendInfo): Promise<string> {
     const { memos = [], tokenId } = spendInfo
     const balance = this.getBalance({

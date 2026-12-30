@@ -274,12 +274,6 @@ export class TonEngine extends CurrencyEngine<
     await super.startEngine()
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
-  }
-
   async getMaxSpendable(spendInfo: EdgeSpendInfo): Promise<string> {
     // TON allows sending the entire balance but we need to be able to craft the entire transaction here instead of just an amount
     const spendInfoCopy = { ...spendInfo }

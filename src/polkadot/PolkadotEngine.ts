@@ -617,12 +617,6 @@ export class PolkadotEngine extends CurrencyEngine<
     await this.tools.disconnectApi(this.walletId)
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
-  }
-
   async getMaxSpendable(spendInfo: EdgeSpendInfo): Promise<string> {
     if (
       spendInfo.spendTargets.length === 0 ||

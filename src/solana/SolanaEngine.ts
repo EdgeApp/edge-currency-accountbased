@@ -834,12 +834,6 @@ export class SolanaEngine extends CurrencyEngine<
     await super.killEngine()
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
-  }
-
   async getMaxSpendable(spendInfo: EdgeSpendInfo): Promise<string> {
     // todo: Stop using deprecated currencyCode
     const { tokenId } = spendInfo

@@ -268,12 +268,6 @@ export class TezosEngine extends CurrencyEngine<
     await super.startEngine()
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
-  }
-
   async makeSpend(edgeSpendInfoIn: EdgeSpendInfo): Promise<EdgeTransaction> {
     return await makeSpendMutex(
       async () => await this.makeSpendInner(edgeSpendInfoIn)

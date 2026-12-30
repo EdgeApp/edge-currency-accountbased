@@ -853,10 +853,13 @@ export class ZanoEngine extends CurrencyEngine<
     this.storeGeneration += 1
     this.nativeId.stop()
     this.unlockedBalanceMap.clear()
-    await this.killEngine()
-    this.syncTracker.resetSync()
-    await this.clearBlockchainCache()
-    await this.startEngine()
+    try {
+      await this.killEngine()
+      this.syncTracker.resetSync()
+      await this.clearBlockchainCache()
+    } finally {
+      await this.startEngine()
+    }
   }
 
   async killEngine(): Promise<void> {
