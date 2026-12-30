@@ -174,6 +174,48 @@ describe('EVM pending transactions', function () {
     })
   })
 
+  describe('saving history', function () {
+    it('saves again after a change made during the writes', async function () {
+      const { engine } = await makeOfflineEvmEngine()
+      const tx = makePendingSend()
+      engine.addTransaction(null, tx)
+      await engine.getTransactions({ tokenId: null })
+      const disklet = engine.walletLocalDisklet
+      engine.walletLocalDisklet = {
+        ...disklet,
+        setText: async (path, text) => {
+          await disklet.setText(path, text)
+          if (path !== TRANSACTION_STORE_FILE) return
+          engine.walletLocalDisklet = disklet
+          engine.replaceTransaction(null, { ...tx, confirmations: 'dropped' })
+        }
+      }
+
+      for (let i = 0; i < 2; ++i) await saveWallet(engine)
+      const saved = await disklet.getText(TRANSACTION_STORE_FILE)
+      assert.equal(JSON.parse(saved)[''][0].confirmations, 'dropped')
+    })
+  })
+
+  it('saves history again after a write that failed', async function () {
+    const { engine } = await makeOfflineEvmEngine()
+    engine.addTransaction(null, makePendingSend())
+    await engine.getTransactions({ tokenId: null })
+    const disklet = engine.walletLocalDisklet
+    engine.walletLocalDisklet = {
+      ...disklet,
+      setText: async () => {
+        throw new Error('Disk is full')
+      }
+    }
+    await saveWallet(engine)
+
+    engine.walletLocalDisklet = disklet
+    await saveWallet(engine)
+    const saved = await disklet.getText(TRANSACTION_STORE_FILE)
+    assert.equal(JSON.parse(saved)[''].length, 1)
+  })
+
   describe('resyncBlockchain', function () {
     it('clears history that was never loaded', async function () {
       const { engine } = await makeOfflineEvmEngine()
@@ -223,6 +265,12 @@ describe('EVM pending transactions', function () {
     })
   })
 })
+
+/** Runs one pass of the engine's save loop, which is protected */
+async function saveWallet(engine: EthereumEngine): Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/dot-notation
+  await engine['saveWalletLoop']()
+}
 
 function makeAgedSend(secondsAgo: number): EdgeTransaction {
   const seen = Math.round(Date.now() / 1000) - secondsAgo

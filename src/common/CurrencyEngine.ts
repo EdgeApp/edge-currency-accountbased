@@ -821,26 +821,30 @@ export class CurrencyEngine<
     if (this.transactionListDirty) {
       await this.loadTransactions()
       this.log('transactionListDirty. Saving...')
+      // A change made during the writes, or a failed write, saves it again
+      this.transactionListDirty = false
       let jsonString = JSON.stringify(this.transactionList)
       promises.push(
         disklet.setText(TRANSACTION_STORE_FILE, jsonString).catch(e => {
+          this.transactionListDirty = true
           this.error('Error saving transactionList ', e)
         })
       )
       jsonString = JSON.stringify(this.txIdList)
       promises.push(
         disklet.setText(TXID_LIST_FILE, jsonString).catch(e => {
+          this.transactionListDirty = true
           this.error('Error saving txIdList ', e)
         })
       )
       jsonString = JSON.stringify(this.txIdMap)
       promises.push(
         disklet.setText(TXID_MAP_FILE, jsonString).catch(e => {
+          this.transactionListDirty = true
           this.error('Error saving txIdMap ', e)
         })
       )
       await Promise.all(promises)
-      this.transactionListDirty = false
     }
     if (this.walletLocalDataDirty) {
       this.log('walletLocalDataDirty. Saving...')
