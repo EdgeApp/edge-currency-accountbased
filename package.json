@@ -44,6 +44,7 @@
     "/rn.js"
   ],
   "scripts": {
+    "bundletest": "mocha --config .bundletest.mocharc.json",
     "clean": "rimraf dist lib android/src/main/assets/edge-currency-accountbased",
     "cli": "node -r sucrase/register cli/cli.ts",
     "fix": "eslint . --fix",
@@ -59,7 +60,7 @@
     "nettest": "nyc mocha --config .nettest.mocharc.json",
     "types": "tsc",
     "webpack": "webpack && cp -r android/src/main/assets/edge-currency-accountbased dist",
-    "verify": "npm-run-all prepare lint types test"
+    "verify": "npm-run-all prepare lint types test bundletest"
   },
   "lint-staged": {
     "*.{js,ts,json}": "eslint"
