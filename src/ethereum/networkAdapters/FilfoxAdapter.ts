@@ -415,6 +415,10 @@ export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
       addressString
     ).toString()
 
+    // A reverted message moves no value, though its sender still pays the fee
+    const isFailed = messageDetails.receipt.exitCode !== 0
+    const value = isFailed ? '0' : messageDetails.value
+
     // Handle native amount:
     let nativeAmount: string
     if (messageDetails.from === ownFilecoinFormattedAddress) {
@@ -422,16 +426,17 @@ export class FilfoxAdapter extends NetworkAdapter<FilfoxAdapterConfig> {
       nativeAmount = `-${networkFee}`
       if (messageDetails.to !== ownFilecoinFormattedAddress) {
         // For spends not to self, subtract tx value
-        nativeAmount = sub(nativeAmount, messageDetails.value)
+        nativeAmount = sub(nativeAmount, value)
       }
     } else {
       // For receives nativeAMount is always positively the value
-      nativeAmount = messageDetails.value
+      nativeAmount = value
       ourReceiveAddresses.push(addressString)
     }
 
     const edgeTransaction: EdgeTransaction = {
       blockHeight: messageDetails.height,
+      confirmations: isFailed ? 'failed' : undefined,
       currencyCode: this.ethEngine.currencyInfo.currencyCode,
       date: messageDetails.timestamp,
       isSend: nativeAmount.startsWith('-'),
