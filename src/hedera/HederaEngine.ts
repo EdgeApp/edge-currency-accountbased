@@ -294,12 +294,6 @@ export class HederaEngine extends CurrencyEngine<
     await super.startEngine()
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
-  }
-
   async makeSpend(edgeSpendInfoIn: EdgeSpendInfo): Promise<EdgeTransaction> {
     const { edgeSpendInfo, currencyCode } = this.makeSpendCheck(edgeSpendInfoIn)
     const { memos = [], tokenId } = edgeSpendInfo

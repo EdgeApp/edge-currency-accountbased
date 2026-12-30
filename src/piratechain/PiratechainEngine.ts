@@ -341,9 +341,12 @@ export class PiratechainEngine extends CurrencyEngine<
 
   async resyncBlockchain(): Promise<void> {
     // Don't bother stopping and restarting the synchronizer for a resync
-    await super.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
+    try {
+      await super.killEngine()
+      await this.clearBlockchainCache()
+    } finally {
+      await this.startEngine()
+    }
     this.synchronizerPromise
       .then(async synchronizer => {
         await synchronizer.rescan(this.birthdayHeight)

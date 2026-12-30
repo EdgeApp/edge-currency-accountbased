@@ -516,12 +516,6 @@ export class StellarEngine extends CurrencyEngine<
     await super.startEngine()
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
-  }
-
   async makeSpend(edgeSpendInfoIn: EdgeSpendInfo): Promise<EdgeTransaction> {
     const { edgeSpendInfo, currencyCode, nativeBalance, denom } =
       this.makeSpendCheck(edgeSpendInfoIn)

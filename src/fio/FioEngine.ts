@@ -1322,12 +1322,6 @@ export class FioEngine extends CurrencyEngine<
     await super.startEngine()
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
-  }
-
   async getMaxSpendable(spendInfo: EdgeSpendInfo): Promise<string> {
     const { tokenId } = spendInfo
     const balance = this.getBalance({

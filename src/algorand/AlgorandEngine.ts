@@ -463,12 +463,6 @@ export class AlgorandEngine extends CurrencyEngine<
     await super.startEngine()
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
-  }
-
   calcFee(rawTx: Transaction): string {
     const sizeBytes = rawTx.estimateSize()
     const fee = Math.max(

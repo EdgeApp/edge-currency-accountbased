@@ -792,12 +792,6 @@ export class XrpEngine extends CurrencyEngine<
     await this.tools.disconnectApi(this.walletId)
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
-  }
-
   async getMaxSpendable(spendInfo: EdgeSpendInfo): Promise<string> {
     const { tokenId } = spendInfo
     let spendableBalance = this.getBalance({

@@ -1469,8 +1469,15 @@ export class CurrencyEngine<
   // Virtual functions to be override by extension:
   //
 
+  /** Forgets everything stored, and reads the chain again. */
   async resyncBlockchain(): Promise<void> {
-    throw new Error('not implemented')
+    try {
+      await this.killEngine()
+      await this.clearBlockchainCache()
+    } finally {
+      // Whatever failed, a wallet that was running keeps running:
+      await this.startEngine()
+    }
   }
 
   async makeSpend(
