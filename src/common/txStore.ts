@@ -22,7 +22,6 @@ import {
   EdgeTxDatabase,
   EdgeTxTokenData,
   fromEdgeTx,
-  JsonObject,
   toEdgeTx
 } from 'edge-core-js/types'
 
@@ -56,51 +55,6 @@ export const txStoreTables: EdgeTableSpec = {
   }
 }
 
-/** The part of one asset's `EdgeTransaction` that `EdgeTx` has no room for. */
-export interface TxAssetDetail {
-  /**
-   * Resolving a `tokenId` needs the wallet's token map, and a token the user
-   * has since removed is no longer in it -- so this is recorded rather than
-   * looked up again.
-   */
-  currencyCode: string
-
-  /**
-   * 'dropped' and 'failed' are verdicts, not heights: nothing in the stored
-   * transaction implies either one, so losing this would resurrect a dropped
-   * transaction as merely unconfirmed on every restart.
-   */
-  confirmations?: EdgeConfirmationState
-
-  otherParams?: JsonObject
-
-  /**
-   * `EdgeTx` keeps one copy of these for the whole transaction, but the two
-   * sides of a token transfer can differ: receiving a token in a transaction
-   * this wallet paid the fee for is a send on one asset and a receive on the
-   * other. `isSend` is always written, so a row without it was not written
-   * by this engine and leaves all four to the shared copy.
-   */
-  isSend?: boolean
-  memos?: EdgeMemo[]
-  ourReceiveAddresses?: string[]
-  signedTx?: string
-}
-
-/**
- * One row per transaction, holding every asset's residue.
- *
- * Keyed by txid alone, because `putRows` replaces a row rather than merging
- * it: a per-asset key would mean the token write erasing what the chain write
- * put there. The engine has the whole transaction in memory, so it writes the
- * whole row.
- */
-export interface TxDetail {
-  txid: string
-  /** Keyed the way this engine has always spelled a `tokenId` in JSON. */
-  assets: { [safeTokenId: string]: TxAssetDetail }
-}
-
 const asEdgeMemo = asObject<EdgeMemo>({
   type: asValue('text', 'number', 'hex'),
   value: asString,
@@ -119,20 +73,52 @@ const asConfirmations = asEither(
   )
 )
 
-const asTxDetail = asObject<TxDetail>({
-  txid: asString,
-  assets: asObject(
-    asObject<TxAssetDetail>({
-      currencyCode: asString,
-      confirmations: asOptional(asConfirmations),
-      otherParams: asOptional(asObject(raw => raw)),
-      isSend: asOptional(asBoolean),
-      memos: asOptional(asArray(asEdgeMemo)),
-      ourReceiveAddresses: asOptional(asArray(asString)),
-      signedTx: asOptional(asString)
-    })
-  )
+/** The part of one asset's `EdgeTransaction` that `EdgeTx` has no room for. */
+const asTxAssetDetail = asObject({
+  /**
+   * Resolving a `tokenId` needs the wallet's token map, and a token the user
+   * has since removed is no longer in it -- so this is recorded rather than
+   * looked up again.
+   */
+  currencyCode: asString,
+
+  /**
+   * 'dropped' and 'failed' are verdicts, not heights: nothing in the stored
+   * transaction implies either one, so losing this would resurrect a dropped
+   * transaction as merely unconfirmed on every restart.
+   */
+  confirmations: asOptional(asConfirmations),
+
+  otherParams: asOptional(asObject(raw => raw)),
+
+  /**
+   * `EdgeTx` keeps one copy of these for the whole transaction, but the two
+   * sides of a token transfer can differ: receiving a token in a transaction
+   * this wallet paid the fee for is a send on one asset and a receive on the
+   * other. `isSend` is always written, so a row without it was not written
+   * by this engine and leaves all four to the shared copy.
+   */
+  isSend: asOptional(asBoolean),
+  memos: asOptional(asArray(asEdgeMemo)),
+  ourReceiveAddresses: asOptional(asArray(asString)),
+  signedTx: asOptional(asString)
 })
+export type TxAssetDetail = ReturnType<typeof asTxAssetDetail>
+
+/**
+ * One row per transaction, holding every asset's residue.
+ *
+ * Keyed by txid alone, because `putRows` replaces a row rather than merging
+ * it: a per-asset key would mean the token write erasing what the chain write
+ * put there. The engine has the whole transaction in memory, so it writes the
+ * whole row.
+ */
+const asTxDetail = asObject({
+  txid: asString,
+  /** Keyed the way this engine has always spelled a `tokenId` in JSON. */
+  assets: asObject(asTxAssetDetail)
+})
+export type TxDetail = ReturnType<typeof asTxDetail>
 
 /**
  * Reads transactions' rows, in the order asked for. A damaged one is logged,
@@ -155,12 +141,13 @@ export async function readTxDetails(
   })
 }
 
-/** The residue of one asset's view of a transaction. */
+/**
+ * The residue of one asset's view of a transaction. A field it does not know
+ * is missing rather than undefined, so a merge keeps the stored value.
+ */
 export function assetDetail(tx: EdgeTransaction): TxAssetDetail {
-  const out: TxAssetDetail = {
-    currencyCode: tx.currencyCode,
-    isSend: tx.isSend
-  }
+  const { currencyCode, isSend } = tx
+  const out: Partial<TxAssetDetail> = { currencyCode, isSend }
   if (tx.confirmations != null) out.confirmations = tx.confirmations
   if (tx.otherParams != null) out.otherParams = tx.otherParams
   if (tx.memos.length > 0) out.memos = tx.memos
@@ -168,7 +155,7 @@ export function assetDetail(tx: EdgeTransaction): TxAssetDetail {
     out.ourReceiveAddresses = tx.ourReceiveAddresses
   }
   if (tx.signedTx !== '') out.signedTx = tx.signedTx
-  return out
+  return out as TxAssetDetail
 }
 
 /**
