@@ -788,6 +788,27 @@ describe('engine transaction store', function () {
       expect((await txDatabase.getTxs()).length).equals(2)
     })
 
+    it('says why a batch had to be written one at a time', async function () {
+      const { log, errors, warnings } = makeRecordingLog()
+      const fixture = await makeStoreFixture({ log })
+      const { engine } = fixture
+      const { batchWrite } = db(fixture)
+      Object.assign(db(fixture), {
+        batchWrite: async (batch: Parameters<typeof batchWrite>[0]) => {
+          if ((batch.saveTxs?.length ?? 0) > 1) throw new Error('too big')
+          await batchWrite(batch)
+        }
+      })
+      engine.addTransaction(null, makeTx({ tokenId: null, txid: '0xa' }))
+      engine.addTransaction(null, makeTx({ tokenId: null, txid: '0xb' }))
+      await engine.save()
+      expect((await db(fixture).getTxs()).length).equals(2)
+      expect(errors).deep.equals([])
+      expect(warnings.filter(line => line.includes('too big'))).deep.equals([
+        'Could not write 2 transactions together, so wrote each alone: Error: too big'
+      ])
+    })
+
     it('keeps the cursors behind transactions that did not save', async function () {
       const { txDatabase, failure } = await makeFailing()
       const fixture = await makeStoreFixture({ txDatabase })
