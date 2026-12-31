@@ -8,6 +8,12 @@ import {
   EdgeTransactionsBlockHeightTuple,
   EthereumNetwork
 } from '../../../src/ethereum/EthereumNetwork'
+import {
+  db,
+  Fixture,
+  makeStoreFixture,
+  TestEngine
+} from '../../common/txStoreFixture'
 import { makeRecordingLog } from '../../fake/fakeLog'
 
 const txid =
@@ -92,6 +98,11 @@ function makeFakeEngine(): {
     walletLocalDataDirty: false,
     addTransaction(tokenId: EdgeTokenId, tx: EdgeTransaction) {
       added.push(tx)
+    },
+    hasConfirmedCopy(tokenId: EdgeTokenId, txid: string) {
+      const index = state.txIdMap[tokenId ?? '']?.[normalizeAddress(txid)]
+      const known = state.transactionList[tokenId ?? '']?.[index]
+      return known != null && known.blockHeight !== 0
     },
     currencyEngineCallbacks: { onNewTokens() {} },
     currencyInfo: { pluginId: 'test' },
@@ -284,6 +295,122 @@ describe('a partial pass on a wallet that has not read its history', function ()
     network.processEthereumNetworkUpdate(partialUpdate)
     await new Promise(resolve => setTimeout(resolve, 0))
     assert.deepEqual(added, [])
+  })
+})
+
+describe('a partial pass on a wallet with more history than memory holds', function () {
+  const COUNT = 2600
+  const PARTIAL = '1000'
+  const WHOLE = '5000'
+  // The oldest transactions are the ones that only the database holds:
+  const oldTxid = '0x1'
+
+  const makeRows = (nativeAmount: string): EdgeTransaction[] =>
+    Array.from({ length: COUNT }, (_, i) =>
+      makeTx({
+        txid: `0x${i.toString(16)}`,
+        date: 1717000000 + i,
+        nativeAmount
+      })
+    )
+
+  /** Reports the whole history to an engine, and saves what it takes. */
+  async function sync(
+    engine: TestEngine,
+    nativeAmount: string,
+    partial: boolean
+  ): Promise<void> {
+    // The network reads only this much of a chain's own engine:
+    Object.assign(engine, { networkInfo: { networkAdapterConfigs: [] } })
+    const network = new EthereumNetwork(engine as unknown as EthereumEngine)
+    network.processEthereumNetworkUpdate(
+      makeUpdate({
+        blockHeight: 500,
+        edgeTransactions: makeRows(nativeAmount),
+        partial
+      })
+    )
+    // A partial pass can wait for the history first:
+    if (partial) await engine.load()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await engine.save()
+    assert.lengthOf(engine.transactionList[''], 2500)
+    assert.notProperty(engine.txIdMap[''], '1')
+  }
+
+  async function countAmounts(
+    fixture: Fixture
+  ): Promise<{ [nativeAmount: string]: number }> {
+    const out: { [nativeAmount: string]: number } = {}
+    for (const tx of await db(fixture).getTxs()) {
+      const amount = tx.nativeAmounts.get(null) ?? 'none'
+      out[amount] = (out[amount] ?? 0) + 1
+    }
+    return out
+  }
+
+  /** The engine again, or a new one over the same storage. */
+  const cases: Array<
+    [string, (fixture: Fixture, engine: TestEngine) => Promise<TestEngine>]
+  > = [
+    ['in one session', async (_fixture, engine) => engine],
+    ['across a restart', async fixture => await fixture.restart()],
+    [
+      'across a restart with a checkpoint',
+      async fixture => await fixture.restart({ seenTxCheckpoint: '500' })
+    ]
+  ]
+
+  for (const [when, next] of cases) {
+    it(`takes the whole amounts after the partial ones, ${when}`, async function () {
+      this.timeout(120000)
+      const fixture = await makeStoreFixture()
+      await sync(fixture.engine, PARTIAL, true)
+      assert.deepEqual(await countAmounts(fixture), { [PARTIAL]: COUNT })
+
+      const engine = await next(fixture, fixture.engine)
+      await sync(engine, WHOLE, false)
+      assert.deepEqual(await countAmounts(fixture), { [WHOLE]: COUNT })
+
+      // The correction is what counts as stored now:
+      engine.addTransaction(null, makeRows(WHOLE)[1])
+      assert.equal(engine.dirtyTxids.size, 0)
+    })
+
+    it(`keeps the whole amounts from a later partial pass, ${when}`, async function () {
+      this.timeout(120000)
+      const fixture = await makeStoreFixture()
+      await sync(fixture.engine, WHOLE, false)
+
+      const engine = await next(fixture, fixture.engine)
+      await sync(engine, PARTIAL, true)
+      assert.deepEqual(await countAmounts(fixture), { [WHOLE]: COUNT })
+    })
+  }
+
+  it('does not show a corrected transaction as a new one', async function () {
+    this.timeout(120000)
+    const fixture = await makeStoreFixture()
+    await sync(fixture.engine, PARTIAL, true)
+    const engine = await fixture.restart()
+    engine.seenTxCheckpoint = '400'
+    engine.addTransaction(null, makeRows(WHOLE)[1])
+    assert.deepEqual(
+      engine.transactionEvents.map(event => [
+        event.transaction.txid,
+        event.isNew
+      ]),
+      [[oldTxid, false]]
+    )
+  })
+
+  it('leaves alone one the core stored without its detail', async function () {
+    this.timeout(120000)
+    const fixture = await makeStoreFixture()
+    await sync(fixture.engine, WHOLE, false)
+    await db(fixture).runSql`DELETE FROM ${db(fixture).txDetail}`
+    await sync(await fixture.restart(), PARTIAL, true)
+    assert.deepEqual(await countAmounts(fixture), { [WHOLE]: COUNT })
   })
 })
 

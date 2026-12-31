@@ -704,15 +704,8 @@ export class EthereumNetwork {
       return
     }
 
-    const safeTokenId = tokenId ?? ''
     for (const tx of transactions) {
-      const index =
-        this.ethEngine.txIdMap[safeTokenId]?.[normalizeAddress(tx.txid)]
-      const known =
-        index == null
-          ? undefined
-          : this.ethEngine.transactionList[safeTokenId]?.[index]
-      if (known == null || known.blockHeight === 0) {
+      if (!this.ethEngine.hasConfirmedCopy(tokenId, tx.txid)) {
         this.ethEngine.addTransaction(tokenId, tx)
       }
     }

@@ -86,6 +86,12 @@ interface TransactionList {
   [tokenId: string]: EdgeTransaction[]
 }
 
+/** The parts of a transaction that make a new report of it news. */
+type ReportedParts = Pick<
+  EdgeTransaction,
+  'blockHeight' | 'date' | 'nativeAmount' | 'networkFee' | 'otherParams'
+>
+
 export class CurrencyEngine<
   Tools extends EdgeCurrencyTools & {
     io: EdgeIo
@@ -145,11 +151,13 @@ export class CurrencyEngine<
   private readonly refusedTxids: Set<string> = new Set()
 
   /**
-   * Transactions by asset that are stored but not in memory, because the list
-   * is full. A network that reports the whole history on every pass would
-   * otherwise make each of them look new every time.
+   * Transactions by asset that are in a block and stored, but not in memory
+   * because the list is full. A network that reports the whole history on
+   * every pass would otherwise make each of them look new every time. What
+   * is stored is kept beside the txid, so a report that corrects it is taken.
    */
-  private readonly storedOnlyTxids: Map<string, Set<string>> = new Map()
+  private readonly storedOnly: Map<string, Map<string, ReportedParts>> =
+    new Map()
 
   /**
    * Transactions by asset whose stored copy has none of the detail this
@@ -492,14 +500,22 @@ export class CurrencyEngine<
     for (let start = 0; start < index.length; start += PAGE_SIZE) {
       const wanted: string[] = []
       for (const entry of index.slice(start, start + PAGE_SIZE)) {
-        const { hasDetail, safeTokenIds } = entry
+        const { hasDetail, nativeAmounts, networkFees, txid } = entry
+        const safeTokenIds = Object.keys(nativeAmounts)
         // A damaged row is read too, which is what logs it:
         if (safeTokenIds.length === 0 || safeTokenIds.some(hasRoom)) {
-          wanted.push(entry.txid)
-        } else if (hasDetail) {
-          for (const safeTokenId of safeTokenIds) {
-            this.markStoredOnly(safeTokenId, entry)
-          }
+          wanted.push(txid)
+          continue
+        }
+        for (const safeTokenId of safeTokenIds) {
+          this.markDetailed(safeTokenId, txid, hasDetail)
+          this.markStoredOnly(safeTokenId, {
+            blockHeight: entry.blockHeight,
+            date: entry.date,
+            nativeAmount: nativeAmounts[safeTokenId],
+            networkFee: networkFees[safeTokenId] ?? '0',
+            txid
+          })
         }
       }
       const transactions = await readChainTransactions(
@@ -613,16 +629,16 @@ export class CurrencyEngine<
           tx.txid,
           detail?.assets?.[tokenId ?? ''] != null
         )
-        const list = stored.get(tokenId ?? '') ?? []
-        if (list.length >= MAX_TRANSACTIONS) {
-          this.markStoredOnly(tokenId ?? '', tx)
-          continue
-        }
         const edgeTransaction = joinTransaction(tx, tokenId, detail, id =>
           this.getCurrencyCode(id)
         )
         if (edgeTransaction == null) {
           unnamed.set(tokenId ?? '', (unnamed.get(tokenId ?? '') ?? 0) + 1)
+          continue
+        }
+        const list = stored.get(tokenId ?? '') ?? []
+        if (list.length >= MAX_TRANSACTIONS) {
+          this.markStoredOnly(tokenId ?? '', edgeTransaction)
           continue
         }
 
@@ -683,20 +699,38 @@ export class CurrencyEngine<
     this.undetailedTxids.set(safeTokenId, txids)
   }
 
-  /**
-   * One with no block yet is left out, since its block is still news, and so
-   * is one with no detail, since the next report brings it.
-   */
+  /** One with no block yet is left out, since its block is still news. */
   private markStoredOnly(
     safeTokenId: string,
-    { blockHeight, txid }: { blockHeight: number; txid: string }
+    transaction: ReportedParts & { txid: string }
   ): void {
+    const { blockHeight, date, nativeAmount, networkFee, txid } = transaction
     if (blockHeight <= 0) return
-    const key = normalizeAddress(txid)
-    if (this.undetailedTxids.get(safeTokenId)?.has(key) === true) return
-    const txids = this.storedOnlyTxids.get(safeTokenId) ?? new Set()
-    txids.add(key)
-    this.storedOnlyTxids.set(safeTokenId, txids)
+    const known = this.storedOnly.get(safeTokenId) ?? new Map()
+    known.set(normalizeAddress(txid), {
+      blockHeight,
+      date,
+      nativeAmount,
+      networkFee
+    })
+    this.storedOnly.set(safeTokenId, known)
+  }
+
+  /**
+   * True when a report is worth taking over the copy already held: it says
+   * something new, or the stored copy has no detail of this engine's.
+   */
+  private isNews(
+    safeTokenId: string,
+    known: ReportedParts,
+    reported: EdgeTransaction
+  ): boolean {
+    const undetailed = this.undetailedTxids.get(safeTokenId)
+    return (
+      hasTransactionChanged(known, reported) ||
+      (undetailed?.has(normalizeAddress(reported.txid)) === true &&
+        reported.blockHeight >= known.blockHeight)
+    )
   }
 
   /**
@@ -866,6 +900,20 @@ export class CurrencyEngine<
     return -1
   }
 
+  /**
+   * True when this wallet has a copy of a transaction in a block, whether
+   * memory holds it or only the database. The history has to be loaded.
+   */
+  // Called by EthereumNetwork
+  hasConfirmedCopy(tokenId: EdgeTokenId, txid: string): boolean {
+    const safeTokenId = tokenId ?? ''
+    const key = normalizeAddress(txid)
+    const index = this.findTransaction(tokenId, key)
+    return index === -1
+      ? this.storedOnly.get(safeTokenId)?.has(key) === true
+      : this.transactionList[safeTokenId][index].blockHeight !== 0
+  }
+
   protected sortTxByDate(a: EdgeTransaction, b: EdgeTransaction): number {
     return b.date - a.date
   }
@@ -892,9 +940,17 @@ export class CurrencyEngine<
 
     const safeTokenId = tokenId ?? ''
     const undetailed = this.undetailedTxids.get(safeTokenId)
-    // if transaction doesn't exist in database
+    // if transaction doesn't exist in memory
     if (idx === -1) {
-      if (this.storedOnlyTxids.get(safeTokenId)?.has(txid) === true) return
+      const storedOnly = this.storedOnly.get(safeTokenId)
+      const stored = storedOnly?.get(txid)
+      if (
+        stored != null &&
+        !this.isNews(safeTokenId, stored, edgeTransaction)
+      ) {
+        return
+      }
+      storedOnly?.delete(txid)
       undetailed?.delete(txid)
       // if currency's transactionList is uninitialized then initialize
       if (typeof this.transactionList[safeTokenId] === 'undefined') {
@@ -913,7 +969,7 @@ export class CurrencyEngine<
         uncompared.add(txid)
         this.uncomparedTxids.set(safeTokenId, uncompared)
       }
-      const isNew = this.isTransactionNew(edgeTransaction)
+      const isNew = stored == null && this.isTransactionNew(edgeTransaction)
       this.transactionEvents.push({ isNew, transaction: edgeTransaction })
       this.highestSeenCheckpoint = this.selectSeenTxCheckpoint(
         this.getTxCheckpoint(edgeTransaction),
@@ -921,17 +977,18 @@ export class CurrencyEngine<
       )
       // Before the history is loaded, this may only be new to memory:
       if (this.transactionsLoaded) {
-        this.log(`addTransaction new tx: ${edgeTransaction.txid}`)
+        this.log(
+          `addTransaction ${stored == null ? 'new' : 'stored'} tx: ${
+            edgeTransaction.txid
+          }`
+        )
       }
     } else {
       // Already have this tx in the database. See if anything changed
       const transactionsArray = this.transactionList[safeTokenId]
       const edgeTx = transactionsArray[idx]
 
-      const addsDetail =
-        undetailed?.has(txid) === true &&
-        edgeTransaction.blockHeight >= edgeTx.blockHeight
-      if (addsDetail || hasTransactionChanged(edgeTx, edgeTransaction)) {
+      if (this.isNews(safeTokenId, edgeTx, edgeTransaction)) {
         undetailed?.delete(txid)
         this.log(
           `addTransaction: update ${edgeTransaction.txid} height:${edgeTransaction.blockHeight}`
@@ -1497,7 +1554,7 @@ export class CurrencyEngine<
     this.txIdMap = {}
     this.dirtyTxids.clear()
     this.uncomparedTxids.clear()
-    this.storedOnlyTxids.clear()
+    this.storedOnly.clear()
     this.undetailedTxids.clear()
     this.trimLimits.clear()
     this.refusedTxids.clear()
@@ -1856,7 +1913,7 @@ export class CurrencyEngine<
  * held does not.
  */
 function hasTransactionChanged(
-  known: EdgeTransaction,
+  known: ReportedParts,
   reported: EdgeTransaction
 ): boolean {
   const { otherParams: knownParams = {} } = known
