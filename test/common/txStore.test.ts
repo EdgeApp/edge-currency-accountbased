@@ -198,6 +198,8 @@ describe('engine transaction store', function () {
   })
 
   it('saves more transactions than one batch holds', async function () {
+    // Saving this many transactions takes about two seconds on a small server:
+    this.timeout(15000)
     const fixture = await makeStoreFixture()
     const count = 601
     for (let i = 0; i < count; ++i) {
