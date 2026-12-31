@@ -557,7 +557,8 @@ describe('engine transaction store', function () {
           ourReceiveAddresses: ['0xabc']
         }
       ],
-      ['verdict', { confirmations: 'failed' }],
+      ['failed verdict', { confirmations: 'failed' }],
+      ['dropped verdict', { confirmations: 'dropped' }],
       ['memos', { memos: [{ type: 'text', value: 'new' }] }],
       ['otherParams', { otherParams: { nonce: 7, gas: '2' } }]
     ]
