@@ -1,19 +1,11 @@
 import { expect } from 'chai'
-import { makeFakeIo, makeMemoryTxDatabase } from 'edge-core-js'
 import { describe, it } from 'mocha'
 
-import plugins from '../../src/index'
-import { fakeEngineCallbacks } from '../fake/fakeEngineCallbacks'
-import { fakeLog, makeRecordingLog } from '../fake/fakeLog'
-import { makeMemoryPluginStore, makeReadOnlyDisklet } from '../fake/fakeStorage'
+import type plugins from '../../src/index'
+import { makeRecordingLog } from '../fake/fakeLog'
+import { makeFakePluginEngine } from '../fake/fakePluginEngine'
 import { Deferred, makeDeferred } from '../fake/makeDeferred'
-import {
-  db,
-  makeStoreFixture,
-  makeTx,
-  TestEngine,
-  WALLET_ID
-} from './txStoreFixture'
+import { db, makeStoreFixture, makeTx, TestEngine } from './txStoreFixture'
 
 const tick = async (): Promise<void> => {
   await new Promise(resolve => setTimeout(resolve, 5))
@@ -259,33 +251,7 @@ describe('the engines that drop a stale pass', function () {
   ] as Array<[string, keyof typeof plugins]>) {
     it(`include ${name}, for ${pluginId}`, async function () {
       this.timeout(30000)
-      const fakeIo = makeFakeIo()
-      const plugin = plugins[pluginId]({
-        infoPayload: {},
-        initOptions: {},
-        io: fakeIo,
-        log: fakeLog,
-        nativeIo: {},
-        pluginDatabase: makeMemoryPluginStore(),
-        pluginDisklet: fakeIo.disklet
-      })
-      const engine = await plugin.makeCurrencyEngine(
-        { id: WALLET_ID, type: plugin.currencyInfo.walletType, keys },
-        {
-          callbacks: fakeEngineCallbacks,
-          customTokens: {},
-          enabledTokenIds: [],
-          legacyDisklet: makeReadOnlyDisklet(fakeIo.disklet),
-          log: fakeLog,
-          txDatabase: await makeMemoryTxDatabase({
-            walletId: WALLET_ID,
-            pluginId
-          }),
-          userSettings: {},
-          walletLocalEncryptedDisklet: fakeIo.disklet,
-          walletSettings: {}
-        }
-      )
+      const engine = await makeFakePluginEngine(pluginId, keys)
       expect((engine as any).dropsStalePasses).equals(true)
     })
   }
