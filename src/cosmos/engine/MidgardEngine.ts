@@ -139,8 +139,6 @@ export function midgardActionToCoinEvents(
  */
 export class MidgardEngine extends CosmosEngine {
   networkInfo: MidgardNetworkInfo
-  /** Its own transaction query does not make that check. */
-  protected readonly dropsStalePasses = false
   otherData!: MidgardWalletOtherData & CosmosWalletOtherData
 
   constructor(
@@ -176,6 +174,7 @@ export class MidgardEngine extends CosmosEngine {
   }
 
   async queryTransactions(): Promise<void> {
+    const { killCount } = this
     const { url, headers } = rpcWithApiKey(
       this.networkInfo.midgardConnectionInfo,
       this.tools.initOptions
@@ -205,6 +204,8 @@ export class MidgardEngine extends CosmosEngine {
           throw new Error(message)
         }
         const raw = await res.json()
+        // A resync may have cleared the state this pass continues from:
+        if (killCount !== this.killCount) return
         const response = asMidgardActionsResponse(raw)
         if (
           response.actions.length === 0 ||
@@ -279,6 +280,9 @@ export class MidgardEngine extends CosmosEngine {
       } catch (e) {
         this.log.warn('queryTransactionsMidgard error:', e)
       }
+
+      // While the server fails, only this ends the pass of a stopped engine:
+      if (killCount !== this.killCount) return
 
       if (breakWhileLoop) break
     }
