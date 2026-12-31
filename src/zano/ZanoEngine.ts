@@ -442,9 +442,7 @@ export class ZanoEngine extends CurrencyEngine<
       const page = await this.tools.zano.getTransactions(nativeId, offset)
       if (generation !== this.storeGeneration) return
       const transfers = page.transfers ?? []
-      const saved = await this.readSavedTransactions(
-        transfers.map(tx => tx.tx_hash)
-      )
+      const saved = await this.readMissingTransactions(transfers)
       if (generation !== this.storeGeneration) return
       for (const tx of transfers) this.processTransaction(tx, saved)
 
@@ -490,15 +488,44 @@ export class ZanoEngine extends CurrencyEngine<
       const pendingPage = await this.tools.zano.getTransactions(nativeId, 0)
       if (generation !== this.storeGeneration) return
       const pendingTransfers = pendingPage.transfers ?? []
-      const saved = await this.readSavedTransactions(
-        pendingTransfers.map(tx => tx.tx_hash)
-      )
+      const saved = await this.readMissingTransactions(pendingTransfers)
       if (generation !== this.storeGeneration) return
       for (const tx of pendingTransfers) this.processTransaction(tx, saved)
     }
 
     this.sendTransactionEvents()
     this.syncTracker.updateHistoryRatio(1)
+  }
+
+  /**
+   * The stored copies of the transfers that memory lacks for any asset they
+   * move. A synced wallet reads the same page on every pass, and after the
+   * first one memory has them all, so there is nothing to read.
+   */
+  private async readMissingTransactions(
+    transfers: RecentTransaction[]
+  ): Promise<EdgeTransaction[]> {
+    const missing = transfers.filter(tx => {
+      const groups = tx.subtransfers_by_pid ?? []
+      let assetIds = groups.flatMap(group =>
+        group.subtransfers.map(transfer => transfer.asset_id)
+      )
+      if (assetIds.length === 0) {
+        // The same fallback as `processTransaction`:
+        const { receive = [], spent = [] } = tx.employed_entries
+        assetIds = [...receive, ...spent].map(entry => entry.asset_id)
+      }
+      return assetIds.some(assetId => {
+        const tokenId =
+          assetId === this.networkInfo.nativeAssetId ? null : assetId
+        return (
+          // One with no name here never gets into memory:
+          this.getCurrencyCode(tokenId) != null &&
+          this.findTransaction(tokenId, tx.tx_hash.toLowerCase()) < 0
+        )
+      })
+    })
+    return await this.readSavedTransactions(missing.map(tx => tx.tx_hash))
   }
 
   /** `saved` has the stored copies, for one that memory does not hold. */

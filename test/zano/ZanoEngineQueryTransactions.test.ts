@@ -344,6 +344,35 @@ describe('ZanoEngine.queryTransactions', function () {
     })
   }
 
+  it('reads no saved copies of what memory already holds', async function () {
+    const incoming = makeTransfer('mempool', 0)
+    const { engine, queryTransactions } = await makeEngine(
+      {
+        history: [makeTransfer('c0', 100), makeTransfer('c1', 101)],
+        unconfirmed: [incoming]
+      },
+      1
+    )
+    // An asset this wallet cannot name never gets into memory:
+    incoming.subtransfers_by_pid?.[0].subtransfers.push({
+      amount: 1,
+      asset_id: 'unknown',
+      is_income: true
+    })
+    const reads: string[][] = []
+    ;(engine as any).readSavedTransactions = async (txids: string[]) => {
+      reads.push(txids)
+      return []
+    }
+
+    await queryTransactions()
+    assert.deepEqual(reads, [['c1'], ['mempool', 'c0']])
+
+    reads.length = 0
+    await queryTransactions()
+    assert.deepEqual(reads, [[], []])
+  })
+
   describe('after a new login', function () {
     const TOKEN_ID = 'ff'.repeat(32)
     const makePaymentId = (value: string): EdgeMemo => ({
