@@ -451,7 +451,50 @@ describe('a transaction pass over a long history', function () {
       await pass.run(engine)
       expect(engine.otherData.newestTxid).deep.equals({ '': 'old', '1': 'old' })
     })
+
+    it(`reads the rest after a request that fails: ${name}`, async function () {
+      const pass = longPasses.find(pass => pass.name === name)
+      if (pass == null) throw new Error('No such pass')
+      let requests = 0
+      const engine = pass.make(async () => {
+        if (++requests === 3) throw new Error('down')
+        return pass.answer(requests)
+      })
+      let error: unknown
+      await pass.run(engine).catch((e: unknown) => {
+        error = e
+      })
+      expect(String(error)).includes('down')
+      expect(engine.otherData.newestTxid).deep.equals({ '': 'old', '1': 'old' })
+    })
+
+    it(`leaves what a resync cleared alone: ${name}`, async function () {
+      const pass = longPasses.find(pass => pass.name === name)
+      if (pass == null) throw new Error('No such pass')
+      let requests = 0
+      const engine = pass.make(async () => {
+        if (++requests === 3) {
+          ++engine.killCount
+          engine.otherData = { newestTxid: {} }
+        }
+        return pass.answer(requests)
+      })
+      await pass.run(engine)
+      expect(engine.otherData.newestTxid).deep.equals({})
+    })
   }
+
+  it('stores where to stop reading once it is done: Liberland', async function () {
+    const engine = makeLiberlandEngine(async (_endpoint, operation) => {
+      const kind = operation === 'Merits' ? 'merits' : 'transfers'
+      const page = makeLiberlandPage(kind, kind === 'merits' ? 2 : 1)
+      page.data[kind].pageInfo.hasNextPage = false
+      return page
+    })
+    await engine.queryLiberlandTransactions()
+    expect(engine.otherData.newestTxid).deep.equals({ '': '0x1', '1': '0x2' })
+    expect(engine.walletLocalDataDirty).equals(true)
+  })
 })
 
 describe('Tron passes, which run one at a time across wallets', function () {
