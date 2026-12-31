@@ -46,9 +46,13 @@ export class RippleTools implements EdgeCurrencyTools {
   io: EdgeIo
   networkInfo: XrpNetworkInfo
 
+  /** Resolves once the connection is open. A close replaces it. */
   rippleApiPromise: Promise<Client>
   rippleApiResolver!: (client: Client) => void
   rippleApi!: Client
+  private rippleApiOpen = false
+  /** The connect in progress, which every caller shares. */
+  private rippleApiOpening: Promise<void> | undefined
   rippleApiSubscribers: { [walletId: string]: boolean }
   accountTrustLineCache: Map<string, Set<string>>
   makeWallet: (keys: RipplePrivateKeys) => Wallet
@@ -91,42 +95,60 @@ export class RippleTools implements EdgeCurrencyTools {
   }
 
   async connectApi(walletId: string): Promise<void> {
-    if (Object.keys(this.rippleApiSubscribers).length === 0) {
-      this.rippleApiSubscribers[walletId] = true
-      const funcs = this.networkInfo.rippledServers.map(server => async () => {
-        const api = new Client(server)
-        await api.connect()
-        return api
-      })
-      const result: Client = await asyncWaterfall(funcs)
-      this.rippleApi = result
-      this.rippleApiResolver(result)
-    }
     this.rippleApiSubscribers[walletId] = true
-    await this.rippleApiPromise
+    try {
+      await this.openApi()
+    } catch (error: unknown) {
+      // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+      delete this.rippleApiSubscribers[walletId]
+      throw error
+    }
   }
 
   async disconnectApi(walletId: string): Promise<void> {
     // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
     delete this.rippleApiSubscribers[walletId]
-    if (Object.keys(this.rippleApiSubscribers).length === 0) {
-      // There is no api after a failed connect:
-      if (this.rippleApi != null) await this.rippleApi.disconnect()
-      this.rippleApiPromise = new Promise<Client>(resolve => {
-        this.rippleApiResolver = resolve
-      })
-      // this.rippleApi = undefined
-    }
+    // One still opening closes itself if nobody uses it by then:
+    if (this.rippleApiOpen && !this.hasSubscribers()) await this.closeApi()
   }
 
+  /** The wallets stay subscribed when this fails, so a later call can work. */
   async reconnectApi(): Promise<void> {
-    const connectedWalletIds = Object.keys(this.rippleApiSubscribers)
-    for (const walletId of connectedWalletIds) {
-      await this.disconnectApi(walletId)
-    }
-    for (const walletId of connectedWalletIds) {
-      await this.connectApi(walletId)
-    }
+    if (this.rippleApiOpen) await this.closeApi()
+    if (this.hasSubscribers()) await this.openApi()
+  }
+
+  private hasSubscribers(): boolean {
+    return Object.keys(this.rippleApiSubscribers).length > 0
+  }
+
+  private async openApi(): Promise<void> {
+    if (this.rippleApiOpen) return
+    this.rippleApiOpening ??= this.openClient().finally(() => {
+      this.rippleApiOpening = undefined
+    })
+    await this.rippleApiOpening
+    // Every wallet can have left during the connect:
+    if (this.rippleApiOpen && !this.hasSubscribers()) await this.closeApi()
+  }
+
+  private async openClient(): Promise<void> {
+    const funcs = this.networkInfo.rippledServers.map(server => async () => {
+      const api = new Client(server)
+      await api.connect()
+      return api
+    })
+    this.rippleApi = await asyncWaterfall(funcs)
+    this.rippleApiOpen = true
+    this.rippleApiResolver(this.rippleApi)
+  }
+
+  private async closeApi(): Promise<void> {
+    this.rippleApiOpen = false
+    this.rippleApiPromise = new Promise<Client>(resolve => {
+      this.rippleApiResolver = resolve
+    })
+    await this.rippleApi.disconnect()
   }
 
   async importPrivateKey(input: string): Promise<JsonObject> {

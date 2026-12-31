@@ -779,7 +779,8 @@ export class XrpEngine extends CurrencyEngine<
     } catch (e: unknown) {
       this.log.error(`Error connecting to server `, String(e))
       setTimeout(() => {
-        if (this.engineOn) {
+        // A kill ends this start, and any later start has its own retry:
+        if (killCount === this.killCount) {
           this.startEngine().catch(e => console.log(e.message))
         }
       }, 10000)
