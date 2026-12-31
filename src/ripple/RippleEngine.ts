@@ -772,6 +772,7 @@ export class XrpEngine extends CurrencyEngine<
   // ****************************************************************************
 
   async startEngine(): Promise<void> {
+    const { killCount } = this
     this.startRequested = true
     try {
       await this.tools.connectApi(this.walletId)
@@ -782,6 +783,12 @@ export class XrpEngine extends CurrencyEngine<
           this.startEngine().catch(e => console.log(e.message))
         }
       }, 10000)
+      return
+    }
+    // The core stopped the engine during the connect, so it stays off. A
+    // newer start shares this connection, and keeps it:
+    if (killCount !== this.killCount) {
+      if (!this.startRequested) await this.tools.disconnectApi(this.walletId)
       return
     }
     this.addToLoop('checkServerInfoInnerLoop', BLOCKHEIGHT_POLL_MILLISECONDS)
