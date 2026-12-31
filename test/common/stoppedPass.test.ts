@@ -294,13 +294,18 @@ const longPasses: Array<{
     name => ({
       name: `EOS ${name}`,
       answer: (n: number) => ({ actions: Array(10).fill({ block_num: n }) }),
-      make: (request: Request) =>
-        makeEngine(EosEngine.prototype, {
+      make: (request: Request) => {
+        const engine = makeEngine(EosEngine.prototype, {
           accountNameChecked: true,
+          allTokensMap: { token: { currencyCode: 'TOK' } },
           currencyInfo: { currencyCode: 'EOS' },
+          enabledTokenIds: ['token'],
           error: () => {},
+          // After a stop, a request for anything else counts too:
           multicastServers: async (func: string) =>
-            func === name ? await request() : { actions: [] },
+            func === name || engine.killCount > 0
+              ? await request()
+              : { actions: [] },
           otherData: {
             accountName: 'me',
             highestTxHeight: {},
@@ -308,7 +313,9 @@ const longPasses: Array<{
           },
           processIncomingTransaction: (action: any) => action.block_num,
           processOutgoingTransaction: (action: any) => action.block_num
-        }),
+        })
+        return engine
+      },
       run: (engine: any) => engine.checkTransactionsInnerLoop()
     })
   )
@@ -389,11 +396,14 @@ describe('a transaction pass over a long history', function () {
         if (requests > 5) await new Promise(() => {})
         return answer(requests)
       })
-      // Only a pass that reached its end reports one:
-      const setHistoryRatios = (): void => {
-        throw new Error('The pass went on')
+      // A pass that was stopped has no more progress to report:
+      const report = (): void => {
+        if (engine.killCount > 0) throw new Error('The pass went on')
       }
-      engine.syncTracker.setHistoryRatios = setHistoryRatios
+      engine.syncTracker = {
+        setHistoryRatios: report,
+        updateHistoryRatio: report
+      }
       await run(engine)
       expect(requests).equals(3)
     })

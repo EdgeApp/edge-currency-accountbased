@@ -538,6 +538,7 @@ export class EosEngine extends CurrencyEngine<
           return
         }
       }
+      if (killCount !== this.killCount) return
 
       this.syncTracker.updateHistoryRatio(tokenId, 1)
       this.sendTransactionEvents()
