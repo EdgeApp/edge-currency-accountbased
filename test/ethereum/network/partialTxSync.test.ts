@@ -86,6 +86,8 @@ function makeFakeEngine(): {
     get walletLocalData() {
       return state.walletLocalData
     },
+    enabledTokenIds: [] as string[],
+    engineOn: true,
     killCount: 0,
     walletLocalDataDirty: false,
     addTransaction(tokenId: EdgeTokenId, tx: EdgeTransaction) {
@@ -296,8 +298,60 @@ describe('a history pass that a resync overtakes', function () {
       ++engine.killCount
       return makeUpdate({ blockHeight: 400, edgeTransactions: [makeTx()] })
     }
-    await network.acquireTxs(null)
+    await network.acquireTxs(null, engine.killCount)
     assert.deepEqual(added, [])
     assert.deepEqual(state.walletLocalData.lastTransactionQueryHeight, {})
+  })
+
+  /** A network with one token, which records the assets it asks about. */
+  function makeTokenNetwork(onQuery: (engine: any) => void): {
+    network: EthereumNetwork
+    engine: any // A partial fake, so it has no engine type
+    queried: EdgeTokenId[]
+    state: FakeEngineState
+  } {
+    const { network, state, engine } = makeFakeEngine()
+    engine.enabledTokenIds = ['token1']
+    engine.networkInfo.addressQueryLookbackBlocks = 0
+    const queried: EdgeTokenId[] = []
+    const raw = network as any
+    raw.acquireTokenBalance = async () => {}
+    raw.qualifyNetworkAdapters = () => [{}]
+    raw.mergeInternalTxs = async () => {}
+    raw.check = async (_method: string, params: { tokenId: EdgeTokenId }) => {
+      queried.push(params.tokenId)
+      onQuery(engine)
+      const tuple = { blockHeight: 400, edgeTransactions: [] }
+      return { tokenTxs: new Map([[params.tokenId, tuple]]), server: 'test' }
+    }
+    return { network, engine, queried, state }
+  }
+
+  it('does not go on to the next asset', async function () {
+    const { network, queried, state } = makeTokenNetwork(engine => {
+      ++engine.killCount
+    })
+    await network.acquireUpdates()
+    assert.deepEqual(queried, [null])
+    assert.deepEqual(state.walletLocalData.lastTransactionQueryHeight, {})
+  })
+
+  it('does not begin until the engine is on again', async function () {
+    const { network, engine, queried } = makeTokenNetwork(() => {})
+    engine.engineOn = false
+    engine.killCount = 1
+    await network.acquireUpdates()
+    assert.deepEqual(queried, [])
+
+    engine.engineOn = true
+    await network.acquireUpdates()
+    assert.deepEqual(queried, [null, 'token1'])
+  })
+
+  it('can begin before the first start', async function () {
+    const { network, engine, queried } = makeTokenNetwork(() => {})
+    engine.engineOn = false
+    await network.acquireUpdates()
+    assert.deepEqual(queried, [null, 'token1'])
   })
 })
