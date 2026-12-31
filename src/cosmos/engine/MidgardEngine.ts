@@ -341,7 +341,7 @@ export class MidgardEngine extends CosmosEngine {
   }
 
   async startEngine(): Promise<void> {
-    this.addToLoop('queryChainId', QUERY_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryChainId', QUERY_POLL_MILLISECONDS)
     await super.startEngine()
   }
 }

@@ -310,8 +310,8 @@ export class CardanoEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
-    this.addToLoop('queryBlockheight', BLOCKCHAIN_POLL_MILLISECONDS)
-    this.addToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBlockheight', BLOCKCHAIN_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
     this.addToLoop('queryTransactions', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
   }

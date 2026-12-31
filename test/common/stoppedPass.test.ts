@@ -9,6 +9,7 @@ import { EosEngine } from '../../src/eos/EosEngine'
 import { FioEngine } from '../../src/fio/FioEngine'
 import { HederaEngine } from '../../src/hedera/HederaEngine'
 import { PolkadotEngine } from '../../src/polkadot/PolkadotEngine'
+import { XrpEngine } from '../../src/ripple/RippleEngine'
 import { SolanaEngine } from '../../src/solana/SolanaEngine'
 import { StellarEngine } from '../../src/stellar/StellarEngine'
 import { TonEngine } from '../../src/ton/TonEngine'
@@ -562,4 +563,77 @@ describe('Tron passes, which run one at a time across wallets', function () {
     await other.queryTransactions()
     expect(events).deep.equals(['start', 'end'])
   })
+})
+
+describe('a balance pass that a resync leaves behind', function () {
+  it('does not take a cleared EOS name for a wallet with no account', async function () {
+    const balances: string[] = []
+    let onRequest = (): void => {}
+    const engine = makeEngine(EosEngine.prototype, {
+      error: () => {},
+      multicastServers: async (func: string) => {
+        onRequest()
+        return func === 'getCurrencyBalance' ? [] : undefined
+      },
+      otherData: { accountName: '' },
+      updateBalance: (_tokenId: string | null, balance: string) => {
+        balances.push(balance)
+      },
+      walletLocalData: { publicKey: 'EOS1' }
+    })
+
+    // The lookup of the name, and then the balance, outlive a resync:
+    onRequest = () => ++engine.killCount
+    await engine.checkAccountInnerLoop()
+    engine.otherData.accountName = 'edge'
+    await engine.checkAccountInnerLoop()
+    expect(balances).deep.equals([])
+
+    // A pass that nothing cuts short reports both:
+    onRequest = () => {}
+    await engine.checkAccountInnerLoop()
+    engine.otherData.accountName = ''
+    await engine.checkAccountInnerLoop()
+    expect(balances).deep.equals(['0', '0'])
+  })
+
+  // What each pass asks for, in order:
+  const ripplePasses: Array<[string, string[]]> = [
+    ['checkAccountInnerLoop', ['account_info']],
+    ['checkServerInfoInnerLoop', ['fee', 'server_info']],
+    ['checkTransactionsInnerLoop', ['account_tx']]
+  ]
+  for (const [pass, commands] of ripplePasses) {
+    it(`does not close the new XRP connection, in ${pass}`, async function () {
+      let reconnects = 0
+      let killAt: string | undefined
+      const engine = makeEngine(XrpEngine.prototype, {
+        error: () => {},
+        networkInfo: { defaultFee: '10' },
+        otherData: { recommendedFee: '10' },
+        tools: {
+          reconnectApi: async () => ++reconnects,
+          rippleApi: {
+            request: async ({ command }: { command: string }) => {
+              if (command === killAt) ++engine.killCount
+              throw new Error('disconnected')
+            }
+          }
+        },
+        walletLocalData: { publicKey: 'r1' }
+      })
+      for (const [i, command] of commands.entries()) {
+        reconnects = 0
+        killAt = command
+        await engine[pass]()
+        // Only the requests before the kill count:
+        expect(reconnects).equals(i)
+      }
+
+      reconnects = 0
+      killAt = undefined
+      await engine[pass]()
+      expect(reconnects).equals(commands.length)
+    })
+  }
 })

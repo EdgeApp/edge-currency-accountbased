@@ -1189,8 +1189,8 @@ export class CosmosEngine extends CurrencyEngine<
     // The tools count the engines that use their clients, so hold only one:
     if (this.hasClient) await this.tools.disconnectClient()
     this.hasClient = true
-    this.addToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
-    this.addToLoop('queryBlockheight', ACCOUNT_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBlockheight', ACCOUNT_POLL_MILLISECONDS)
     this.addToLoop('queryTransactions', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
   }
