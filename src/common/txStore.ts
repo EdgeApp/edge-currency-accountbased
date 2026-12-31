@@ -347,6 +347,7 @@ export interface RefusedTransaction {
  */
 export async function writeTransactions(
   db: EdgeTxDatabase,
+  log: EdgeLog,
   items: SplitTransaction[],
   write: (items: SplitTransaction[]) => Promise<void>
 ): Promise<RefusedTransaction[]> {
@@ -354,7 +355,7 @@ export async function writeTransactions(
   try {
     await write(items)
     return []
-  } catch (error: unknown) {
+  } catch (batchError: unknown) {
     const refused: RefusedTransaction[] = []
     for (const item of items) {
       try {
@@ -370,6 +371,12 @@ export async function writeTransactions(
         }
       }
     }
+    // Only here, since a database that fails throws above, and the caller
+    // logs that. Otherwise a batch that always fails would only look slow:
+    log.warn(
+      `Could not write ${items.length} transactions together, so wrote each alone:`,
+      batchError
+    )
     return refused
   }
 }
