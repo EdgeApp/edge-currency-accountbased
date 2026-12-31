@@ -1,5 +1,3 @@
-import { snooze } from './utils'
-
 /**
  * Error thrown when a retry operation is cancelled via AbortSignal
  */
@@ -56,6 +54,7 @@ export async function retryWithBackoff<T>(
     signal,
     isRetriableError = () => true
   } = config
+  const isCancelled = (): boolean => signal?.aborted === true
 
   let currentDelay = initialDelay
   let totalDelay = 0
@@ -63,7 +62,7 @@ export async function retryWithBackoff<T>(
 
   while (true) {
     // Check for cancellation
-    if (signal?.aborted != null && signal.aborted) {
+    if (isCancelled()) {
       throw new RetryCancelledError()
     }
 
@@ -77,6 +76,11 @@ export async function retryWithBackoff<T>(
         totalDelay
       }
     } catch (error) {
+      // Nobody waits for the result of a cancelled operation:
+      if (isCancelled()) {
+        throw new RetryCancelledError()
+      }
+
       // If it's not a retriable error, throw immediately
       if (!isRetriableError(error)) {
         throw error
@@ -87,11 +91,6 @@ export async function retryWithBackoff<T>(
         throw error
       }
 
-      // Check for cancellation before sleeping
-      if (signal?.aborted != null && signal.aborted) {
-        throw new RetryCancelledError()
-      }
-
       // Apply jitter if configured
       const jitteredDelay =
         jitter > 0
@@ -99,11 +98,27 @@ export async function retryWithBackoff<T>(
           : currentDelay
 
       // Wait before retrying
-      await snooze(jitteredDelay)
+      await snoozeUntilAborted(jitteredDelay, signal)
       totalDelay += jitteredDelay
 
       // Calculate next delay with exponential backoff
       currentDelay = Math.min(currentDelay * backoffFactor, maxDelay)
     }
   }
+}
+
+/** Waits, but no longer than until the signal aborts. */
+async function snoozeUntilAborted(
+  ms: number,
+  signal?: AbortSignal
+): Promise<void> {
+  await new Promise<void>(resolve => {
+    const finish = (): void => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    signal?.addEventListener('abort', finish)
+  })
 }

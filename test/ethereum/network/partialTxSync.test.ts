@@ -2,13 +2,15 @@ import { assert } from 'chai'
 import { EdgeTokenId, EdgeTransaction } from 'edge-core-js/types'
 import { describe, it } from 'mocha'
 
-import { normalizeAddress } from '../../../src/common/utils'
+import { makeMutex, normalizeAddress } from '../../../src/common/utils'
 import { EthereumEngine } from '../../../src/ethereum/EthereumEngine'
 import {
   EdgeTransactionsBlockHeightTuple,
   EthereumNetwork
 } from '../../../src/ethereum/EthereumNetwork'
+import { RateLimitError } from '../../../src/ethereum/networkAdapters/networkAdapterTypes'
 import { makeRecordingLog } from '../../fake/fakeLog'
+import { Deferred, makeDeferred } from '../../fake/makeDeferred'
 
 const txid =
   '0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789'
@@ -353,5 +355,404 @@ describe('a history pass that a resync overtakes', function () {
     engine.engineOn = false
     await network.acquireUpdates()
     assert.deepEqual(queried, [null, 'token1'])
+  })
+})
+
+describe('syncNetwork across a kill', function () {
+  const tick = async (): Promise<void> => {
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+
+  // The checkpoint a wallet's first start sends, which any height satisfies:
+  const optionsAt = (checkpoint?: string, needsSync?: boolean): object => ({
+    subscribeParam: { address: 'address', checkpoint, needsSync }
+  })
+  const options = optionsAt('0')
+
+  /** Runs a test whose retries do not wait. */
+  async function withoutDelays(task: () => Promise<void>): Promise<void> {
+    const { setTimeout: realSetTimeout } = global
+    global.setTimeout = ((callback: () => void) =>
+      realSetTimeout(callback, 0)) as typeof global.setTimeout
+    try {
+      await task()
+    } finally {
+      global.setTimeout = realSetTimeout
+    }
+  }
+
+  /** The engine's own kill, restart and sync, over a network that is fake. */
+  function makeSyncEngine(acquireUpdates: () => Promise<void>): {
+    engine: any // A partial fake, so it has no engine type
+    errors: string[]
+  } {
+    const { log, errors } = makeRecordingLog()
+    const engine = Object.assign(Object.create(EthereumEngine.prototype), {
+      engineOn: true,
+      error: log.error,
+      ethNetwork: { acquireUpdates, stop() {} },
+      killCount: 0,
+      log,
+      runRestartQueued: makeMutex(),
+      async startEngine() {
+        engine.startRequested = true
+        engine.engineOn = true
+      },
+      startRequested: true,
+      owedBlockHeight: 0,
+      subscribedSyncCount: 0,
+      syncComplete: true,
+      tasks: new Map(),
+      walletLocalData: { highestTxBlockHeight: 0, publicKey: 'address' }
+    })
+    return { engine, errors }
+  }
+
+  /** What a resync does around its clear, which waits for the task. */
+  const restart = async (
+    engine: any,
+    task: () => Promise<void> = async () => {}
+  ): Promise<void> => {
+    await engine.runRestartQueued(async () => {
+      await engine.restartAround(task)
+    })
+  }
+
+  it('makes a new pass when a resync cuts one short', async function () {
+    let passes = 0
+    const { engine, errors } = makeSyncEngine(async () => {
+      if (++passes === 1) await restart(engine)
+    })
+    await engine.syncNetwork(options)
+    assert.equal(passes, 2)
+    assert.deepEqual(errors, [])
+  })
+
+  it('makes a new pass when a request fails in one a resync cut short', async function () {
+    let passes = 0
+    const { engine, errors } = makeSyncEngine(async () => {
+      if (++passes > 1) return
+      await restart(engine)
+      throw new Error('no answer')
+    })
+    await engine.syncNetwork(options)
+    assert.equal(passes, 2)
+    assert.deepEqual(errors, [])
+  })
+
+  it('waits for a resync to end before a new pass', async function () {
+    let passes = 0
+    const cleared = makeDeferred<undefined>()
+    let resync: Promise<void> | undefined
+    const { engine, errors } = makeSyncEngine(async () => {
+      if (++passes > 1) assert.isTrue(engine.engineOn)
+      else resync = restart(engine, async () => await cleared.promise)
+    })
+    const sync = engine.syncNetwork(options)
+    await tick()
+    assert.equal(passes, 1)
+
+    // A second resync that is waiting is no reason to give up either:
+    const second = restart(engine, tick)
+    cleared.resolve(undefined)
+    await Promise.all([resync, second, sync])
+    assert.isAtLeast(passes, 2)
+    assert.isTrue(engine.engineOn)
+    assert.deepEqual(errors, [])
+  })
+
+  it('gives the pass after a resync retries of its own', async function () {
+    // A server that is behind uses up the retries, except for the last one:
+    await withoutDelays(async () => {
+      let passes = 0
+      const { engine, errors } = makeSyncEngine(async () => {
+        ++passes
+        if (passes === 11) await restart(engine)
+        if (passes === 13) engine.walletLocalData.highestTxBlockHeight = 9
+      })
+      await engine.syncNetwork(optionsAt('9'))
+      assert.equal(passes, 13)
+      assert.deepEqual(errors, [])
+    })
+  })
+
+  it('ends at once when the core stops the engine during a pass', async function () {
+    const answer = makeDeferred<undefined>()
+    let passes = 0
+    const { engine, errors } = makeSyncEngine(async () => {
+      ++passes
+      await answer.promise
+      throw new Error('no answer')
+    })
+    const sync = engine.syncNetwork(options)
+    await engine.killEngine()
+    answer.resolve(undefined)
+    await sync
+    assert.equal(passes, 1)
+    assert.deepEqual(errors, [])
+  })
+
+  it('ends at once when the core stops the engine between two passes', async function () {
+    let passes = 0
+    const { engine, errors } = makeSyncEngine(async () => {
+      ++passes
+    })
+    // The server is behind, so the sync waits a second for the next pass:
+    const sync = engine.syncNetwork(optionsAt('9'))
+    await tick()
+    const start = Date.now()
+    await engine.killEngine()
+    await sync
+    assert.isBelow(Date.now() - start, 500)
+    assert.equal(passes, 1)
+    assert.deepEqual(errors, [])
+  })
+
+  it('gives way to the sync that follows a pause', async function () {
+    const answers: Array<Deferred<undefined>> = []
+    const { engine, errors } = makeSyncEngine(async () => {
+      const answer = makeDeferred<undefined>()
+      answers.push(answer)
+      await answer.promise
+    })
+    const first = engine.syncNetwork(options)
+    await engine.killEngine()
+    await engine.startEngine()
+    const second = engine.syncNetwork(options)
+    for (const answer of answers) answer.resolve(undefined)
+    await Promise.all([first, second])
+    assert.equal(answers.length, 2)
+    assert.deepEqual(errors, [])
+  })
+
+  it('makes one pass before the first start', async function () {
+    let passes = 0
+    const { engine, errors } = makeSyncEngine(async () => {
+      ++passes
+    })
+    engine.engineOn = false
+    await engine.syncNetwork(options)
+    assert.equal(passes, 1)
+    assert.deepEqual(errors, [])
+  })
+
+  it('gives way to a sync for a newer block', async function () {
+    const { engine, errors } = makeSyncEngine(async () => {})
+    // The server is behind, so each sync waits a second for its next pass:
+    const first = engine.syncNetwork(optionsAt('9'))
+    await tick()
+    const start = Date.now()
+    const second = engine.syncNetwork(optionsAt('10'))
+    await first
+    assert.isBelow(Date.now() - start, 500)
+    await engine.killEngine()
+    await second
+    assert.deepEqual(errors, [])
+  })
+
+  /**
+   * An engine at block 99 that was asked for 100 and did not get there, over
+   * a server that has the block from the third pass after `catchUp`.
+   */
+  function makeLaggingEngine(): {
+    engine: any // A partial fake, so it has no engine type
+    errors: string[]
+    /** Runs the next sync, and says how high it got. */
+    catchUp: (options: object) => Promise<number>
+    duringPass: (task: () => Promise<void>) => void
+  } {
+    let task: (() => Promise<void>) | undefined
+    let passesLeft = Infinity
+    const { engine, errors } = makeSyncEngine(async () => {
+      const engineOn: boolean = engine.engineOn
+      await task?.()
+      if (!engineOn) return
+      const { walletLocalData } = engine
+      walletLocalData.highestTxBlockHeight = --passesLeft > 0 ? 99 : 100
+    })
+    return {
+      engine,
+      errors,
+      async catchUp(options) {
+        task = undefined
+        passesLeft = 3
+        await withoutDelays(async () => {
+          await engine.syncNetwork(options)
+        })
+        return engine.walletLocalData.highestTxBlockHeight
+      },
+      duringPass(next) {
+        task = async () => {
+          task = undefined
+          await next()
+        }
+      }
+    }
+  }
+
+  // What ends the first sync, each at every moment of it:
+  const resync = async (engine: any): Promise<void> => {
+    await restart(engine, async () => {
+      engine.walletLocalData.highestTxBlockHeight = 0
+    })
+  }
+  const stops: Array<[string, (engine: any) => Promise<void>]> = [
+    [
+      'a pause',
+      async engine => {
+        await engine.killEngine()
+      }
+    ],
+    ['a resync', resync],
+    [
+      'a resync during a pause',
+      async engine => {
+        await engine.killEngine()
+        await resync(engine)
+      }
+    ]
+  ]
+  // The first start's old checkpoint, or a change server with nothing new:
+  const restarts: Array<[string, object]> = [
+    ['an older block', optionsAt('90')],
+    ['no sync', optionsAt('90', false)],
+    ['the mempool', optionsAt()]
+  ]
+  for (const [stopName, stop] of stops) {
+    for (const [restartName, restartOptions] of restarts) {
+      const name = `after ${stopName}, when the restart asks for ${restartName}`
+
+      it(`still reaches its block ${name}`, async function () {
+        // During a pass:
+        const first = makeLaggingEngine()
+        first.duringPass(async () => await stop(first.engine))
+        const firstSync = first.engine.syncNetwork(optionsAt('100'))
+        await tick()
+        await first.engine.startEngine()
+        assert.equal(await first.catchUp(restartOptions), 100)
+        await firstSync
+
+        // Between two passes:
+        const second = makeLaggingEngine()
+        const secondSync = second.engine.syncNetwork(optionsAt('100'))
+        await tick()
+        await stop(second.engine)
+        await second.engine.startEngine()
+        assert.equal(await second.catchUp(restartOptions), 100)
+        await secondSync
+
+        // Before the first pass:
+        const third = makeLaggingEngine()
+        await third.engine.killEngine()
+        const thirdSync = third.engine.syncNetwork(optionsAt('100'))
+        await stop(third.engine)
+        await third.engine.startEngine()
+        assert.equal(await third.catchUp(restartOptions), 100)
+        await thirdSync
+        assert.deepEqual(
+          [...first.errors, ...second.errors, ...third.errors],
+          []
+        )
+      })
+    }
+  }
+
+  it('still reaches its block when a newer sync asks for an older one', async function () {
+    const { engine, errors, catchUp } = makeLaggingEngine()
+    const first = engine.syncNetwork(optionsAt('100'))
+    await tick()
+    assert.equal(await catchUp(optionsAt('90')), 100)
+    await first
+    assert.deepEqual(errors, [])
+  })
+
+  const failures: Array<[string, () => Error, number]> = [
+    ['a request fails', () => new Error('no answer'), 1],
+    // These have retries of their own, which can run out:
+    ['the rate limit lasts', () => new RateLimitError('slow down'), 11]
+  ]
+  for (const [failureName, makeError, failedPasses] of failures) {
+    for (const [restartName, restartOptions] of restarts) {
+      it(`still reaches its block after ${failureName}, when the next sync asks for ${restartName}`, async function () {
+        let passes = 0
+        let isFailing = true
+        const { engine, errors } = makeSyncEngine(async () => {
+          ++passes
+          if (isFailing) throw makeError()
+          // The server is behind at first:
+          ++engine.walletLocalData.highestTxBlockHeight
+        })
+        engine.walletLocalData.highestTxBlockHeight = 98
+        await withoutDelays(async () => {
+          await engine.syncNetwork(optionsAt('100'))
+          assert.equal(passes, failedPasses)
+          assert.lengthOf(errors, 1)
+
+          isFailing = false
+          await engine.syncNetwork(restartOptions)
+        })
+        assert.equal(passes, failedPasses + 2)
+        assert.equal(engine.walletLocalData.highestTxBlockHeight, 100)
+      })
+    }
+  }
+
+  it('makes one pass a sync while every request fails', async function () {
+    let passes = 0
+    let fullRatios = 0
+    const { engine, errors } = makeSyncEngine(async () => {
+      ++passes
+      throw new Error('no answer')
+    })
+    engine.syncComplete = false
+    engine.setOneHundoSyncRatio = () => ++fullRatios
+    await engine.syncNetwork(optionsAt('100'))
+    assert.equal(passes, 1)
+
+    // The owed block does not hold back the sync ratio:
+    await engine.syncNetwork(optionsAt('90', false))
+    assert.equal(passes, 2)
+    assert.equal(fullRatios, 1)
+    await engine.syncNetwork(optionsAt())
+    assert.equal(passes, 3)
+    assert.lengthOf(errors, 3)
+  })
+
+  it('gives up a block that a server which answers never reaches', async function () {
+    await withoutDelays(async () => {
+      let passes = 0
+      const { engine, errors } = makeSyncEngine(async () => {
+        ++passes
+      })
+      await engine.syncNetwork(optionsAt('100'))
+      assert.equal(passes, 11)
+      assert.lengthOf(errors, 1)
+
+      // Later syncs are as quick as if it had never been asked for:
+      await engine.syncNetwork(options)
+      assert.equal(passes, 12)
+      await engine.syncNetwork(optionsAt('90', false))
+      await engine.syncNetwork(optionsAt())
+      assert.equal(passes, 12)
+      assert.lengthOf(errors, 1)
+    })
+  })
+
+  it('owes nothing once it has reached its block', async function () {
+    let passes = 0
+    const { engine, errors } = makeSyncEngine(async () => {
+      if (++passes === 1) engine.walletLocalData.highestTxBlockHeight = 100
+    })
+    await engine.syncNetwork(optionsAt('100'))
+    assert.equal(passes, 1)
+
+    // A resync reads the chain again, and waits for no block it once had:
+    await resync(engine)
+    await engine.syncNetwork(options)
+    assert.equal(passes, 2)
+    // Nothing is asked of a server that has nothing new:
+    await engine.syncNetwork(optionsAt('90', false))
+    assert.equal(passes, 2)
+    assert.deepEqual(errors, [])
   })
 })
