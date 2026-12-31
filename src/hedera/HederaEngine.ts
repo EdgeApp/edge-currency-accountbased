@@ -128,6 +128,7 @@ export class HederaEngine extends CurrencyEngine<
   }
 
   async getNewTransactions(): Promise<void> {
+    const { killCount } = this
     let timestamp = this.otherData.latestTimestamp
     const startingTimestamp = Math.floor(Date.now() / 1000)
     const startingProgressDiff = startingTimestamp - parseInt(timestamp)
@@ -136,6 +137,9 @@ export class HederaEngine extends CurrencyEngine<
         const { txs, nextTimestamp } = await this.getTransactionsMirrorNode(
           timestamp
         )
+        // A failed request asks for the same page again, so only this ends
+        // the pass of a stopped engine while the server fails:
+        if (killCount !== this.killCount) return
         this.processTxs(txs)
 
         if (nextTimestamp != null) {
