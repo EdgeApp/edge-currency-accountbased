@@ -1,6 +1,8 @@
 import { expect } from 'chai'
+import { Disklet } from 'disklet'
 import {
   EdgeCurrencyEngineOptions,
+  EdgeIo,
   JsonObject,
   makeFakeIo,
   makeMemoryTxDatabase
@@ -9,6 +11,7 @@ import { describe, it } from 'mocha'
 import type { InitializerConfig } from 'zcash-native'
 
 import { PluginEnvironment } from '../../src/common/innerPlugin'
+import { DATA_STORE_FILE, TRANSACTION_STORE_FILE } from '../../src/common/types'
 import { ZcashEngine } from '../../src/zcash/ZcashEngine'
 import { currencyInfo, networkInfo } from '../../src/zcash/zcashInfo'
 import type { ZcashSynchronizer } from '../../src/zcash/zcashIo'
@@ -98,9 +101,9 @@ interface TestEngine {
 
 async function makeEngine(
   userSettings: JsonObject | undefined,
-  makeSynchronizer: (config: InitializerConfig) => Promise<ZcashSynchronizer>
+  makeSynchronizer: (config: InitializerConfig) => Promise<ZcashSynchronizer>,
+  fakeIo: EdgeIo & { disklet: Disklet } = makeFakeIo()
 ): Promise<TestEngine> {
-  const fakeIo = makeFakeIo()
   const { log, warnings, errors } = makeRecordingLog()
   const configs: InitializerConfig[] = []
 
@@ -1008,6 +1011,56 @@ describe('ZcashEngine custom lightwalletd server', function () {
       expect(test.restarts).equals(1)
       expect(engine.currentSettings).deep.equals(customOff)
     })
+  })
+
+  it('moves the old files into rows', async function () {
+    const fakeIo = makeFakeIo()
+    const { disklet } = fakeIo
+    const address = 'old-address'
+    await disklet.setText(
+      DATA_STORE_FILE,
+      JSON.stringify({ blockHeight: 2000100 })
+    )
+    await disklet.setText(
+      TRANSACTION_STORE_FILE,
+      JSON.stringify({
+        '': [
+          {
+            blockHeight: 2000050,
+            currencyCode: 'ZEC',
+            date: 1690000000,
+            isSend: false,
+            memos: [],
+            nativeAmount: '1000',
+            networkFee: '1000',
+            networkFees: [],
+            ourReceiveAddresses: [address],
+            signedTx: '',
+            tokenId: null,
+            txid: 'aa',
+            walletId: 'wallet-1'
+          }
+        ]
+      })
+    )
+    const { engine } = await makeEngine(
+      customOff,
+      async () => makeFakeSynchronizer().synchronizer,
+      fakeIo
+    )
+    expect(await disklet.list('txEngineFolder')).deep.equals({})
+    expect(engine.walletLocalData.blockHeight).equals(2000100)
+    const [tx] = await engine.getTransactions({ tokenId: null })
+    expect(tx.txid).equals('aa')
+    expect(tx.ourReceiveAddresses).deep.equals([])
+
+    const { txDatabase } = engine
+    if (txDatabase == null) throw new Error('Missing database')
+    const rows = [
+      await txDatabase.getTxs(),
+      await txDatabase.findRows('txDetail', {})
+    ]
+    expect(JSON.stringify(rows)).includes('"aa"').and.not.includes(address)
   })
 
   it('leaves the viewing key out of a log export', async function () {
