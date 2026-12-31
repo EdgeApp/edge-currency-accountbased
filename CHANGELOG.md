@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: (XRP) Stopping a wallet that never connected no longer throws or leaves a connection open
+
 ## 4.111.1 (2026-12-26)
 
 - added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release. The published library behaves the same.
