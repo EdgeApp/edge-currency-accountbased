@@ -249,6 +249,8 @@ export interface ChainIndexEntry {
   blockHeight: number
   /** As this engine spells them in JSON. Empty when the row is damaged. */
   safeTokenIds: string[]
+  /** False for one the core stored and this engine never saved. */
+  hasDetail: boolean
 }
 
 interface ChainIndexRow {
@@ -256,6 +258,7 @@ interface ChainIndexRow {
   date: number
   blockHeight: number
   nativeAmounts: string | null
+  hasDetail: number
 }
 
 const asNativeAmounts = asMaybe(asJSON(asObject(asString)), () => ({}))
@@ -269,7 +272,8 @@ export async function readChainIndex(
 ): Promise<{ entries: ChainIndexEntry[]; cursor?: ChainCursor }> {
   const rows = await db.runSql<ChainIndexRow>`
     SELECT txid, date, block_height AS blockHeight,
-      json_extract(doc, '$.nativeAmounts') AS nativeAmounts
+      json_extract(doc, '$.nativeAmounts') AS nativeAmounts,
+      txid IN (SELECT key FROM ${db.txDetail}) AS hasDetail
     FROM ${db.tx_chain}
     WHERE date < ${after.date}
       OR (date = ${after.date} AND txid < ${after.txid})
@@ -277,9 +281,10 @@ export async function readChainIndex(
     LIMIT ${PAGE_SIZE}`
   const last = rows[rows.length - 1]
   return {
-    entries: rows.map(({ txid, blockHeight, nativeAmounts }) => ({
+    entries: rows.map(({ txid, blockHeight, hasDetail, nativeAmounts }) => ({
       txid,
       blockHeight,
+      hasDetail: hasDetail === 1,
       safeTokenIds: Object.keys(asNativeAmounts(nativeAmounts))
     })),
     cursor:

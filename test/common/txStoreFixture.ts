@@ -205,6 +205,17 @@ export function db(fixture: Fixture): EdgeTxDatabase {
   return fixture.txDatabase
 }
 
+/**
+ * A database with some methods replaced. The rest, and the table handles the
+ * engine's declaration adds later, come from the original.
+ */
+export function overrideDatabase(
+  txDatabase: EdgeTxDatabase,
+  overrides: Partial<EdgeTxDatabase>
+): EdgeTxDatabase {
+  return Object.assign(Object.create(txDatabase), overrides)
+}
+
 export function makeTx(
   overrides: Partial<EdgeTransaction> & { tokenId: EdgeTokenId }
 ): EdgeTransaction {
