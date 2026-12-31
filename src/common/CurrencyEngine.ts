@@ -150,6 +150,14 @@ export class CurrencyEngine<
   private readonly storedOnlyTxids: Map<string, Set<string>> = new Map()
 
   /**
+   * Transactions by asset whose stored copy has none of the detail this
+   * engine writes. The core stores a report as soon as it hears of one, so a
+   * stop before the next save leaves only the core's copy. The next report
+   * has the detail, and is worth taking even when it changes nothing else.
+   */
+  private readonly undetailedTxids: Map<string, Set<string>> = new Map()
+
+  /**
    * The length at which a list that could not be trimmed to its limit is
    * worth trimming again, by asset.
    */
@@ -483,11 +491,11 @@ export class CurrencyEngine<
 
       const wanted: string[] = []
       for (const entry of page.entries) {
-        const { safeTokenIds } = entry
+        const { hasDetail, safeTokenIds } = entry
         // A damaged row is read too, which is what logs it:
         if (safeTokenIds.length === 0 || safeTokenIds.some(hasRoom)) {
           wanted.push(entry.txid)
-        } else {
+        } else if (hasDetail) {
           for (const safeTokenId of safeTokenIds) {
             this.markStoredOnly(safeTokenId, entry)
           }
@@ -597,6 +605,11 @@ export class CurrencyEngine<
       // names the chain asset for every token transfer, so reading that
       // too would invent an `EdgeTransaction` the engine never had.
       for (const tokenId of tx.nativeAmounts.keys()) {
+        this.markDetailed(
+          tokenId ?? '',
+          tx.txid,
+          detail?.assets?.[tokenId ?? ''] != null
+        )
         const list = stored.get(tokenId ?? '') ?? []
         if (list.length >= MAX_TRANSACTIONS) {
           this.markStoredOnly(tokenId ?? '', tx)
@@ -624,14 +637,30 @@ export class CurrencyEngine<
     }
   }
 
-  /** One with no block yet is left out, since its block is still news. */
+  private markDetailed(
+    safeTokenId: string,
+    txid: string,
+    hasDetail: boolean
+  ): void {
+    const txids = this.undetailedTxids.get(safeTokenId) ?? new Set()
+    if (hasDetail) txids.delete(normalizeAddress(txid))
+    else txids.add(normalizeAddress(txid))
+    this.undetailedTxids.set(safeTokenId, txids)
+  }
+
+  /**
+   * One with no block yet is left out, since its block is still news, and so
+   * is one with no detail, since the next report brings it.
+   */
   private markStoredOnly(
     safeTokenId: string,
     { blockHeight, txid }: { blockHeight: number; txid: string }
   ): void {
     if (blockHeight <= 0) return
+    const key = normalizeAddress(txid)
+    if (this.undetailedTxids.get(safeTokenId)?.has(key) === true) return
     const txids = this.storedOnlyTxids.get(safeTokenId) ?? new Set()
-    txids.add(normalizeAddress(txid))
+    txids.add(key)
     this.storedOnlyTxids.set(safeTokenId, txids)
   }
 
@@ -640,8 +669,9 @@ export class CurrencyEngine<
    *
    * A report that arrived before its stored copy was read is compared with
    * it now, by the rule `addTransaction` follows: the stored copy stays
-   * unless the report changes something. Any other copy in memory came from
-   * the database, or has been compared, and is the newer one.
+   * unless the report changes something, or the stored copy has no detail of
+   * this engine's. Any other copy in memory came from the database, or has
+   * been compared, and is the newer one.
    */
   private mergeStoredTransactions(
     safeTokenId: string,
@@ -652,6 +682,7 @@ export class CurrencyEngine<
     const indexes = new Map<string, number>()
     list.forEach((tx, i) => indexes.set(normalizeAddress(tx.txid), i))
     const uncompared = this.uncomparedTxids.get(safeTokenId)
+    const undetailed = this.undetailedTxids.get(safeTokenId)
 
     for (const transaction of stored) {
       this.highestSeenCheckpoint = this.selectSeenTxCheckpoint(
@@ -664,11 +695,12 @@ export class CurrencyEngine<
       if (index == null) {
         if (list.length < MAX_TRANSACTIONS) list.push(transaction)
         else this.markStoredOnly(safeTokenId, transaction)
-      } else if (
-        uncompared?.has(txid) === true &&
-        !hasTransactionChanged(transaction, list[index])
-      ) {
-        list[index] = transaction
+      } else if (uncompared?.has(txid) === true) {
+        // The core's own copy of this same report must not replace it:
+        if (undetailed?.delete(txid) === true) continue
+        if (!hasTransactionChanged(transaction, list[index])) {
+          list[index] = transaction
+        }
       }
     }
 
@@ -813,9 +845,11 @@ export class CurrencyEngine<
     const idx = this.findTransaction(tokenId, txid)
 
     const safeTokenId = tokenId ?? ''
+    const undetailed = this.undetailedTxids.get(safeTokenId)
     // if transaction doesn't exist in database
     if (idx === -1) {
       if (this.storedOnlyTxids.get(safeTokenId)?.has(txid) === true) return
+      undetailed?.delete(txid)
       // if currency's transactionList is uninitialized then initialize
       if (typeof this.transactionList[safeTokenId] === 'undefined') {
         this.transactionList[safeTokenId] = []
@@ -848,7 +882,11 @@ export class CurrencyEngine<
       const transactionsArray = this.transactionList[safeTokenId]
       const edgeTx = transactionsArray[idx]
 
-      if (hasTransactionChanged(edgeTx, edgeTransaction)) {
+      const addsDetail =
+        undetailed?.has(txid) === true &&
+        edgeTransaction.blockHeight >= edgeTx.blockHeight
+      if (addsDetail || hasTransactionChanged(edgeTx, edgeTransaction)) {
+        undetailed?.delete(txid)
         this.log(
           `addTransaction: update ${edgeTransaction.txid} height:${edgeTransaction.blockHeight}`
         )
@@ -1397,6 +1435,7 @@ export class CurrencyEngine<
     this.dirtyTxids.clear()
     this.uncomparedTxids.clear()
     this.storedOnlyTxids.clear()
+    this.undetailedTxids.clear()
     this.trimLimits.clear()
     this.refusedTxids.clear()
     this.transactionEvents = []
