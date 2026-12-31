@@ -1,3 +1,4 @@
+import { ApiPromise, WsProvider } from '@polkadot/api'
 import { expect } from 'chai'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 import { Client } from 'xrpl'
@@ -46,7 +47,7 @@ class FakeConnection {
 /** An engine with only the members its start and kill reach. */
 function makeEngine(
   prototype: object,
-  tools: FakeConnection | RippleTools
+  tools: FakeConnection | PolkadotTools | RippleTools
 ): any {
   return Object.assign(Object.create(prototype), {
     addToLoop: () => {},
@@ -294,5 +295,44 @@ describe('an XRP connection', function () {
     second.resolve(undefined)
     await start
     expect([opened, closed]).deep.equals([2, 2])
+  })
+})
+
+describe('a Polkadot connection', function () {
+  const { create } = ApiPromise
+
+  afterEach(function () {
+    ApiPromise.create = create
+  })
+
+  it('is shared by two starts, and closed by the last stop', async function () {
+    let opened = 0
+    let closed = 0
+    const answer = makeDeferred<undefined>()
+    ApiPromise.create = async options => {
+      await (options?.provider as WsProvider).disconnect()
+      ++opened
+      await answer.promise
+      const api = {
+        consts: { balances: { existentialDeposit: 1 } },
+        disconnect: async () => ++closed
+      }
+      return api as unknown as ApiPromise
+    }
+    const tools = new PolkadotTools({
+      // Nothing listens here, and the fake above never connects:
+      networkInfo: { rpcNodes: ['ws://127.0.0.1:1'] }
+    } as any)
+    const engine = makeEngine(PolkadotEngine.prototype, tools)
+
+    const starts = [engine.startEngine()]
+    await engine.killEngine()
+    starts.push(engine.startEngine())
+    answer.resolve(undefined)
+    await Promise.all(starts)
+    expect(engine.engineOn).equals(true)
+    expect([opened, closed]).deep.equals([1, 0])
+    await engine.killEngine()
+    expect(closed).equals(1)
   })
 })
