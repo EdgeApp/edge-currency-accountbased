@@ -270,6 +270,39 @@ describe('engine transaction store', function () {
     expect(engine.transactionList[''].length).equals(6)
   })
 
+  it('does not save a transaction whose count alone moved', async function () {
+    const height = 19000000
+    const fixture = await makeStoreFixture()
+    const { engine } = fixture
+    engine.currencyInfo = { ...engine.currencyInfo, requiredConfirmations: 3 }
+    engine.walletLocalData.blockHeight = height
+    engine.addTransaction(null, makeTx({ tokenId: null, blockHeight: height }))
+    await engine.save()
+
+    const reported: Array<EdgeTransaction['confirmations']> = []
+    engine.currencyEngineCallbacks = {
+      ...engine.currencyEngineCallbacks,
+      onTransactions(events) {
+        for (const { transaction } of events) {
+          reported.push(transaction.confirmations)
+        }
+      }
+    }
+    engine.sendTransactionEvents()
+    reported.length = 0
+
+    engine.updateBlockHeight(height + 1)
+    expect(reported).deep.equals([2])
+    expect(engine.dirtyTxids.size).equals(0)
+
+    engine.updateBlockHeight(height + 2)
+    expect(reported).deep.equals([2, 'confirmed'])
+    expect(engine.dirtyTxids.size).equals(1)
+    await engine.save()
+    const later = await fixture.restart()
+    expect(later.transactionList[''][0].confirmations).equals('confirmed')
+  })
+
   it('imports a wallet that already has files on disk', async function () {
     const fixture = await makeStoreFixture({
       legacyTxs: [
