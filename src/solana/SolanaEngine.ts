@@ -820,8 +820,14 @@ export class SolanaEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
+    const { killCount } = this
     this.startRequested = true
     await this.tools.connectClient()
+    // The core stopped the engine during the connect, so it stays off:
+    if (killCount !== this.killCount) {
+      await this.tools.disconnectClient()
+      return
+    }
     // The tools count the engines that use their clients, so hold only one:
     if (this.hasClient) await this.tools.disconnectClient()
     this.hasClient = true
