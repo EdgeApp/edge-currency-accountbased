@@ -199,8 +199,10 @@ export class CurrencyEngine<
   protected settleTimeout = SETTLE_TIMEOUT_MILLISECONDS
 
   /**
-   * True for an engine whose sync passes compare `killCount` before they
-   * write, so that one still running at a resync cannot affect the new state.
+   * True for an engine whose transaction history passes compare `killCount`
+   * before they write. A stale cursor or row from one still running at a
+   * resync would leave a gap in the new history. A balance or height that
+   * arrives late does no harm, so those passes need not compare it.
    */
   protected readonly dropsStalePasses: boolean = false
 
