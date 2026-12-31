@@ -355,6 +355,35 @@ describe('importFromDisklet', function () {
     }
   })
 
+  it('names the file it could not read when the database fails too', async function () {
+    const disklet = makeMemoryDisklet()
+    await writeLegacyFiles(disklet, { '': legacyTxs }, legacyState)
+    const txDatabase = await freshDatabase()
+    const { log, lines } = makeRecordingLog()
+    let caught: unknown
+    await runImport(
+      {
+        ...disklet,
+        getText: async () => {
+          throw new Error('EIO')
+        }
+      },
+      {
+        ...txDatabase,
+        putRows: async () => {
+          throw new Error('disk full')
+        }
+      },
+      { log }
+    ).catch((error: unknown) => {
+      caught = error
+    })
+    expect(String(caught)).includes('disk full')
+    expect(lines.map(line => line.text)).deep.equals([
+      `Could not read ${DATA_STORE_FILE} on attempt 1 of 3: Error: EIO`
+    ])
+  })
+
   it('starts without a file that never becomes readable', async function () {
     const disklet = makeMemoryDisklet()
     await writeLegacyFiles(disklet, { '': legacyTxs }, legacyState)

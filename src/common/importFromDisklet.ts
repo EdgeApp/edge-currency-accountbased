@@ -157,13 +157,14 @@ export async function importFromDisklet(
         losses.push({ what, reason: error })
         return
       }
-      await db.putRows([
-        { table: 'meta', rows: [{ id: ATTEMPTS_KEY, count: attempt }] }
-      ])
+      // First, since the count below can fail too, with an error of its own:
       log.error(
         `Could not read ${what} on attempt ${attempt} of ${MAX_READ_ATTEMPTS}:`,
         error
       )
+      await db.putRows([
+        { table: 'meta', rows: [{ id: ATTEMPTS_KEY, count: attempt }] }
+      ])
       throw error
     }
   }
