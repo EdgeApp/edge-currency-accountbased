@@ -78,6 +78,12 @@ export interface EdgeTransactionsBlockHeightTuple {
    */
   includesInternal?: boolean
   /**
+   * The normalized ids of spends whose gas details the source could not give,
+   * so their rows lack the fee. Such a row corrects no amount that only the
+   * database holds.
+   */
+  incompleteTxids?: Set<string>
+  /**
    * Set when the internal-transaction source failed for this pass. The rows
    * are external-only, so the engine applies just the ones it has never seen
    * (or still holds as unconfirmed) and keeps the query window open, letting
@@ -611,8 +617,14 @@ export class EthereumNetwork {
           continue
         }
         syncedTokenIds.push(tokenId)
+        // Not every source has internal transactions, or says that it lacks
+        // them, so only amounts known to include them correct an old one:
+        const { includesInternal, incompleteTxids } = tuple
         for (const tx of tuple.edgeTransactions) {
-          this.ethEngine.addTransaction(tokenId, tx)
+          const isWhole =
+            includesInternal === true &&
+            incompleteTxids?.has(normalizeAddress(tx.txid)) !== true
+          this.ethEngine.addTransaction(tokenId, tx, undefined, isWhole)
         }
         this.ethEngine.walletLocalData.lastTransactionQueryHeight[safeTokenId] =
           preUpdateBlockHeight
@@ -704,15 +716,8 @@ export class EthereumNetwork {
       return
     }
 
-    const safeTokenId = tokenId ?? ''
     for (const tx of transactions) {
-      const index =
-        this.ethEngine.txIdMap[safeTokenId]?.[normalizeAddress(tx.txid)]
-      const known =
-        index == null
-          ? undefined
-          : this.ethEngine.transactionList[safeTokenId]?.[index]
-      if (known == null || known.blockHeight === 0) {
+      if (!this.ethEngine.hasSettledCopy(tokenId, tx.txid)) {
         this.ethEngine.addTransaction(tokenId, tx)
       }
     }

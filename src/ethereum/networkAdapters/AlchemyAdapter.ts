@@ -14,7 +14,11 @@ import { EdgeTokenId, EdgeTransaction, JsonObject } from 'edge-core-js/types'
 import parse from 'url-parse'
 
 import { asMaybeContractLocation } from '../../common/tokenHelpers'
-import { decimalToHex, hexToDecimal } from '../../common/utils'
+import {
+  decimalToHex,
+  hexToDecimal,
+  normalizeAddress
+} from '../../common/utils'
 import { EthereumEngine } from '../EthereumEngine'
 import {
   EdgeTransactionsBlockHeightTuple,
@@ -241,6 +245,11 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
           }
         }
         const txDetails = await this.fetchTxDetails(baseUrl, [...spendTxids])
+        const incompleteTxids = new Set(
+          [...spendTxids]
+            .filter(txid => !txDetails.has(txid))
+            .map(normalizeAddress)
+        )
 
         const edgeTransactions = [
           ...processAlchemyTransfers(
@@ -258,16 +267,17 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
         ]
         return {
           server: hostname,
-          result: { edgeTransactions, includesInternal }
+          result: { edgeTransactions, includesInternal, incompleteTxids }
         }
       })
-      const { edgeTransactions, includesInternal } = result
+      const { edgeTransactions, includesInternal, incompleteTxids } = result
 
       const edgeTransactionsBlockHeightTuple: EdgeTransactionsBlockHeightTuple =
         {
           blockHeight: startBlock,
           edgeTransactions,
-          includesInternal
+          includesInternal,
+          incompleteTxids
         }
       const maxBlockHeight = edgeTransactions.reduce((max, tx) => {
         return Math.max(max, tx.blockHeight)
