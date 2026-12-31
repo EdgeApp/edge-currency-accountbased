@@ -73,8 +73,8 @@ export class RippleTools implements EdgeCurrencyTools {
    */
   rippleApi!: Client
 
-  /** The wallets that want a connection, whether or not there is one. */
-  rippleApiSubscribers: { [walletId: string]: boolean }
+  /** The engine starts that want a connection, whether or not there is one. */
+  rippleApiSubscribers: { [subscriberId: string]: boolean }
 
   accountTrustLineCache: Map<string, Set<string>>
   makeClient: (server: string) => Client
@@ -129,21 +129,21 @@ export class RippleTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
-  /** Subscribes a wallet, and waits for the shared connection. */
-  async connectApi(walletId: string): Promise<void> {
-    this.rippleApiSubscribers[walletId] = true
+  /** Subscribes one start of a wallet, and waits for the shared connection. */
+  async connectApi(subscriberId: string): Promise<void> {
+    this.rippleApiSubscribers[subscriberId] = true
     await this.joinConnection()
   }
 
   /**
-   * Unsubscribes a wallet, and closes the connection after the last one.
+   * Ends one subscription, and closes the connection after the last one.
    * This may only touch `rippleApiSubscribers` and `connection`, since
    * `test/common/failedStart.test.ts`, which arrives with the transaction
    * database work, calls it on an object that has only the first.
    */
-  async disconnectApi(walletId: string): Promise<void> {
+  async disconnectApi(subscriberId: string): Promise<void> {
     // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
-    delete this.rippleApiSubscribers[walletId]
+    delete this.rippleApiSubscribers[subscriberId]
     if (Object.keys(this.rippleApiSubscribers).length > 0) return
 
     const { connection } = this
