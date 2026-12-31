@@ -387,6 +387,7 @@ export class TronEngine extends CurrencyEngine<
   }
 
   async queryTransactionsInnerLoop(): Promise<void> {
+    const { killCount } = this
     try {
       // See if we need to add new data to the existing EdgeTransactions on disk
       if (this.otherData.txListReset) {
@@ -399,9 +400,11 @@ export class TronEngine extends CurrencyEngine<
         this.walletLocalDataDirty = true
       }
       await this.fetchTrxTransactions()
+      if (killCount !== this.killCount) return
       this.syncTracker.updateHistoryRatio(null, 1)
 
       await this.fetchTrc20Transactions()
+      if (killCount !== this.killCount) return
       this.syncTracker.setHistoryRatios(this.enabledTokenIds, 1)
 
       this.sendTransactionEvents()
@@ -412,9 +415,11 @@ export class TronEngine extends CurrencyEngine<
   }
 
   async fetchTrxTransactions(): Promise<void> {
+    // A long pass ends when the engine stops, since a resync waits for it:
+    const { killCount } = this
     let complete = false
 
-    while (!complete) {
+    while (!complete && killCount === this.killCount) {
       complete = await this.fetchTransactions(
         'mainnet',
         asTransaction,
@@ -424,9 +429,10 @@ export class TronEngine extends CurrencyEngine<
   }
 
   async fetchTrc20Transactions(): Promise<void> {
+    const { killCount } = this
     let complete = false
 
-    while (!complete) {
+    while (!complete && killCount === this.killCount) {
       complete = await this.fetchTransactions(
         'trc20',
         asTRC20Transaction,
@@ -440,6 +446,7 @@ export class TronEngine extends CurrencyEngine<
     cleaner: Cleaner<T>,
     processor: (tx: T) => Promise<TxQueryCache> | TxQueryCache
   ): Promise<boolean> {
+    const { killCount } = this
     const typePath = type === 'trc20' ? type : ''
     const timestamp = this.otherData.txQueryCache[type].timestamp
 
@@ -454,6 +461,7 @@ export class TronEngine extends CurrencyEngine<
     }
 
     for (const tx of data) {
+      if (killCount !== this.killCount) return false
       if (tx == null) continue
       const { timestamp: newTimestamp, txid } = await processor(tx)
       this.otherData.txQueryCache[type].txid = txid
