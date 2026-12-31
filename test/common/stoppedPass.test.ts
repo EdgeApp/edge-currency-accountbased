@@ -6,6 +6,7 @@ import { AlgorandEngine } from '../../src/algorand/AlgorandEngine'
 import { CardanoEngine } from '../../src/cardano/CardanoEngine'
 import { MidgardEngine } from '../../src/cosmos/engine/MidgardEngine'
 import { EosEngine } from '../../src/eos/EosEngine'
+import { FioEngine } from '../../src/fio/FioEngine'
 import { HederaEngine } from '../../src/hedera/HederaEngine'
 import { PolkadotEngine } from '../../src/polkadot/PolkadotEngine'
 import { SolanaEngine } from '../../src/solana/SolanaEngine'
@@ -13,6 +14,7 @@ import { StellarEngine } from '../../src/stellar/StellarEngine'
 import { TonEngine } from '../../src/ton/TonEngine'
 import { TronEngine } from '../../src/tron/TronEngine'
 import { fakeLog } from '../fake/fakeLog'
+import fioactions from '../fixtures/fioactions.json'
 
 type Request = () => Promise<unknown>
 
@@ -73,6 +75,11 @@ const engines: Array<{
         otherData: { hederaAccount: '0.0.1', latestTimestamp: '5' }
       }),
     run: engine => engine.getNewTransactions()
+  },
+  {
+    name: 'FioEngine',
+    make: request => makeFioEngine(request),
+    run: engine => engine.checkTransactionsInnerLoop()
   }
 ]
 
@@ -290,6 +297,12 @@ const longPasses: Array<{
     },
     run: engine => engine.checkTransactionsInnerLoop()
   },
+  {
+    name: 'FIO',
+    answer: n => ({ actions: [{ ...fioactions.input[0], block_num: n }] }),
+    make: request => makeFioEngine(request),
+    run: engine => engine.checkTransactionsInnerLoop()
+  },
   ...(['getIncomingTransactions', 'getOutgoingTransactions'] as const).map(
     name => ({
       name: `EOS ${name}`,
@@ -320,6 +333,21 @@ const longPasses: Array<{
     })
   )
 ]
+
+/** Every node says it has a long history, and `request` gets its pages. */
+function makeFioEngine(request: Request): any {
+  return makeEngine(FioEngine.prototype, {
+    actor: 'me',
+    error: () => {},
+    networkInfo: { historyNodeUrls: Array(10).fill('') },
+    otherData: { highestTxHeight: 0 },
+    processTransaction: (action: any) => action.block_num,
+    requestHistory: async (_node: number, params: { pos: number }) =>
+      params.pos === -1
+        ? { actions: [{ ...fioactions.input[0], account_action_seq: 10000 }] }
+        : await request()
+  })
+}
 
 function makeSolanaEngine(connection: object, txQueryLimit = 1000): any {
   return makeEngine(SolanaEngine.prototype, {
