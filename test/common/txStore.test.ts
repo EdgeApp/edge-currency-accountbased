@@ -1088,6 +1088,48 @@ describe('chain documents', function () {
     })
   }
 
+  for (const [field, value] of [
+    ['blockHeight', '"high"'],
+    ['date', '"yesterday"'],
+    ['isSend', '"yes"'],
+    ['memos', '"hello"'],
+    ['ourReceiveAddresses', 'null']
+  ]) {
+    it(`logs and skips one with a damaged ${field}`, async function () {
+      const { log, errors } = makeRecordingLog()
+      const fixture = await makeStoreFixture({ log })
+      fixture.engine.addTransaction(null, makeTx({ tokenId: null }))
+      fixture.engine.addTransaction(
+        null,
+        makeTx({ tokenId: null, txid: '0xa' })
+      )
+      await fixture.engine.save()
+
+      // The core refuses to store one like this, so change it on the way out:
+      const { runSql } = db(fixture)
+      Object.assign(db(fixture), {
+        runSql: async (...args: Parameters<typeof runSql>) => {
+          const rows = await runSql<{ txid: string; doc?: string }>(...args)
+          return rows.map(row =>
+            row.doc == null || row.txid !== '0xdeadbeef'
+              ? row
+              : {
+                  ...row,
+                  doc: JSON.stringify({
+                    ...JSON.parse(row.doc),
+                    [field]: JSON.parse(value)
+                  })
+                }
+          )
+        }
+      })
+      const engine = await fixture.restart()
+      expect(engine.transactionList[''].map(tx => tx.txid)).deep.equals(['0xa'])
+      expect(errors.length).equals(1)
+      expect(errors[0]).includes('0xdeadbeef')
+    })
+  }
+
   it('stores nothing the user chose for a transaction they sent', async function () {
     const fixture = await makeStoreFixture()
     await fixture.engine.saveTx(
