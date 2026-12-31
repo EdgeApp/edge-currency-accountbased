@@ -398,7 +398,7 @@ export class SuiEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
-    this.addToLoop('queryBalance', ADDRESS_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBalance', ADDRESS_POLL_MILLISECONDS)
     this.addToLoop('queryTransactions', ADDRESS_POLL_MILLISECONDS)
     await super.startEngine()
   }

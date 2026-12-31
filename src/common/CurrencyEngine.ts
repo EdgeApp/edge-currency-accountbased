@@ -75,6 +75,7 @@ const SAVE_BATCH_SIZE = 250
 const DROPPED_TX_TIME_GAP = 3600 * 24 // 1 Day
 
 const SETTLE_TIMEOUT_MILLISECONDS = 30000
+const STATUS_SETTLE_TIMEOUT_MILLISECONDS = 5000
 
 interface TxidList {
   [tokenId: string]: string[]
@@ -207,6 +208,9 @@ export class CurrencyEngine<
   /** The longest a resync waits for sync passes that are still running. */
   protected settleTimeout = SETTLE_TIMEOUT_MILLISECONDS
 
+  /** The same for the tasks that only read a status, which can hang. */
+  protected statusSettleTimeout = STATUS_SETTLE_TIMEOUT_MILLISECONDS
+
   /**
    * True for an engine whose transaction history passes compare `killCount`
    * before they write. A stale cursor or row from one still running at a
@@ -239,6 +243,10 @@ export class CurrencyEngine<
   currencyInfo: EdgeCurrencyInfo
   currentSettings: any
   private readonly tasks = new Map<string, PeriodicTask>()
+
+  /** The delays of the tasks a resync waits for only briefly, by name. */
+  private readonly statusTasks = new Map<string, number>()
+
   walletId: string
   log: EdgeLog
   warn: (message: string, e?: Error) => void
@@ -1417,13 +1425,32 @@ export class CurrencyEngine<
   protected addToLoop(
     name: string,
     msGap: number,
+    callback?: () => Promise<void> | undefined
+  ): void {
+    if (this.tasks.get(name) != null) return
+    this.setTask(name, msGap, callback)
+  }
+
+  /**
+   * Schedules a periodic task that only reads the state of the network or the
+   * account, such as a balance, a block height or a fee. A resync goes on past
+   * one that hangs, so it must write no transactions, and nothing that says how
+   * far the history has been read.
+   */
+  protected addStatusToLoop(name: string, msGap: number): void {
+    if (this.tasks.get(name) != null) return
+    this.statusTasks.set(name, msGap)
+    this.setTask(name, msGap)
+  }
+
+  private setTask(
+    name: string,
+    msGap: number,
     callback: () => Promise<void> | undefined = async () => {
       // @ts-expect-error
       await this[name]()
     }
   ): void {
-    if (this.tasks.get(name) != null) return
-
     const onError = (error: unknown): void => {
       this.log(name + ': ' + String(error))
     }
@@ -1435,6 +1462,7 @@ export class CurrencyEngine<
   protected removeFromLoop(name: string): void {
     this.tasks.get(name)?.stop()
     this.tasks.delete(name)
+    this.statusTasks.delete(name)
   }
 
   // Called by EthereumNetwork
@@ -1677,8 +1705,39 @@ export class CurrencyEngine<
    * find when they finish. A request that hangs holds up a resync no longer
    * than the limit, and then fails it: the pass would write its old cursor
    * into the cleared state, and the history before it would never come back.
+   *
+   * A late balance, height or fee leaves no such gap, so one that hangs is
+   * left behind after a short wait, which keeps the answers of the others out
+   * of the cleared state. The status tasks then start over: the resync clears
+   * the balance, and a task that hangs would never read it again.
    */
   private async settleTasks(): Promise<void> {
+    const hung = new Error('A status request is still running')
+    const running = new Set(this.statusTasks.keys())
+    try {
+      await timeout(
+        Promise.all(
+          [...running].map(async name => {
+            await this.tasks.get(name)?.settled()
+            running.delete(name)
+          })
+        ),
+        this.statusSettleTimeout,
+        hung
+      )
+    } catch (error: unknown) {
+      if (error !== hung) throw error
+      this.log.warn(
+        `Status requests are still running, so the status tasks start over: ${[
+          ...running
+        ].join(', ')}`
+      )
+      for (const [name, msGap] of this.statusTasks) {
+        this.tasks.get(name)?.stop()
+        this.setTask(name, msGap)
+      }
+    }
+
     const stillRunning = new Error(
       'A sync pass is still running. Try the resync again.'
     )

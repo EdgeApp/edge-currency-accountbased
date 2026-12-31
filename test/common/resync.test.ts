@@ -219,6 +219,105 @@ describe('resyncBlockchain', function () {
     await engine.killEngine()
   })
 
+  it('goes on past a balance request that never ends, and asks again', async function () {
+    const { log, warnings } = makeRecordingLog()
+    const fixture = await makeStoreFixture({ log })
+    const { engine } = fixture
+    const raw = engine as any
+    const answers: Array<Deferred<string>> = []
+    raw.queryBalance = async () => {
+      const answer = makeDeferred<string>()
+      answers.push(answer)
+      engine.updateBalance(null, await answer.promise)
+    }
+    raw.statusSettleTimeout = 5
+    raw.queryHeight = async () => {}
+    raw.addStatusToLoop('queryHeight', 60000)
+    raw.addStatusToLoop('queryBalance', 1)
+    await engine.startEngine()
+    engine.addTransaction(null, makeTx({ tokenId: null }))
+    engine.updateBalance(null, '100')
+
+    await engine.resyncBlockchain()
+    // The log names the request that hangs, and no other:
+    expect(warnings.filter(text => text.includes('still running'))).deep.equals(
+      [
+        'Status requests are still running, so the status tasks start over: queryBalance'
+      ]
+    )
+    expect(engine.transactionList).deep.equals({})
+    expect(engine.getBalance({ tokenId: null })).equals('0')
+    expect(engine.engineOn).equals(true)
+
+    // The cleared balance comes back, though the first request still hangs:
+    expect(answers.length).equals(2)
+    answers[1].resolve('200')
+    await tick()
+    expect(engine.getBalance({ tokenId: null })).equals('200')
+    expect(answers.length).equals(3)
+
+    // The old request can still answer, and its loop does not go on:
+    answers[0].resolve('200')
+    await tick()
+    expect(answers.length).equals(3)
+    await engine.killEngine()
+  })
+
+  it('forgets the answer of a balance request that was running', async function () {
+    const { engine } = await makeStoreFixture()
+    const raw = engine as any
+    const answer = makeDeferred<string>()
+    let passes = 0
+    raw.queryBalance = async () => {
+      if (++passes > 1) return
+      engine.updateBalance(null, await answer.promise)
+    }
+    raw.addStatusToLoop('queryBalance', 60000)
+    await engine.startEngine()
+
+    const resync = engine.resyncBlockchain()
+    await tick()
+    answer.resolve('100')
+    await resync
+    expect(engine.getBalance({ tokenId: null })).equals('0')
+    // The task goes on, and asks again at once:
+    expect(passes).equals(2)
+    await engine.killEngine()
+  })
+
+  it('waits for the history beside a balance request that never ends', async function () {
+    const { engine } = await makeStoreFixture()
+    const raw = engine as any
+    raw.settleTimeout = 5
+    raw.statusSettleTimeout = 5
+    raw.queryBalance = async () => await new Promise(() => {})
+    raw.syncLoop = async () => await new Promise(() => {})
+    raw.addStatusToLoop('queryBalance', 60000)
+    raw.addToLoop('syncLoop', 60000)
+    await engine.startEngine()
+    let error: unknown
+    await engine.resyncBlockchain().catch((e: unknown) => {
+      error = e
+    })
+    expect(String(error)).includes('still running')
+    await engine.killEngine()
+  })
+
+  it('does not bring back a balance task that was removed', async function () {
+    const { engine } = await makeStoreFixture()
+    const raw = engine as any
+    let passes = 0
+    raw.queryBalance = async () => {
+      ++passes
+    }
+    raw.addStatusToLoop('queryBalance', 60000)
+    await engine.startEngine()
+    raw.removeFromLoop('queryBalance')
+    await engine.resyncBlockchain()
+    expect(passes).equals(1)
+    await engine.killEngine()
+  })
+
   it('fails and keeps everything when a pass never ends', async function () {
     const { engine } = await makeStoreFixture()
     const raw = engine as any
@@ -260,4 +359,87 @@ describe('the engines that drop a stale pass', function () {
     const { engine } = await makeStoreFixture()
     expect((engine as any).dropsStalePasses).equals(false)
   })
+})
+
+describe('the tasks a resync waits for', function () {
+  // Each writes transactions, or how far the history has been read:
+  const cases: Array<
+    [keyof typeof plugins, object, string[], ((raw: any) => void)?]
+  > = [
+    ['algorand', {}, ['queryTransactions']],
+    ['axelar', { bech32Address: 'address' }, ['queryTransactions']],
+    ['cardano', { bech32Address: 'address' }, ['queryTransactions']],
+    ['eos', {}, ['checkTransactionsInnerLoop']],
+    // Its history comes from `syncNetwork`, whose passes drop stale results:
+    ['ethereum', {}, []],
+    [
+      'filecoin',
+      { address: 'f1l5o3gou4vzh2v6wagaan7mvomwa7tlwrpndxhya' },
+      ['checkTransactions']
+    ],
+    [
+      'fio',
+      { publicKey: 'FIO522SwA96CmFo2sZLuSUbhJmgHhb9reUheYCJd3JtrAnSsvGD5Z' },
+      ['checkTransactionsInnerLoop']
+    ],
+    // This one has no account yet, and the next one has:
+    ['hedera', {}, []],
+    [
+      'hedera',
+      {},
+      ['getNewTransactions'],
+      raw => (raw.otherData.hederaAccount = '0.0.1')
+    ],
+    ['liberland', {}, ['queryLiberlandTransactions']],
+    ['mayachain', { bech32Address: 'address' }, ['queryTransactions']],
+    [
+      'polkadot',
+      {},
+      ['queryTransactions'],
+      raw => (raw.initOptions = { subscanApiKey: 'key' })
+    ],
+    ['ripple', {}, ['checkTransactionsInnerLoop']],
+    ['solana', {}, ['queryTransactions']],
+    ['stellar', {}, ['checkTransactionsInnerLoop']],
+    [
+      'sui',
+      { publicKey: Buffer.alloc(32).toString('base64') },
+      ['queryTransactions']
+    ],
+    ['tezos', { publicKeyEd: 'edpk' }, ['checkTransactionsInnerLoop']],
+    ['thorchainrune', { bech32Address: 'address' }, ['queryTransactions']],
+    ['ton', { publicKey: '00'.repeat(32) }, ['queryTransactions']],
+    ['tron', {}, ['queryTransactions']]
+  ]
+  for (const [pluginId, keys, expected, prepare] of cases) {
+    const names = expected.join() === '' ? 'none' : expected.join()
+    it(`are the history ones, for ${pluginId}: ${names}`, async function () {
+      this.timeout(30000)
+      const engine = await makeFakePluginEngine(pluginId, {
+        publicKey: '0xabc',
+        ...keys
+      })
+      const raw = engine as any
+      raw.tools.connectClient = async () => {}
+      raw.tools.disconnectClient = async () => {}
+      raw.tools.connectApi = async () => {}
+      raw.tools.polkadotApi = {
+        consts: { balances: { existentialDeposit: 1 } }
+      }
+      raw.tools.disconnectApi = async () => {}
+      if (raw.ethNetwork != null) raw.ethNetwork.start = () => {}
+      prepare?.(raw)
+      // Only names, so that nothing here asks a network:
+      const waited: string[] = []
+      const status: string[] = []
+      raw.addToLoop = (name: string) => waited.push(name)
+      raw.addStatusToLoop = (name: string) => status.push(name)
+      await engine.startEngine()
+      // Ethereum adds a task once a request has failed:
+      await tick()
+      await engine.killEngine()
+      expect(waited).deep.equals([...expected, 'saveWalletLoop'])
+      expect(status).not.deep.equals([])
+    })
+  }
 })

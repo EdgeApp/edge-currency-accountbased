@@ -280,7 +280,7 @@ export class HederaEngine extends CurrencyEngine<
 
   startActiveAccountLoops(): void {
     this.removeFromLoop('checkAccountCreationStatus')
-    this.addToLoop('queryBalance', BALANCE_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBalance', BALANCE_POLL_MILLISECONDS)
     this.addToLoop('getNewTransactions', TRANSACTION_POLL_MILLISECONDS)
   }
 
@@ -290,7 +290,10 @@ export class HederaEngine extends CurrencyEngine<
 
   async startEngine(): Promise<void> {
     if (this.otherData.hederaAccount == null) {
-      this.addToLoop('checkAccountCreationStatus', ACCOUNT_POLL_MILLISECONDS)
+      this.addStatusToLoop(
+        'checkAccountCreationStatus',
+        ACCOUNT_POLL_MILLISECONDS
+      )
     } else {
       this.startActiveAccountLoops()
     }

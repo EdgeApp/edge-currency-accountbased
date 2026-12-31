@@ -264,8 +264,20 @@ export class XrpEngine extends CurrencyEngine<
     await this.checkAccountInnerLoop()
   }
 
+  /**
+   * Opens the connection again after a request failed. Every wallet shares it,
+   * and since a pause or a resync it can be a new one that works. So a pass
+   * from before one leaves it alone, and gets false.
+   */
+  private async reconnectApi(killCount: number): Promise<boolean> {
+    if (killCount !== this.killCount) return false
+    await this.tools.reconnectApi()
+    return true
+  }
+
   // Poll on the blockheight
   async checkServerInfoInnerLoop(): Promise<void> {
+    const { killCount } = this
     try {
       const response = await this.tools.rippleApi.request({ command: 'fee' })
       this.otherData.recommendedFee = response.result.drops.open_ledger_fee
@@ -276,7 +288,7 @@ export class XrpEngine extends CurrencyEngine<
           e
         )}. Using default fee.`
       )
-      await this.tools.reconnectApi()
+      if (!(await this.reconnectApi(killCount))) return
       if (this.otherData.recommendedFee !== this.networkInfo.defaultFee) {
         this.otherData.recommendedFee = this.networkInfo.defaultFee
         this.walletLocalDataDirty = true
@@ -294,7 +306,7 @@ export class XrpEngine extends CurrencyEngine<
       this.updateBlockHeight(blockHeight)
     } catch (e: any) {
       this.error(`Error fetching height: `, e)
-      await this.tools.reconnectApi()
+      await this.reconnectApi(killCount)
     }
   }
 
@@ -627,6 +639,7 @@ export class XrpEngine extends CurrencyEngine<
   }
 
   async checkTransactionsInnerLoop(): Promise<void> {
+    const { killCount } = this
     const blockHeight = this.walletLocalData.blockHeight
     const address = this.walletLocalData.publicKey
     let startBlock: number = -1 // A value of -1 instructs the server to use the earliest validated ledger version available
@@ -669,12 +682,13 @@ export class XrpEngine extends CurrencyEngine<
       this.syncTracker.setHistoryRatios([null, ...this.enabledTokenIds], 1)
     } catch (e: any) {
       this.error(`Error fetching transactions: `, e)
-      await this.tools.reconnectApi()
+      await this.reconnectApi(killCount)
     }
   }
 
   // Check all account balance and other relevant info
   async checkAccountInnerLoop(): Promise<void> {
+    const { killCount } = this
     const address = this.walletLocalData.publicKey
     const newUnactivatedTokenIds: string[] = []
 
@@ -748,7 +762,7 @@ export class XrpEngine extends CurrencyEngine<
         })
       } else {
         this.error(`Error fetching address info: `, e)
-        await this.tools.reconnectApi()
+        await this.reconnectApi(killCount)
         return
       }
     }
@@ -792,8 +806,11 @@ export class XrpEngine extends CurrencyEngine<
       if (!this.startRequested) await this.tools.disconnectApi(this.walletId)
       return
     }
-    this.addToLoop('checkServerInfoInnerLoop', BLOCKHEIGHT_POLL_MILLISECONDS)
-    this.addToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
+    this.addStatusToLoop(
+      'checkServerInfoInnerLoop',
+      BLOCKHEIGHT_POLL_MILLISECONDS
+    )
+    this.addStatusToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
     this.addToLoop('checkTransactionsInnerLoop', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
   }

@@ -844,7 +844,7 @@ export class SolanaEngine extends CurrencyEngine<
     if (this.hasClient) await this.tools.disconnectClient()
     this.hasClient = true
 
-    this.addToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
     if (this.lightMode) {
       this.syncTracker.setHistoryRatios([null, ...this.enabledTokenIds], 1)
     } else {

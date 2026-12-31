@@ -613,8 +613,8 @@ export class PolkadotEngine extends CurrencyEngine<
     this.api = this.tools.polkadotApi
     this.minimumAddressBalance =
       this.api.consts.balances.existentialDeposit.toString()
-    this.addToLoop('queryBlockheight', BLOCKCHAIN_POLL_MILLISECONDS)
-    this.addToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBlockheight', BLOCKCHAIN_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
     // A light-mode wallet, such as the one a sweep creates, only needs a
     // balance and the ability to spend it, so it skips history:
     if (!this.lightMode && this.networkInfo.liberlandScanUrl != null) {

@@ -767,6 +767,7 @@ export class EosEngine extends CurrencyEngine<
 
   // Check all account balance and other relevant info
   async checkAccountInnerLoop(): Promise<void> {
+    const { killCount } = this
     const publicKey = this.walletLocalData.publicKey
     try {
       if (bogusAccounts[this.otherData.accountName ?? '']) {
@@ -797,6 +798,9 @@ export class EosEngine extends CurrencyEngine<
     }
 
     try {
+      // A resync clears the name, which does not mean there is no account:
+      if (killCount !== this.killCount) return
+
       // If account name still doesn't exist, set new wallet default values and return
       if (this.otherData.accountName === '') {
         for (const tokenId of [null, ...this.enabledTokenIds]) {
@@ -811,6 +815,7 @@ export class EosEngine extends CurrencyEngine<
           'getCurrencyBalance',
           tokenId ?? 'eosio.token'
         )
+        if (killCount !== this.killCount) return
         const nativeAmount = results[0]?.units?.toString() ?? '0'
         this.updateBalance(tokenId, nativeAmount)
       }
@@ -936,8 +941,11 @@ export class EosEngine extends CurrencyEngine<
   // This routine is called once a wallet needs to start querying the network
   async startEngine(): Promise<void> {
     this.accountNameChecked = this.otherData.accountName !== ''
-    this.addToLoop('checkBlockchainInnerLoop', BLOCKCHAIN_POLL_MILLISECONDS)
-    this.addToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
+    this.addStatusToLoop(
+      'checkBlockchainInnerLoop',
+      BLOCKCHAIN_POLL_MILLISECONDS
+    )
+    this.addStatusToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
     this.addToLoop('checkTransactionsInnerLoop', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
   }
