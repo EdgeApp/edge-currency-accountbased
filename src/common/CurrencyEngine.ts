@@ -1130,8 +1130,17 @@ export class CurrencyEngine<
       const txList = this.transactionList[tokenId ?? ''] ?? []
       for (let i = 0; i < txList.length; i++) {
         const tx = txList[i]
+        const { confirmations } = tx
         const didUpdate = this.updateConfirmations(tx)
-        if (didUpdate) {
+        if (!didUpdate) continue
+        if (
+          typeof confirmations === 'number' &&
+          typeof tx.confirmations === 'number'
+        ) {
+          // Only the count moved. It follows from the block height, so a save
+          // at each block would store nothing that is needed:
+          this.transactionEvents.push({ isNew: false, transaction: tx })
+        } else {
           this.updateTransaction(tokenId, tx, i)
         }
       }
