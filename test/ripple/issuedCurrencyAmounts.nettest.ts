@@ -13,6 +13,7 @@ import { Client, getBalanceChanges } from 'xrpl'
 
 import { XrpEngine } from '../../src/ripple/RippleEngine'
 import { builtinTokens } from '../../src/ripple/rippleInfo'
+import { fakeLog } from '../fake/fakeLog'
 
 const ADDRESS = 'rpK3DLr8vDhPDGEPRKSjb65gdgehDga4ZZ'
 const RLUSD =
@@ -70,7 +71,7 @@ describe('XRPL issued-currency amounts', function () {
           currencyInfo: { currencyCode: 'XRP', denominations: [] },
           getCurrencyCode: () => builtinTokens[RLUSD].currencyCode,
           getDenomination: () => builtinTokens[RLUSD].denominations[0],
-          log: Object.assign(() => {}, { warn: () => {} }),
+          log: fakeLog,
           processRippleDexTx: () => undefined,
           walletId: 'wallet-1',
           walletLocalData: { publicKey: ADDRESS }

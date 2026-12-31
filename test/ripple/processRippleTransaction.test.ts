@@ -3,6 +3,7 @@ import { EdgeTokenId, EdgeTransaction } from 'edge-core-js/types'
 import { describe, it } from 'mocha'
 
 import { XrpEngine } from '../../src/ripple/RippleEngine'
+import { fakeLog } from '../fake/fakeLog'
 
 const ADDRESS = 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe'
 const ISSUER = 'rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B'
@@ -20,7 +21,7 @@ function process(
     currencyInfo: { currencyCode: 'XRP', denominations: [] },
     getCurrencyCode: () => 'USD',
     getDenomination: () => ({ name: 'USD', multiplier }),
-    log: Object.assign(() => {}, { warn: () => {} }),
+    log: fakeLog,
     processRippleDexTx: () => undefined,
     walletId: 'wallet-1',
     walletLocalData: { publicKey: ADDRESS }
