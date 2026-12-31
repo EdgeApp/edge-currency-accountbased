@@ -18,6 +18,7 @@ import { base16, base64 } from 'rfc4648'
 
 import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
+import { timeout } from '../common/promiseUtils'
 import { DATA_STORE_FILE, TRANSACTION_STORE_FILE } from '../common/types'
 import { cleanTxLogs } from '../common/utils'
 import type {
@@ -384,16 +385,15 @@ export class PiratechainEngine extends CurrencyEngine<
     }
 
     // The limit only stops the wait. The rescan itself goes on:
-    let timeout: ReturnType<typeof setTimeout> | undefined
+    const noAnswer = new Error('The SDK has not answered the rescan')
     try {
-      await Promise.race([
+      await timeout(
         synchronizer.rescan(this.birthdayHeight),
-        new Promise<void>(resolve => {
-          timeout = setTimeout(resolve, RESCAN_ANSWER_MILLISECONDS)
-        })
-      ])
-    } finally {
-      clearTimeout(timeout)
+        RESCAN_ANSWER_MILLISECONDS,
+        noAnswer
+      )
+    } catch (error: unknown) {
+      if (error !== noAnswer) throw error
     }
   }
 
