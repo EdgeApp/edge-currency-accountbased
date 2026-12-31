@@ -521,6 +521,23 @@ describe('ZanoEngine.queryTransactions', function () {
       assert.deepEqual(memos, [[null, [memo.value]]])
     })
 
+    it('keeps the payment id of a send that lists no subtransfers', async function () {
+      const sent = makeSent(100, [])
+      sent.subtransfers_by_pid = []
+      sent.employed_entries = {
+        spent: [
+          { amount: 1000000000000, asset_id: FAKE_NATIVE_ASSET_ID, index: 0 }
+        ]
+      }
+      const memos = await relogin({
+        wallet: { history: [sent], unconfirmed: [] },
+        offset: 0,
+        sends,
+        confirms: true
+      })
+      assert.deepEqual(memos, [[null, [memo.value]]])
+    })
+
     it('keeps the memo of each asset of one send', async function () {
       const tokenMemo = makePaymentId('fedcba9876543210')
       const memos = await relogin({
