@@ -118,10 +118,10 @@ export function mergeTxDetail(
     const oldAsset = assets[safeTokenId]
     assets[safeTokenId] = { ...oldAsset, ...asset }
     if (oldAsset?.otherParams != null) {
-      assets[safeTokenId].otherParams = {
-        ...oldAsset.otherParams,
-        ...asset.otherParams
-      }
+      // Each pending report has a time of its own, and a confirmed one has
+      // none. An old one kept there would make every later report a change:
+      const { lastSeenTime, ...otherParams } = oldAsset.otherParams
+      assets[safeTokenId].otherParams = { ...otherParams, ...asset.otherParams }
     }
   }
   return { ...detail, assets }
