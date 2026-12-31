@@ -90,6 +90,10 @@ const BLOCKHEIGHT_POLL_MILLISECONDS = getRandomDelayMs(20000)
 const TRANSACTION_POLL_MILLISECONDS = getRandomDelayMs(20000)
 const ADDRESS_QUERY_LOOKBACK_BLOCKS = 30 * 60 // ~ one minute
 
+// How soon a wallet that failed to connect asks for the connection again.
+// The tools decide when the next attempt really starts.
+const REJOIN_MILLISECONDS = 1000
+
 // How long to wait before a transaction is accepted into a ledge close (block)
 // afterwhich the transaction is dropped
 const TX_EXPIRATION_TIME_MS = 1000 * 60 * 1 // 1 min
@@ -115,6 +119,10 @@ export class XrpEngine extends CurrencyEngine<
   networkInfo: XrpNetworkInfo
   nonce: number
   otherMethods: RippleOtherMethods
+
+  /** Marks the latest start, until the engine stops. */
+  private startAttempt?: object
+  private retryTimer?: ReturnType<typeof setTimeout>
 
   constructor(
     env: PluginEnvironment<XrpNetworkInfo>,
@@ -780,17 +788,29 @@ export class XrpEngine extends CurrencyEngine<
   // ****************************************************************************
 
   async startEngine(): Promise<void> {
+    const attempt = {}
+    this.startAttempt = attempt
+    clearTimeout(this.retryTimer)
+    await this.tryStart(attempt)
+  }
+
+  /** Starts polling once connected, and keeps trying until then. */
+  private async tryStart(attempt: object, isRetry = false): Promise<void> {
     try {
       await this.tools.connectApi(this.walletId)
     } catch (e: unknown) {
-      this.log.error(`Error connecting to server `, String(e))
-      setTimeout(() => {
-        if (this.engineOn) {
-          this.startEngine().catch(e => console.log(e.message))
-        }
-      }, 10000)
+      if (this.startAttempt !== attempt) return
+      // The tools log every failed attempt:
+      if (!isRetry) this.log.error(`Error connecting to server `, String(e))
+      this.retryTimer = setTimeout(() => {
+        this.tryStart(attempt, true).catch(e => {
+          this.log.error(`Error starting the engine: `, String(e))
+        })
+      }, REJOIN_MILLISECONDS)
       return
     }
+    if (this.startAttempt !== attempt) return
+
     this.addToLoop('checkServerInfoInnerLoop', BLOCKHEIGHT_POLL_MILLISECONDS)
     this.addToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
     this.addToLoop('checkTransactionsInnerLoop', TRANSACTION_POLL_MILLISECONDS)
@@ -798,6 +818,8 @@ export class XrpEngine extends CurrencyEngine<
   }
 
   async killEngine(): Promise<void> {
+    this.startAttempt = undefined
+    clearTimeout(this.retryTimer)
     await super.killEngine()
     await this.tools.disconnectApi(this.walletId)
   }

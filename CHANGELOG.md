@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- fixed: (XRP) A wallet started offline now connects and syncs once a server can be reached
 - fixed: (XRP) Stopping a wallet that never connected no longer throws or leaves a connection open
 
 ## 4.111.1 (2026-12-26)

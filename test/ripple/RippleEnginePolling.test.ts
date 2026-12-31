@@ -1,13 +1,8 @@
 import { assert } from 'chai'
-import { EdgeCurrencyEngineOptions, makeFakeIo } from 'edge-core-js'
-import { afterEach, describe, it } from 'mocha'
+import { describe, it } from 'mocha'
 import type { Client } from 'xrpl'
 
-import type { XrpEngine } from '../../src/ripple/RippleEngine'
-import { builtinTokens, ripple } from '../../src/ripple/rippleInfo'
-import type { RippleTools } from '../../src/ripple/RippleTools'
-import { fakeEngineCallbacks } from '../fake/fakeEngineCallbacks'
-import { makeRecordingLog } from '../fake/fakeLog'
+import { builtinTokens } from '../../src/ripple/rippleInfo'
 import {
   FakeRippled,
   hideXrplErrors,
@@ -15,80 +10,16 @@ import {
   useFakeRippled,
   waitUntil
 } from '../fake/fakeRippled'
+import { useRippleEngines } from '../fake/fakeRippleEngines'
 
 const [TOKEN_ID] = Object.keys(builtinTokens)
-
-interface TestWallet {
-  engine: XrpEngine
-  errors: string[]
-  heights: number[]
-  unactivated: string[][]
-}
-
-interface TestPlugin {
-  tools: RippleTools
-  makeWallet: (id: string) => Promise<TestWallet>
-}
 
 describe('RippleEngine polling', function () {
   this.timeout(30000)
   hideXrplErrors()
   const makeServer = useFakeRippled()
   scaleTimers()
-
-  const engines: XrpEngine[] = []
-  afterEach(async function () {
-    for (const engine of engines.splice(0)) await engine.killEngine()
-  })
-
-  async function makePlugin(server: FakeRippled): Promise<TestPlugin> {
-    const io = makeFakeIo()
-    const plugin = ripple({
-      infoPayload: {},
-      initOptions: {},
-      io,
-      log: makeRecordingLog().log,
-      nativeIo: {},
-      pluginDisklet: io.disklet
-    })
-    const tools = (await plugin.makeCurrencyTools()) as RippleTools
-    tools.networkInfo = { ...tools.networkInfo, rippledServers: [server.url] }
-
-    return {
-      tools,
-      async makeWallet(id) {
-        const keys: any = await tools.createPrivateKey('wallet:ripple')
-        const walletInfo = { id, type: 'wallet:ripple', keys }
-        Object.assign(keys, await tools.derivePublicKey(walletInfo))
-
-        const { log, errors } = makeRecordingLog()
-        const heights: number[] = []
-        const unactivated: string[][] = []
-        const { disklet } = makeFakeIo()
-        const opts: EdgeCurrencyEngineOptions = {
-          callbacks: {
-            ...fakeEngineCallbacks,
-            onBlockHeightChanged(height) {
-              heights.push(height)
-            },
-            onUnactivatedTokenIdsChanged(tokenIds) {
-              unactivated.push(tokenIds)
-            }
-          },
-          customTokens: {},
-          enabledTokenIds: [],
-          log,
-          userSettings: {},
-          walletLocalDisklet: disklet,
-          walletLocalEncryptedDisklet: disklet,
-          walletSettings: {}
-        }
-        const engine: any = await plugin.makeCurrencyEngine(walletInfo, opts)
-        engines.push(engine)
-        return { engine, errors, heights, unactivated }
-      }
-    }
-  }
+  const makePlugin = useRippleEngines()
 
   /** Waits for the polls that a start makes at once. */
   const waitForFirstPolls = async (server: FakeRippled): Promise<void> => {
