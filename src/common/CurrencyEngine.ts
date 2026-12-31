@@ -43,11 +43,11 @@ import {
   PAGE_SIZE,
   readChainIndex,
   readChainTransactions,
+  readTxDetails,
   readUnsettledChain,
   RefusedTransaction,
   SplitTransaction,
   splitTransaction,
-  TxDetail,
   WALLET_META_KEY,
   WalletMetaRow,
   writeTransactions
@@ -594,12 +594,14 @@ export class CurrencyEngine<
     transactions: EdgeTx[]
   ): Promise<void> {
     if (transactions.length === 0) return
-    const [detailRows] = await this.db.getRows([
-      { table: 'txDetail', keys: transactions.map(tx => tx.txid) }
-    ])
+    const details = await readTxDetails(
+      this.db,
+      this.log,
+      transactions.map(tx => tx.txid)
+    )
 
     transactions.forEach((tx, i) => {
-      const detail = detailRows.rows[i] as TxDetail | undefined
+      const detail = details[i]
 
       // The assets this engine reported, and only those. `networkFees`
       // names the chain asset for every token transfer, so reading that
@@ -640,13 +642,15 @@ export class CurrencyEngine<
     const { db } = this
     const transactions = await readChainTransactions(db, this.log, txids)
     if (transactions.length === 0) return []
-    const [detailRows] = await db.getRows([
-      { table: 'txDetail', keys: transactions.map(tx => tx.txid) }
-    ])
+    const details = await readTxDetails(
+      db,
+      this.log,
+      transactions.map(tx => tx.txid)
+    )
 
     const out: EdgeTransaction[] = []
     transactions.forEach((tx, i) => {
-      const detail = detailRows.rows[i] as TxDetail | undefined
+      const detail = details[i]
       for (const tokenId of tx.nativeAmounts.keys()) {
         // The core stored this one, and the engine has not saved it yet:
         if (detail?.assets?.[tokenId ?? ''] == null) continue
@@ -1207,13 +1211,14 @@ export class CurrencyEngine<
         // The row is replaced whole, so keep what is stored and not in memory:
         // assets left out by the limit on their list, and fields the latest
         // report of an asset does not have.
-        const [stored] = await txDatabase.getRows([
-          { table: 'txDetail', keys: batch.map(item => item.detail.txid) }
-        ])
-        const rows = batch.map(({ detail }, row) => {
-          const old = stored.rows[row] as TxDetail | undefined
-          return mergeTxDetail(old, detail)
-        })
+        const stored = await readTxDetails(
+          txDatabase,
+          log,
+          batch.map(item => item.detail.txid)
+        )
+        const rows = batch.map(({ detail }, row) =>
+          mergeTxDetail(stored[row], detail)
+        )
         await txDatabase.batchWrite({
           saveTxs: batch.flatMap(item => item.txs),
           putRows: [{ table: 'txDetail', rows }]

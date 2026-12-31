@@ -367,8 +367,8 @@ describe('ZanoEngine.queryTransactions', function () {
     assert.isUndefined(second.transactionList['']?.[0])
     await second.queryTransactions()
     assert.deepEqual(
-      events.map(event => event.transaction.memos),
-      [[paymentId]]
+      events.map(event => event.transaction.memos.map(memo => memo.value)),
+      [[paymentId.value]]
     )
   })
 
