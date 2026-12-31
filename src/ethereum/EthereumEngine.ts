@@ -952,14 +952,16 @@ export class EthereumEngine extends CurrencyEngine<
       const retryResult = await retryWithBackoff(
         async () => {
           const { killCount } = this
-          await this.ethNetwork.acquireUpdates()
+          const wasStopped = (): boolean =>
+            killCount !== this.killCount || (!this.engineOn && killCount > 0)
 
           // The pass stops short once the engine is killed, so a resync still
-          // needs a whole one, even if the checkpoint below asks for nothing:
-          if (
-            killCount !== this.killCount ||
-            (!this.engineOn && killCount > 0)
-          ) {
+          // needs a whole one, even if the checkpoint below asks for nothing,
+          // or a request of the old pass failed:
+          await this.ethNetwork.acquireUpdates().catch((error: unknown) => {
+            if (!wasStopped()) throw error
+          })
+          if (wasStopped()) {
             throw new RetriableError('The engine stopped during the sync')
           }
 

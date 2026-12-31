@@ -517,6 +517,19 @@ describe('syncNetwork across a resync', function () {
     assert.deepEqual(errors, [])
   })
 
+  it('makes a new pass when a request fails in one a kill cut short', async function () {
+    this.timeout(15000)
+    let passes = 0
+    const { engine, errors } = makeSyncEngine(async () => {
+      if (++passes > 1) return
+      ++engine.killCount
+      throw new Error('no answer')
+    })
+    await EthereumEngine.prototype.syncNetwork.call(engine, options)
+    assert.equal(passes, 2)
+    assert.deepEqual(errors, [])
+  })
+
   it('makes a new pass when one finds the engine off', async function () {
     this.timeout(15000)
     let passes = 0
