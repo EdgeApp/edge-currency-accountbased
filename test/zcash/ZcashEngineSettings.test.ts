@@ -3,6 +3,7 @@ import { Disklet } from 'disklet'
 import {
   EdgeCurrencyEngineOptions,
   EdgeIo,
+  EdgeTxDatabase,
   JsonObject,
   makeFakeIo,
   makeMemoryTxDatabase
@@ -10,6 +11,7 @@ import {
 import { describe, it } from 'mocha'
 import type { InitializerConfig } from 'zcash-native'
 
+import { IMPORT_KEY } from '../../src/common/importFromDisklet'
 import { PluginEnvironment } from '../../src/common/innerPlugin'
 import { DATA_STORE_FILE, TRANSACTION_STORE_FILE } from '../../src/common/types'
 import { ZcashEngine } from '../../src/zcash/ZcashEngine'
@@ -99,10 +101,51 @@ interface TestEngine {
   errors: string[]
 }
 
+async function makeZcashDatabase(): Promise<EdgeTxDatabase> {
+  return await makeMemoryTxDatabase({
+    walletId: 'wallet-1',
+    pluginId: 'zcash'
+  })
+}
+
+/** The files an older version of the app left, with one transaction. */
+async function writeOldFiles(
+  disklet: Disklet,
+  ourReceiveAddresses: string[] = []
+): Promise<void> {
+  await disklet.setText(
+    DATA_STORE_FILE,
+    JSON.stringify({ blockHeight: 2000100 })
+  )
+  await disklet.setText(
+    TRANSACTION_STORE_FILE,
+    JSON.stringify({
+      '': [
+        {
+          blockHeight: 2000050,
+          currencyCode: 'ZEC',
+          date: 1690000000,
+          isSend: false,
+          memos: [],
+          nativeAmount: '1000',
+          networkFee: '1000',
+          networkFees: [],
+          ourReceiveAddresses,
+          signedTx: '',
+          tokenId: null,
+          txid: 'aa',
+          walletId: 'wallet-1'
+        }
+      ]
+    })
+  )
+}
+
 async function makeEngine(
   userSettings: JsonObject | undefined,
   makeSynchronizer: (config: InitializerConfig) => Promise<ZcashSynchronizer>,
-  fakeIo: EdgeIo & { disklet: Disklet } = makeFakeIo()
+  fakeIo: EdgeIo & { disklet: Disklet } = makeFakeIo(),
+  txDatabase?: EdgeTxDatabase
 ): Promise<TestEngine> {
   const { log, warnings, errors } = makeRecordingLog()
   const configs: InitializerConfig[] = []
@@ -114,10 +157,7 @@ async function makeEngine(
     log,
     userSettings,
     legacyDisklet: makeReadOnlyDisklet(fakeIo.disklet),
-    txDatabase: await makeMemoryTxDatabase({
-      walletId: 'wallet-1',
-      pluginId: 'zcash'
-    }),
+    txDatabase: txDatabase ?? (await makeZcashDatabase()),
     walletLocalEncryptedDisklet: fakeIo.disklet,
     walletSettings: {}
   }
@@ -1017,32 +1057,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
     const fakeIo = makeFakeIo()
     const { disklet } = fakeIo
     const address = 'old-address'
-    await disklet.setText(
-      DATA_STORE_FILE,
-      JSON.stringify({ blockHeight: 2000100 })
-    )
-    await disklet.setText(
-      TRANSACTION_STORE_FILE,
-      JSON.stringify({
-        '': [
-          {
-            blockHeight: 2000050,
-            currencyCode: 'ZEC',
-            date: 1690000000,
-            isSend: false,
-            memos: [],
-            nativeAmount: '1000',
-            networkFee: '1000',
-            networkFees: [],
-            ourReceiveAddresses: [address],
-            signedTx: '',
-            tokenId: null,
-            txid: 'aa',
-            walletId: 'wallet-1'
-          }
-        ]
-      })
-    )
+    await writeOldFiles(disklet, [address])
     const { engine } = await makeEngine(
       customOff,
       async () => makeFakeSynchronizer().synchronizer,
@@ -1061,6 +1076,89 @@ describe('ZcashEngine custom lightwalletd server', function () {
       await txDatabase.findRows('txDetail', {})
     ]
     expect(JSON.stringify(rows)).includes('"aa"').and.not.includes(address)
+  })
+
+  it('deletes the old files only once their rows are stored', async function () {
+    const fakeIo = makeFakeIo()
+    const { disklet } = fakeIo
+    await writeOldFiles(disklet)
+    const oldFiles = await disklet.list('txEngineFolder')
+    expect(Object.keys(oldFiles)).has.members([
+      DATA_STORE_FILE,
+      TRANSACTION_STORE_FILE
+    ])
+
+    // Looks at the disk right before and after each write, and at the delete:
+    const txDatabase = await makeZcashDatabase()
+    const { batchWrite } = txDatabase
+    let writes = 0
+    txDatabase.batchWrite = async ops => {
+      expect(await disklet.list('txEngineFolder')).deep.equals(oldFiles)
+      await batchWrite(ops)
+      expect(await disklet.list('txEngineFolder')).deep.equals(oldFiles)
+      ++writes
+    }
+    // An error thrown from the delete would only be logged, so note what it
+    // finds instead:
+    const deletes: Array<{ path: string; isStored: boolean }> = []
+    const checkStored = async (): Promise<boolean> => {
+      const [meta] = await txDatabase.getRows([
+        { table: 'meta', keys: [IMPORT_KEY] }
+      ])
+      const txs = await txDatabase.getTxs()
+      return meta.rows[0] != null && txs.length === 1 && txs[0].txid === 'aa'
+    }
+    const watched: Disklet = {
+      ...disklet,
+      async delete(path) {
+        const isStored = await checkStored().catch(() => false)
+        deletes.push({ path, isStored })
+        await disklet.delete(path)
+      }
+    }
+    await makeEngine(
+      customOff,
+      async () => makeFakeSynchronizer().synchronizer,
+      { ...fakeIo, disklet: watched },
+      txDatabase
+    )
+    expect(writes).greaterThan(0)
+    expect(deletes).has.deep.members([
+      { path: DATA_STORE_FILE, isStored: true },
+      { path: TRANSACTION_STORE_FILE, isStored: true }
+    ])
+    expect(await disklet.list('txEngineFolder')).deep.equals({})
+  })
+
+  it('keeps the old files when their import fails', async function () {
+    const fakeIo = makeFakeIo()
+    const { disklet } = fakeIo
+    await writeOldFiles(disklet)
+    const oldFiles = await disklet.list('txEngineFolder')
+    const oldText = await disklet.getText(DATA_STORE_FILE)
+
+    const txDatabase = await makeZcashDatabase()
+    const { batchWrite } = txDatabase
+    txDatabase.batchWrite = async () => {
+      throw new Error('disk I/O error')
+    }
+    const start = async (): Promise<TestEngine> =>
+      await makeEngine(
+        customOff,
+        async () => makeFakeSynchronizer().synchronizer,
+        fakeIo,
+        txDatabase
+      )
+    await expectRejection(start(), 'Error: disk I/O error')
+    expect(await disklet.list('txEngineFolder')).deep.equals(oldFiles)
+    expect(await disklet.getText(DATA_STORE_FILE)).equals(oldText)
+
+    // The next start imports them:
+    txDatabase.batchWrite = batchWrite
+    const { engine } = await start()
+    const [tx] = await engine.getTransactions({ tokenId: null })
+    expect(tx.txid).equals('aa')
+    expect(await disklet.list('txEngineFolder')).deep.equals({})
   })
 
   it('leaves the viewing key out of a log export', async function () {
