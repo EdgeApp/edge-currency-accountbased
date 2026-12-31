@@ -5,6 +5,7 @@ import {
   EdgeCurrencyTools,
   EdgeEncodeUri,
   EdgeIo,
+  EdgeLog,
   EdgeMetaToken,
   EdgeParsedUri,
   EdgeToken,
@@ -22,14 +23,21 @@ import {
 } from 'xrpl'
 
 import { PluginEnvironment } from '../common/innerPlugin'
-import { asyncWaterfall } from '../common/promiseUtils'
 import { makeMetaTokens, validateToken } from '../common/tokenHelpers'
 import { encodeUriCommon, parseUriCommon } from '../common/uriHelpers'
 import {
+  cleanServerUrl,
   getLegacyDenomination,
   mergeDeeply,
-  safeErrorMessage
+  safeErrorMessage,
+  snooze
 } from '../common/utils'
+import {
+  closeRippleConnection,
+  HANDSHAKE_LIMIT_MS,
+  openRippleConnection,
+  RippleConnection
+} from './rippleConnection'
 import {
   asRipplePrivateKeys,
   asSafeRippleWalletInfo,
@@ -40,31 +48,62 @@ import {
 } from './rippleTypes'
 import { makeTokenId } from './rippleUtils'
 
+/** How long to wait after a failed attempt, whichever wallet asks. */
+const RETRY_WAIT_MS = 10000
+
 export class RippleTools implements EdgeCurrencyTools {
   builtinTokens: EdgeTokenMap
   currencyInfo: EdgeCurrencyInfo
   io: EdgeIo
+  log: EdgeLog
   networkInfo: XrpNetworkInfo
 
-  rippleApiPromise: Promise<Client>
-  rippleApiResolver!: (client: Client) => void
+  /** The attempt or live connection that all wallets share. */
+  connection?: RippleConnection
+
+  /** Runs after a failed attempt. No attempt starts until it ends. */
+  retryWait?: Promise<void>
+
+  /** The failures logged since the last connection, to log each one once. */
+  private readonly loggedFailures = new Set<string>()
+
+  /**
+   * The last client that connected, which may have closed since.
+   * This is `undefined` until the first connection, whatever its type says.
+   */
   rippleApi!: Client
+
+  /** The wallets that want a connection, whether or not there is one. */
   rippleApiSubscribers: { [walletId: string]: boolean }
+
   accountTrustLineCache: Map<string, Set<string>>
+  makeClient: (server: string) => Client
   makeWallet: (keys: RipplePrivateKeys) => Wallet
 
   constructor(env: PluginEnvironment<XrpNetworkInfo>) {
-    const { builtinTokens, currencyInfo, io, networkInfo } = env
+    const { builtinTokens, currencyInfo, io, log, networkInfo } = env
     this.builtinTokens = builtinTokens
     this.currencyInfo = currencyInfo
     this.io = io
+    this.log = log
     this.networkInfo = networkInfo
 
-    this.rippleApiPromise = new Promise<Client>(resolve => {
-      this.rippleApiResolver = resolve
-    })
     this.rippleApiSubscribers = {}
     this.accountTrustLineCache = new Map()
+    this.makeClient = (server: string) => {
+      // For a URL that does not parse, xrpl fails but leaves its timer running:
+      const { href } = new URL(server)
+      const client = new Client(href, { connectionTimeout: HANDSHAKE_LIMIT_MS })
+      // Without a listener, a failed automatic reconnect throws:
+      client.on('error', (code: unknown, message: unknown) => {
+        this.log.warn(
+          `XRP server ${cleanServerUrl(server)}: ${String(code)} ${String(
+            message
+          )}`
+        )
+      })
+      return client
+    }
     this.makeWallet = (privateKeys: RipplePrivateKeys) => {
       if ('rippleMnemonic' in privateKeys) {
         return Wallet.fromMnemonic(privateKeys.rippleMnemonic)
@@ -90,42 +129,108 @@ export class RippleTools implements EdgeCurrencyTools {
     return keys.publicKey
   }
 
+  /** Subscribes a wallet, and waits for the shared connection. */
   async connectApi(walletId: string): Promise<void> {
-    if (Object.keys(this.rippleApiSubscribers).length === 0) {
-      this.rippleApiSubscribers[walletId] = true
-      const funcs = this.networkInfo.rippledServers.map(server => async () => {
-        const api = new Client(server)
-        await api.connect()
-        return api
-      })
-      const result: Client = await asyncWaterfall(funcs)
-      this.rippleApi = result
-      this.rippleApiResolver(result)
-    }
     this.rippleApiSubscribers[walletId] = true
-    await this.rippleApiPromise
+    await this.joinConnection()
   }
 
+  /**
+   * Unsubscribes a wallet, and closes the connection after the last one.
+   * This may only touch `rippleApiSubscribers` and `connection`, since
+   * `test/common/failedStart.test.ts`, which arrives with the transaction
+   * database work, calls it on an object that has only the first.
+   */
   async disconnectApi(walletId: string): Promise<void> {
     // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
     delete this.rippleApiSubscribers[walletId]
-    if (Object.keys(this.rippleApiSubscribers).length === 0) {
-      await this.rippleApi.disconnect()
-      this.rippleApiPromise = new Promise<Client>(resolve => {
-        this.rippleApiResolver = resolve
-      })
-      // this.rippleApi = undefined
-    }
+    if (Object.keys(this.rippleApiSubscribers).length > 0) return
+
+    const { connection } = this
+    if (connection == null) return
+    // Clear this before waiting, so a wallet that starts during the close
+    // opens its own connection instead of joining the closed one:
+    this.connection = undefined
+    await closeRippleConnection(connection)
   }
 
-  async reconnectApi(): Promise<void> {
-    const connectedWalletIds = Object.keys(this.rippleApiSubscribers)
-    for (const walletId of connectedWalletIds) {
-      await this.disconnectApi(walletId)
+  /**
+   * Replaces the connection, if it still uses the client that failed.
+   * Then waits for the shared attempt, starting one if needed and sitting out
+   * the retry wait, and rejects if that attempt fails.
+   * Does nothing without subscribers.
+   */
+  async reconnectApi(failedApi: Client): Promise<void> {
+    if (Object.keys(this.rippleApiSubscribers).length === 0) return
+
+    const { connection } = this
+    if (connection?.client != null && connection.client === failedApi) {
+      this.connection = undefined
+      closeRippleConnection(connection).catch(() => {})
     }
-    for (const walletId of connectedWalletIds) {
-      await this.connectApi(walletId)
+    await this.joinConnection()
+  }
+
+  /**
+   * The client of the shared connection, once the attempt under way finishes.
+   * It may have closed since it connected. Gives `undefined` when there is no
+   * attempt or it fails, and at once during the retry wait, even when the next
+   * attempt is prepared, so callers never sit that wait out.
+   */
+  async waitForApi(): Promise<Client | undefined> {
+    if (this.connection == null || this.retryWait != null) return
+    return await this.connection.ready.catch(() => undefined)
+  }
+
+  /** Joins the shared attempt or connection, starting one if needed. */
+  private async joinConnection(): Promise<void> {
+    if (this.connection != null) {
+      await this.connection.ready
+      return
     }
+
+    const connection = openRippleConnection({
+      servers: this.networkInfo.rippledServers,
+      makeClient: this.makeClient,
+      onServerError: (server, error: any) => {
+        this.logFailure(
+          `XRP server ${cleanServerUrl(
+            server
+          )} did not connect: ${safeErrorMessage(error)}`
+        )
+      },
+      startAfter: this.retryWait
+    })
+    this.connection = connection
+
+    // This runs before any wallet hears of the result:
+    connection.ready.then(
+      client => {
+        if (this.connection !== connection) return
+        this.rippleApi = client
+        if (this.loggedFailures.size === 0) return
+        this.loggedFailures.clear()
+        this.log.warn(`Connected to XRP server ${cleanServerUrl(client.url)}`)
+      },
+      (error: any) => {
+        if (this.connection !== connection) return
+        this.connection = undefined
+        this.retryWait = snooze(RETRY_WAIT_MS).then(() => {
+          this.retryWait = undefined
+        })
+        this.logFailure(
+          `Could not connect to an XRP server: ${safeErrorMessage(error)}`
+        )
+      }
+    )
+    await connection.ready
+  }
+
+  /** Logs a failure, unless a long outage only repeats it. */
+  private logFailure(message: string): void {
+    if (this.loggedFailures.has(message)) return
+    this.loggedFailures.add(message)
+    this.log.warn(message)
   }
 
   async importPrivateKey(input: string): Promise<JsonObject> {
