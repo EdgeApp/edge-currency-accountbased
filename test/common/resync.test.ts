@@ -1,8 +1,18 @@
 import { expect } from 'chai'
+import { makeFakeIo, makeMemoryTxDatabase } from 'edge-core-js'
 import { describe, it } from 'mocha'
 
-import { makeRecordingLog } from '../fake/fakeLog'
-import { db, makeStoreFixture, makeTx, TestEngine } from './txStoreFixture'
+import plugins from '../../src/index'
+import { fakeEngineCallbacks } from '../fake/fakeEngineCallbacks'
+import { fakeLog, makeRecordingLog } from '../fake/fakeLog'
+import { makeMemoryPluginStore, makeReadOnlyDisklet } from '../fake/fakeStorage'
+import {
+  db,
+  makeStoreFixture,
+  makeTx,
+  TestEngine,
+  WALLET_ID
+} from './txStoreFixture'
 
 interface Deferred {
   promise: Promise<void>
@@ -205,6 +215,30 @@ describe('resyncBlockchain', function () {
     expect(raw.transactionEvents).deep.equals([])
     await engine.killEngine()
   })
+
+  it('goes on past a pass that never ends, for an engine that drops its result', async function () {
+    const { log, warnings } = makeRecordingLog()
+    const fixture = await makeStoreFixture({ log })
+    const { engine } = fixture
+    const raw = engine as any
+    raw.dropsStalePasses = true
+    raw.settleTimeout = 5
+    raw.syncLoop = async () => await new Promise(() => {})
+    raw.addToLoop('syncLoop', 60000)
+    await engine.startEngine()
+    engine.addTransaction(null, makeTx({ tokenId: null }))
+    engine.walletLocalData.lastAddressQueryHeight = 19000000
+    await engine.save()
+
+    await engine.resyncBlockchain()
+    expect(warnings.join()).includes('still running')
+    expect(await db(fixture).getTxs()).deep.equals([])
+    expect(engine.transactionList).deep.equals({})
+    expect(engine.walletLocalData.lastAddressQueryHeight).equals(0)
+    expect(engine.engineOn).equals(true)
+    await engine.killEngine()
+  })
+
   it('fails and keeps everything when a pass never ends', async function () {
     const { engine } = await makeStoreFixture()
     const raw = engine as any
@@ -224,5 +258,52 @@ describe('resyncBlockchain', function () {
     expect(engine.walletLocalData.lastAddressQueryHeight).equals(19000000)
     expect(engine.engineOn).equals(true)
     await engine.killEngine()
+  })
+})
+
+describe('the engines that drop a stale pass', function () {
+  const keys = { bech32Address: 'address', publicKey: '0xabc' }
+  for (const [name, pluginId] of [
+    ['EthereumEngine', 'ethereum'],
+    ['CosmosEngine', 'axelar'],
+    ['MidgardEngine', 'thorchainrune'],
+    ['MidgardEngine', 'mayachain']
+  ] as Array<[string, keyof typeof plugins]>) {
+    it(`include ${name}, for ${pluginId}`, async function () {
+      this.timeout(30000)
+      const fakeIo = makeFakeIo()
+      const plugin = plugins[pluginId]({
+        infoPayload: {},
+        initOptions: {},
+        io: fakeIo,
+        log: fakeLog,
+        nativeIo: {},
+        pluginDatabase: makeMemoryPluginStore(),
+        pluginDisklet: fakeIo.disklet
+      })
+      const engine = await plugin.makeCurrencyEngine(
+        { id: WALLET_ID, type: plugin.currencyInfo.walletType, keys },
+        {
+          callbacks: fakeEngineCallbacks,
+          customTokens: {},
+          enabledTokenIds: [],
+          legacyDisklet: makeReadOnlyDisklet(fakeIo.disklet),
+          log: fakeLog,
+          txDatabase: await makeMemoryTxDatabase({
+            walletId: WALLET_ID,
+            pluginId
+          }),
+          userSettings: {},
+          walletLocalEncryptedDisklet: fakeIo.disklet,
+          walletSettings: {}
+        }
+      )
+      expect((engine as any).dropsStalePasses).equals(true)
+    })
+  }
+
+  it('do not include an engine that says nothing', async function () {
+    const { engine } = await makeStoreFixture()
+    expect((engine as any).dropsStalePasses).equals(false)
   })
 })
