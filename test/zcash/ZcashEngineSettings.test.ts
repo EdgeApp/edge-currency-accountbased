@@ -1054,6 +1054,26 @@ describe('ZcashEngine custom lightwalletd server', function () {
       expect(engine.engineOn).equals(false)
     })
 
+    it('reads the history again when the clear fails', async function () {
+      const fake = makeFakeSynchronizer()
+      const { engine } = await makeEngine(
+        customOff,
+        async () => fake.synchronizer
+      )
+      engine.synchronizer = fake.synchronizer
+      engine.synchronizerStatus = 'SYNCED'
+      stubStartEngine(engine)
+      engine.clearBlockchainCache = async () => {
+        throw new Error('disk full')
+      }
+      await expectRejection(engine.resyncBlockchain(), 'Error: disk full')
+      expect(fake.rescanCalls).equals(1)
+      expect(engine.synchronizerStatus).equals('SYNCING')
+      expect(engine.otherData.isSdkInitializedOnDisk).equals(true)
+      expect(engine.rescanSettling).equals(false)
+      expect(engine.engineOn).equals(true)
+    })
+
     it('clears the cache of a stopped engine without starting it', async function () {
       const { engine, configs, warnings } = await makeEngine(
         customOff,
