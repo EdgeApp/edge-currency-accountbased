@@ -355,8 +355,11 @@ export class EthereumNetwork {
     return this.processEthereumNetworkUpdate(update)
   }
 
-  acquireTxs = async (tokenId: EdgeTokenId): Promise<void> => {
-    const { killCount } = this.ethEngine
+  /** Takes the engine's `killCount` from when the pass began. */
+  acquireTxs = async (
+    tokenId: EdgeTokenId,
+    killCount: number
+  ): Promise<void> => {
     const safeTokenId = tokenId ?? ''
     const lastTransactionQueryHeight =
       this.ethEngine.walletLocalData.lastTransactionQueryHeight[safeTokenId] ??
@@ -470,6 +473,12 @@ export class EthereumNetwork {
    * This function gets the balance and transaction updates from the network.
    */
   acquireUpdates = async (): Promise<void> => {
+    // Between a kill and the end of a resync, the query heights are the old
+    // ones. A pass that used them would leave a gap in the new history, so
+    // none begins until the engine is on again, and one that is running ends.
+    // The first pass can come before the first start, which is no kill:
+    const { engineOn, killCount } = this.ethEngine
+    if (!engineOn && killCount > 0) return
     const updateFuncs = []
 
     // The engine supports token balances batch queries if an adapter provides
@@ -507,12 +516,13 @@ export class EthereumNetwork {
         updateFuncs.push(async () => await this.acquireTokenBalance(tokenId))
       }
 
-      updateFuncs.push(async () => await this.acquireTxs(tokenId))
+      updateFuncs.push(async () => await this.acquireTxs(tokenId, killCount))
     }
 
     let hasError = false
     let firstError: unknown
     for (const func of updateFuncs) {
+      if (killCount !== this.ethEngine.killCount) return
       try {
         await func()
       } catch (error: unknown) {
