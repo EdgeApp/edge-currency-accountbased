@@ -1,9 +1,17 @@
+import algosdk from 'algosdk'
 import { expect } from 'chai'
-import { describe, it } from 'mocha'
+import { afterEach, describe, it } from 'mocha'
 
+import { AlgorandEngine } from '../../src/algorand/AlgorandEngine'
+import { CardanoEngine } from '../../src/cardano/CardanoEngine'
 import { MidgardEngine } from '../../src/cosmos/engine/MidgardEngine'
+import { EosEngine } from '../../src/eos/EosEngine'
 import { HederaEngine } from '../../src/hedera/HederaEngine'
+import { PolkadotEngine } from '../../src/polkadot/PolkadotEngine'
+import { SolanaEngine } from '../../src/solana/SolanaEngine'
+import { StellarEngine } from '../../src/stellar/StellarEngine'
 import { TonEngine } from '../../src/ton/TonEngine'
+import { TronEngine } from '../../src/tron/TronEngine'
 import { fakeLog } from '../fake/fakeLog'
 
 type Request = () => Promise<unknown>
@@ -100,4 +108,292 @@ describe('a transaction pass over a failing server', function () {
     await engines[0].run(engine)
     expect(engine.walletLocalDataDirty).equals(false)
   })
+})
+
+/** Answers the nth request of a pass, counting from 1. */
+type Answer = (request: number) => unknown
+
+const { lookupAccountTransactions } = algosdk.Indexer.prototype
+
+/**
+ * Passes over a history that never ends, by the loop that reads it. `make`
+ * gets the server, which answers each request with `answer`.
+ */
+const longPasses: Array<{
+  name: string
+  answer: Answer
+  make: (request: Request) => any
+  run: (engine: any) => Promise<void>
+}> = [
+  {
+    name: 'Solana signatures',
+    answer: n => [{ signature: String(n) }],
+    make: request => makeSolanaEngine({ getSignaturesForAddress: request }, 1),
+    run: engine => engine.queryTransactions()
+  },
+  {
+    name: 'Solana transactions',
+    // A chunk of failed transactions, which the pass only steps over:
+    answer: () => Array(50).fill({ meta: { err: 'failed' } }),
+    make: request =>
+      makeSolanaEngine({
+        getSignaturesForAddress: async () =>
+          Array.from({ length: 500 }, (_, i) => ({ signature: String(i) })),
+        getTransactions: request
+      }),
+    run: engine => engine.queryTransactions()
+  },
+  {
+    name: 'Solana transactions one at a time',
+    answer: () => ({ meta: { err: 'failed' } }),
+    make: request =>
+      makeSolanaEngine({
+        getSignaturesForAddress: async () =>
+          Array.from({ length: 50 }, (_, i) => ({ signature: String(i) })),
+        getTransactions: async () => {
+          throw new Error('One of them is bad')
+        },
+        getTransaction: request
+      }),
+    run: engine => engine.queryTransactions()
+  },
+  ...(['mainnet', 'trc20'] as const).map(type => ({
+    name: `Tron ${type}`,
+    answer: () => ({
+      data: [],
+      meta: { links: { next: 'more' }, page_size: 200 },
+      success: true
+    }),
+    make: (request: Request) =>
+      makeEngine(TronEngine.prototype, {
+        multicastServers: request,
+        otherData: { txQueryCache: { [type]: { timestamp: 0, txid: '' } } },
+        walletLocalData: { publicKey: '' },
+        // The other one is not under test:
+        ...(type === 'trc20' ? { fetchTrxTransactions: async () => {} } : {})
+      }),
+    run: (engine: any) => engine.queryTransactionsInnerLoop()
+  })),
+  {
+    name: 'Algorand',
+    answer: n => ({
+      'current-round': 100,
+      'next-token': 'more',
+      transactions: [
+        {
+          'confirmed-round': 100,
+          fee: 1,
+          'first-valid': 1,
+          id: String(n),
+          'round-time': 1,
+          sender: '',
+          'tx-type': 'pay'
+        }
+      ]
+    }),
+    make: request => {
+      const query = {
+        minRound: () => query,
+        nextToken: () => query,
+        do: request
+      }
+      algosdk.Indexer.prototype.lookupAccountTransactions = () => query as any
+      return makeEngine(AlgorandEngine.prototype, {
+        networkInfo: { indexerServers: ['http://127.0.0.1:1'] },
+        otherData: { latestRound: 1 },
+        processAlgorandTransaction: () => {},
+        walletLocalData: { blockHeight: 100, publicKey: '' }
+      })
+    },
+    run: engine => engine.queryTransactionsInner()
+  },
+  {
+    name: 'Cardano txids',
+    answer: n => [{ tx_hash: String(n), block_height: n }],
+    make: request => makeCardanoEngine(request),
+    run: engine => engine.queryTransactions()
+  },
+  {
+    name: 'Cardano transactions',
+    answer: () => [],
+    make: request =>
+      makeCardanoEngine(async (path: string) =>
+        path === 'tx_info'
+          ? await request()
+          : Array.from({ length: 1000 }, (_, i) => ({
+              tx_hash: String(i),
+              block_height: 1
+            }))
+      ),
+    run: engine => engine.queryTransactions()
+  },
+  {
+    name: 'Polkadot',
+    answer: () => ({ data: { count: 1000, transfers: [] } }),
+    make: request =>
+      makeEngine(PolkadotEngine.prototype, {
+        fetchSubscan: request,
+        networkInfo: { subscanBaseUrls: ['a'], subscanQueryLimit: 100 },
+        otherData: { subscanUrlMap: {} },
+        queryTxMutex: async (callback: () => Promise<void>) => await callback(),
+        walletInfo: { keys: { publicKey: '' } }
+      }),
+    run: engine => engine.queryTransactions()
+  },
+  {
+    name: 'Liberland dollars',
+    answer: n => makeLiberlandPage('transfers', n),
+    make: request => makeLiberlandEngine(request),
+    run: engine => engine.queryLiberlandTransactions()
+  },
+  {
+    name: 'Liberland merits',
+    answer: n => makeLiberlandPage('merits', n),
+    make: request =>
+      makeLiberlandEngine(async (_endpoint: string, operation: string) => {
+        if (operation === 'Merits') return await request()
+        const page = makeLiberlandPage('transfers', 0)
+        page.data.transfers.pageInfo.hasNextPage = false
+        return page
+      }),
+    run: engine => engine.queryLiberlandTransactions()
+  },
+  {
+    name: 'Stellar',
+    answer: n => ({ records: [{ paging_token: String(n) }] }),
+    make: request => {
+      const next = async (): Promise<unknown> =>
+        Object.assign((await request()) as object, { next })
+      return makeEngine(StellarEngine.prototype, {
+        multicastServers: next,
+        otherData: { lastPagingToken: '0' },
+        processTransaction: async (tx: any) => tx.paging_token,
+        walletLocalData: { blockHeight: 5, publicKey: '' }
+      })
+    },
+    run: engine => engine.checkTransactionsInnerLoop()
+  },
+  ...(['getIncomingTransactions', 'getOutgoingTransactions'] as const).map(
+    name => ({
+      name: `EOS ${name}`,
+      answer: (n: number) => ({ actions: Array(10).fill({ block_num: n }) }),
+      make: (request: Request) =>
+        makeEngine(EosEngine.prototype, {
+          accountNameChecked: true,
+          currencyInfo: { currencyCode: 'EOS' },
+          error: () => {},
+          multicastServers: async (func: string) =>
+            func === name ? await request() : { actions: [] },
+          otherData: {
+            accountName: 'me',
+            highestTxHeight: {},
+            lastQueryActionSeq: {}
+          },
+          processIncomingTransaction: (action: any) => action.block_num,
+          processOutgoingTransaction: (action: any) => action.block_num
+        }),
+      run: (engine: any) => engine.checkTransactionsInnerLoop()
+    })
+  )
+]
+
+function makeSolanaEngine(connection: object, txQueryLimit = 1000): any {
+  return makeEngine(SolanaEngine.prototype, {
+    base58PublicKey: '11111111111111111111111111111111',
+    error: () => {},
+    networkInfo: { txQueryLimit },
+    otherData: { newestTxid: { '': '' } },
+    tools: { archiveConnections: [connection] },
+    usedTokenIdSet: new Set([''])
+  })
+}
+
+function makeCardanoEngine(
+  fetchPostKoios: (path: string) => Promise<unknown>
+): any {
+  return makeEngine(CardanoEngine.prototype, {
+    fetchPostKoios,
+    otherData: {
+      latestQueryTransactionsBlockHeight: 0,
+      latestQueryTransactionsTxid: ''
+    },
+    walletInfo: { keys: { bech32Address: '' } }
+  })
+}
+
+function makeLiberlandEngine(
+  fetchLiberlandScan: (endpoint: string, operation: string) => Promise<unknown>
+): any {
+  return makeEngine(PolkadotEngine.prototype, {
+    addTransaction: () => {},
+    fetchLiberlandScan,
+    getCurrencyCode: () => 'LLD',
+    getDenomination: () => ({ name: 'LLD', multiplier: '1' }),
+    networkInfo: { liberlandScanUrl: 'http://127.0.0.1:1' },
+    otherData: { newestTxid: { '': 'old', '1': 'old' } },
+    walletInfo: { keys: { publicKey: 'me' } }
+  })
+}
+
+/** A page with one transfer, and more pages after it. */
+function makeLiberlandPage(kind: 'transfers' | 'merits', n: number): any {
+  const id = String(n)
+  const events = { nodes: [{ id }] }
+  const block = {
+    number: '100',
+    timestamp: '2023-01-01T00:00:00',
+    extrinsics: { nodes: [{ hash: `0x${n}`, events }] }
+  }
+  return {
+    data: {
+      [kind]: {
+        nodes: [
+          { id, fromId: 'me', toId: 'you', value: '1', block, eventIndex: 0 }
+        ],
+        pageInfo: { hasNextPage: true, endCursor: id },
+        totalCount: 1000
+      }
+    }
+  }
+}
+
+describe('a transaction pass over a long history', function () {
+  afterEach(function () {
+    Object.assign(algosdk.Indexer.prototype, { lookupAccountTransactions })
+  })
+
+  for (const { name, answer, make, run } of longPasses) {
+    it(`ends when the engine stops: ${name}`, async function () {
+      let requests = 0
+      const engine = make(async () => {
+        ++requests
+        if (requests === 3) ++engine.killCount
+        // A pass that never ends hangs here, rather than spinning:
+        if (requests > 5) await new Promise(() => {})
+        return answer(requests)
+      })
+      // Only a pass that reached its end reports one:
+      const setHistoryRatios = (): void => {
+        throw new Error('The pass went on')
+      }
+      engine.syncTracker.setHistoryRatios = setHistoryRatios
+      await run(engine)
+      expect(requests).equals(3)
+    })
+  }
+
+  for (const name of ['Liberland dollars', 'Liberland merits']) {
+    it(`reads the rest after a stop partway: ${name}`, async function () {
+      const pass = longPasses.find(pass => pass.name === name)
+      if (pass == null) throw new Error('No such pass')
+      let requests = 0
+      const engine = pass.make(async () => {
+        if (++requests === 3) ++engine.killCount
+        if (requests > 5) throw new Error('The pass went on')
+        return pass.answer(requests)
+      })
+      await pass.run(engine)
+      expect(engine.otherData.newestTxid).deep.equals({ '': 'old', '1': 'old' })
+    })
+  }
 })

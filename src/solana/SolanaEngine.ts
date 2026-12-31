@@ -542,13 +542,16 @@ export class SolanaEngine extends CurrencyEngine<
   }
 
   async queryTransactions(): Promise<void> {
+    const { killCount } = this
     if (this.usedTokenIdSet.size === 0) {
       // queryBalance needs to run once before we lookup transactions
       await this.queryBalance()
+      if (killCount !== this.killCount) return
     }
 
     const mainPubkey = new PublicKey(this.base58PublicKey)
     await this.queryTransactionsInner(null, mainPubkey)
+    if (killCount !== this.killCount) return
     this.sendTransactionEvents()
     this.syncTracker.updateHistoryRatio(null, 1)
 
@@ -565,6 +568,7 @@ export class SolanaEngine extends CurrencyEngine<
           new PublicKey(this.networkInfo.associatedTokenPublicKey)
         )
         await this.queryTransactionsInner(tokenId, pk)
+        if (killCount !== this.killCount) return
         this.sendTransactionEvents()
       }
       this.syncTracker.updateHistoryRatio(tokenId, 1)
@@ -589,6 +593,7 @@ export class SolanaEngine extends CurrencyEngine<
    * reports identically on every sync until the client learns the version.
    */
   async fetchTransactionChunk(signatures: string[]): Promise<TransactionChunk> {
+    const { killCount } = this
     const options = {
       commitment: this.networkInfo.commitment,
       // Solana v1 transactions arrive with Agave 4.2. The RPC answers
@@ -618,6 +623,8 @@ export class SolanaEngine extends CurrencyEngine<
     // version answers, so an outage on another node cannot hide that answer.
     const unavailable = new Set<string>()
     for (let i = 0; i < signatures.length; i++) {
+      // The caller drops the chunk of a stopped engine:
+      if (killCount !== this.killCount) break
       if (transactions[i] != null) continue
       const signature = signatures[i]
       const funcs = this.tools.archiveConnections.map(
@@ -654,6 +661,8 @@ export class SolanaEngine extends CurrencyEngine<
     tokenId: EdgeTokenId,
     pubkey: PublicKey
   ): Promise<void> {
+    // A long pass ends when the engine stops, since a resync waits for it:
+    const { killCount } = this
     const safeTokenId = tokenId ?? ''
     let before: string | undefined
     const until =
@@ -676,6 +685,7 @@ export class SolanaEngine extends CurrencyEngine<
         const response: ConfirmedSignatureInfo[] = await asyncStaggeredRace(
           funcs
         )
+        if (killCount !== this.killCount) return
         txids = txids.concat(response)
         if (response.length < this.networkInfo.txQueryLimit) break // RPC limit
         before = response[this.networkInfo.txQueryLimit - 1].signature
@@ -714,6 +724,7 @@ export class SolanaEngine extends CurrencyEngine<
 
       // Process the transactions from oldest to newest
       for (let i = 0; i < transactions.length; i++) {
+        if (killCount !== this.killCount) return
         numProcessedTx++
         const tx = transactions[i]
         const signature = transactionRequest[i]
@@ -758,6 +769,7 @@ export class SolanaEngine extends CurrencyEngine<
             sawRetryableGap = true
             continue
           }
+          if (killCount !== this.killCount) return
           if (blocktimeClean == null) {
             advanceWatermark(signature)
             continue

@@ -383,6 +383,7 @@ export class EosEngine extends CurrencyEngine<
     currencyCode: string
   ): Promise<void> {
     if (!CHECK_TXS_FULL_NODES) throw new Error('Dont use full node API')
+    const { killCount } = this
     const limit = 10
     let skip = 0
     let finish = false
@@ -403,6 +404,7 @@ export class EosEngine extends CurrencyEngine<
         'getOutgoingTransactions',
         params
       )
+      if (killCount !== this.killCount) return
       let actions = []
       // if the actions array is not empty, then set the actions variable
       if (actionsObject.actions != null && actionsObject.actions.length > 0) {
@@ -448,6 +450,7 @@ export class EosEngine extends CurrencyEngine<
 
     let newHighestTxHeight = this.otherData.highestTxHeight[currencyCode] ?? 0
 
+    const { killCount } = this
     const limit = 10
     let skip = 0
     let finish = false
@@ -469,6 +472,7 @@ export class EosEngine extends CurrencyEngine<
       }
       const actionsObject: HyperionGetTransactionResponse =
         await this.multicastServers('getIncomingTransactions', params)
+      if (killCount !== this.killCount) return
       let actions = []
       // sort transactions by block height (blockNum) since they can be out of order
       actionsObject.actions.sort((a, b) => b.block_num - a.block_num)
@@ -511,6 +515,8 @@ export class EosEngine extends CurrencyEngine<
     if (!this.accountNameChecked) {
       return
     }
+    // A long pass ends when the engine stops, since a resync waits for it:
+    const { killCount } = this
     const acct = this.otherData.accountName
 
     for (const tokenId of [null, ...this.enabledTokenIds]) {
@@ -520,6 +526,7 @@ export class EosEngine extends CurrencyEngine<
           : this.allTokensMap[tokenId].currencyCode
       try {
         await this.checkIncomingTransactions(acct, currencyCode)
+        if (killCount !== this.killCount) return
         await this.checkOutgoingTransactions(acct, currencyCode)
       } catch (e: any) {
         // Unactivated accounts can continue to update status
