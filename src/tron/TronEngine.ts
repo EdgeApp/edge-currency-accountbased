@@ -91,6 +91,7 @@ const {
   }
 } = TronWeb
 
+/** One for every wallet, since they share the servers' rate limit. */
 const queryTxMutex = makeMutex()
 
 const ACCOUNT_POLL_MILLISECONDS = getRandomDelayMs(20000)
@@ -380,10 +381,21 @@ export class TronEngine extends CurrencyEngine<
     }
   }
 
+  /** Settles a pass that still waits for `queryTxMutex`. */
+  private leaveQueue: () => void = () => {}
+
   async queryTransactions(): Promise<void> {
-    return await queryTxMutex(
-      async () => await this.queryTransactionsInnerLoop()
-    )
+    const { killCount } = this
+    await new Promise<void>((resolve, reject) => {
+      this.leaveQueue = resolve
+      queryTxMutex(async () => {
+        // This one left the queue, and a new pass may have joined it:
+        if (killCount !== this.killCount) return
+        // From here on a resync has to wait for what the pass writes:
+        this.leaveQueue = () => {}
+        await this.queryTransactionsInnerLoop()
+      }).then(resolve, reject)
+    })
   }
 
   async queryTransactionsInnerLoop(): Promise<void> {
@@ -1524,6 +1536,12 @@ export class TronEngine extends CurrencyEngine<
     this.addToLoop('checkUpdateNetworkFees', NETWORKFEES_POLL_MILLISECONDS)
     this.addToLoop('queryTransactions', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
+  }
+
+  async killEngine(): Promise<void> {
+    await super.killEngine()
+    // Another wallet's long pass must not hold up this one's resync:
+    this.leaveQueue()
   }
 
   async getStakingStatus(): Promise<EdgeStakingStatus> {

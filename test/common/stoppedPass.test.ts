@@ -14,6 +14,7 @@ import { StellarEngine } from '../../src/stellar/StellarEngine'
 import { TonEngine } from '../../src/ton/TonEngine'
 import { TronEngine } from '../../src/tron/TronEngine'
 import { fakeLog } from '../fake/fakeLog'
+import { makeDeferred } from '../fake/makeDeferred'
 import fioactions from '../fixtures/fioactions.json'
 
 type Request = () => Promise<unknown>
@@ -451,4 +452,71 @@ describe('a transaction pass over a long history', function () {
       expect(engine.otherData.newestTxid).deep.equals({ '': 'old', '1': 'old' })
     })
   }
+})
+
+describe('Tron passes, which run one at a time across wallets', function () {
+  /** A wallet whose passes wait for `answer`, and what they did. */
+  const makeWallet = (
+    answer: Promise<unknown>
+  ): { engine: any; events: string[] } => {
+    const events: string[] = []
+    const engine = makeEngine(TronEngine.prototype, {
+      leaveQueue: () => {},
+      queryTransactionsInnerLoop: async () => {
+        events.push('start')
+        await answer
+        events.push('end')
+      },
+      tasks: new Map()
+    })
+    return { engine, events }
+  }
+  const tick = async (): Promise<void> => {
+    await new Promise(resolve => setTimeout(resolve, 0))
+  }
+
+  it('settle at a stop while they wait for another wallet', async function () {
+    const answer = makeDeferred<undefined>()
+    const other = makeWallet(answer.promise)
+    const { engine, events } = makeWallet(Promise.resolve())
+    const running = other.engine.queryTransactions()
+    const stale = engine.queryTransactions()
+    await engine.killEngine()
+    await stale
+    expect(other.events).deep.equals(['start'])
+
+    // The next pass still waits its turn, and is the only one that runs:
+    const next = engine.queryTransactions()
+    await tick()
+    expect(events).deep.equals([])
+    answer.resolve(undefined)
+    await Promise.all([running, next])
+    expect(events).deep.equals(['start', 'end'])
+  })
+
+  it('settle after a stop only once they end, when they run', async function () {
+    const answer = makeDeferred<undefined>()
+    const { engine, events } = makeWallet(answer.promise)
+    const pass = engine.queryTransactions().then(() => events.push('settled'))
+    await engine.killEngine()
+    await tick()
+    expect(events).deep.equals(['start'])
+    answer.resolve(undefined)
+    await pass
+    expect(events).deep.equals(['start', 'end', 'settled'])
+  })
+
+  it('pass on the error of one that fails', async function () {
+    const failure = Promise.reject(new Error('down'))
+    const { engine } = makeWallet(failure)
+    let error: unknown
+    await engine.queryTransactions().catch((e: unknown) => {
+      error = e
+    })
+    expect(String(error)).includes('down')
+    // And the lock is free again:
+    const { engine: other, events } = makeWallet(Promise.resolve())
+    await other.queryTransactions()
+    expect(events).deep.equals(['start', 'end'])
+  })
 })
