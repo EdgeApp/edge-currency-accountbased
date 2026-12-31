@@ -223,7 +223,7 @@ export async function importFromDisklet(
       }
     }
 
-    const refused = await writeTransactions(db, items, async batch => {
+    const refused = await writeTransactions(db, log, items, async batch => {
       await db.batchWrite({
         saveTxs: batch.flatMap(item => item.txs),
         // Only under keys that have none: a kill and a retry must not

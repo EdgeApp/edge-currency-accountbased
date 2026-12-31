@@ -1195,22 +1195,28 @@ export class CurrencyEngine<
       }
     }
 
-    const refused = await writeTransactions(txDatabase, items, async batch => {
-      // The row is replaced whole, so keep what is stored and not in memory:
-      // assets left out by the limit on their list, and fields the latest
-      // report of an asset does not have.
-      const [stored] = await txDatabase.getRows([
-        { table: 'txDetail', keys: batch.map(item => item.detail.txid) }
-      ])
-      const rows = batch.map(({ detail }, row) => {
-        const old = stored.rows[row] as TxDetail | undefined
-        return mergeTxDetail(old, detail)
-      })
-      await txDatabase.batchWrite({
-        saveTxs: batch.flatMap(item => item.txs),
-        putRows: [{ table: 'txDetail', rows }]
-      })
-    })
+    const { log } = this
+    const refused = await writeTransactions(
+      txDatabase,
+      log,
+      items,
+      async batch => {
+        // The row is replaced whole, so keep what is stored and not in memory:
+        // assets left out by the limit on their list, and fields the latest
+        // report of an asset does not have.
+        const [stored] = await txDatabase.getRows([
+          { table: 'txDetail', keys: batch.map(item => item.detail.txid) }
+        ])
+        const rows = batch.map(({ detail }, row) => {
+          const old = stored.rows[row] as TxDetail | undefined
+          return mergeTxDetail(old, detail)
+        })
+        await txDatabase.batchWrite({
+          saveTxs: batch.flatMap(item => item.txs),
+          putRows: [{ table: 'txDetail', rows }]
+        })
+      }
+    )
     for (const item of refused) this.logRefused(item)
   }
 
