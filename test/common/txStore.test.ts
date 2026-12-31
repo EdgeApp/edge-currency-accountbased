@@ -14,6 +14,7 @@ import {
   Fixture,
   makeStoreFixture,
   makeTx,
+  overrideDatabase,
   TestEngine,
   TOKEN_ID,
   WALLET_ID
@@ -428,6 +429,68 @@ describe('engine transaction store', function () {
       expect(engine.transactionList[''][0].networkFee).equals('5')
     })
 
+    it('keeps the detail of a report the core stored first', async function () {
+      const { fixture, engine } = await makeWarmEngine([])
+      // One token send, whose two assets do not share these fields:
+      const chain = makeTx({
+        tokenId: null,
+        isSend: true,
+        memos: [{ type: 'text', value: 'rent' }],
+        otherParams: { nonce: 7 }
+      })
+      const token = makeTx({
+        tokenId: TOKEN_ID,
+        isSend: false,
+        nativeAmount: '5000000',
+        ourReceiveAddresses: ['0xabc']
+      })
+      engine.addTransaction(null, chain)
+      engine.addTransaction(TOKEN_ID, token)
+      const { txs } = splitTransaction(
+        [
+          ['', chain],
+          [TOKEN_ID, token]
+        ],
+        'ethereum'
+      )
+      await db(fixture).saveTxs(txs)
+      await engine.save()
+
+      const [detail] = await db(fixture).getRows([
+        { table: 'txDetail', keys: [chain.txid] }
+      ])
+      const { assets } = detail.rows[0] as TxDetail
+      expect(assets[''].isSend).equals(true)
+      expect(assets[''].memos).deep.equals(chain.memos)
+      expect(assets[''].otherParams).deep.equals({ nonce: 7 })
+      expect(assets[TOKEN_ID].isSend).equals(false)
+    })
+
+    it('takes the detail from the next report after a stop before the save', async function () {
+      const fixture = await makeStoreFixture()
+      const report = (blockHeight = 19000000): EdgeTransaction =>
+        makeTx({ tokenId: null, blockHeight, otherParams: { nonce: 7 } })
+      const { txs } = splitTransaction([['', report()]], 'ethereum')
+      await db(fixture).saveTxs(txs)
+
+      const engine = await fixture.restart()
+      expect(engine.transactionList[''][0].otherParams).not.deep.equals({
+        nonce: 7
+      })
+      // One that is behind the stored copy still changes nothing:
+      engine.addTransaction(null, report(0))
+      expect(engine.dirtyTxids.size).equals(0)
+
+      engine.addTransaction(null, report())
+      await engine.save()
+      const [saved] = (await fixture.restart()).transactionList['']
+      expect(saved.otherParams).deep.equals({ nonce: 7 })
+
+      // Once is enough:
+      engine.addTransaction(null, report())
+      expect(engine.dirtyTxids.size).equals(0)
+    })
+
     it('loads again after a load that failed', async function () {
       const { fixture, engine } = await makeWarmEngine([pending, older])
       const txDatabase = db(fixture)
@@ -606,8 +669,7 @@ describe('engine transaction store', function () {
       const failure: { all?: string; txid?: string } = {}
       return {
         failure,
-        txDatabase: {
-          ...txDatabase,
+        txDatabase: overrideDatabase(txDatabase, {
           batchWrite: async batch => {
             if (failure.all != null) throw new Error(failure.all)
             if (batch.saveTxs?.some(tx => tx.txid === failure.txid) === true) {
@@ -619,7 +681,7 @@ describe('engine transaction store', function () {
             if (failure.all != null) throw new Error(failure.all)
             await txDatabase.putRows(rows)
           }
-        }
+        })
       }
     }
     const refusals = (errors: string[]): string[] =>
@@ -741,8 +803,7 @@ describe('engine transaction store', function () {
     })
     let broken = false
     const fixture = await makeStoreFixture({
-      txDatabase: {
-        ...txDatabase,
+      txDatabase: overrideDatabase(txDatabase, {
         batchWrite: async batch => {
           if (broken) throw new Error('disk full')
           await txDatabase.batchWrite(batch)
@@ -751,7 +812,7 @@ describe('engine transaction store', function () {
           if (broken) throw new Error('disk full')
           await txDatabase.putRows(rows)
         }
-      }
+      })
     })
 
     broken = true
@@ -777,12 +838,11 @@ describe('engine transaction store', function () {
     })
     let error: unknown
     await makeStoreFixture({
-      txDatabase: {
-        ...txDatabase,
+      txDatabase: overrideDatabase(txDatabase, {
         putRows: async () => {
           throw new Error('disk full')
         }
-      }
+      })
     }).catch((e: unknown) => {
       error = e
     })
@@ -856,14 +916,13 @@ describe('chain documents', function () {
         date: '2020-01-01T00:00:00.000Z',
         tokenData: new Map([[null, { metadata: { name: 'My shop' } }]])
       }))
-    return {
-      ...txDatabase,
+    return overrideDatabase(txDatabase, {
       getTxs: async opts => overlay(await txDatabase.getTxs(opts)),
       getTxPage: async opts => {
         const page = await txDatabase.getTxPage(opts)
         return { ...page, transactions: overlay(page.transactions) }
       }
-    }
+    })
   }
 
   for (const seenTxCheckpoint of [undefined, '0']) {
@@ -918,8 +977,13 @@ describe('a full transaction list', function () {
   const START = 1717000000
   const txid = (i: number): string => `0x${i.toString(16)}`
 
-  /** A wallet with one more settled transaction than memory holds. */
-  async function makeFull(): Promise<{ engine: TestEngine; fixture: Fixture }> {
+  /**
+   * A wallet with one more settled transaction than memory holds, with the
+   * engine's own detail of them or without.
+   */
+  async function makeFull(
+    hasDetail = true
+  ): Promise<{ engine: TestEngine; fixture: Fixture }> {
     const fixture = await makeStoreFixture()
     const split = Array.from({ length: LIMIT + 1 }, (_, i) =>
       splitTransaction(
@@ -929,7 +993,9 @@ describe('a full transaction list', function () {
     )
     await db(fixture).batchWrite({
       saveTxs: split.flatMap(item => item.txs),
-      putRows: [{ table: 'txDetail', rows: split.map(item => item.detail) }]
+      putRows: hasDetail
+        ? [{ table: 'txDetail', rows: split.map(item => item.detail) }]
+        : []
     })
     return { engine: await fixture.restart(), fixture }
   }
@@ -959,6 +1025,28 @@ describe('a full transaction list', function () {
     )
     expect(engine.dirtyTxids.size).equals(0)
     expect(engine.transactionList[''].length).equals(LIMIT)
+  })
+
+  it('takes a repeat of one the core stored without its detail', async function () {
+    this.timeout(20000)
+    const { engine, fixture } = await makeFull(false)
+    const repeat = makeTx({
+      tokenId: null,
+      txid: txid(0),
+      date: START,
+      otherParams: { nonce: 7 }
+    })
+    engine.addTransaction(null, repeat)
+    await engine.save()
+    const [detail] = await db(fixture).getRows([
+      { table: 'txDetail', keys: [txid(0)] }
+    ])
+    const { assets } = detail.rows[0] as TxDetail
+    expect(assets[''].otherParams).deep.equals({ nonce: 7 })
+
+    // Now that it is saved, another repeat is ignored:
+    engine.addTransaction(null, repeat)
+    expect(engine.dirtyTxids.size).equals(0)
   })
 })
 
