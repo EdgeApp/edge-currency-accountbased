@@ -330,6 +330,24 @@ describe('PiratechainEngine resync', function () {
     expect(raw.synchronizerStatus).equals('SYNCING')
   })
 
+  it('goes on when the SDK is slow to answer the rescan', async function () {
+    const { engine } = await makeEngine()
+    const raw = engine as any
+    engine.startEngine = async () => {}
+    engine.clearBlockchainCache = async () => {}
+    raw.rescanTimeout = 5
+    let rescans = 0
+    raw.synchronizer = {
+      rescan: async () => {
+        ++rescans
+        await new Promise(() => {})
+      }
+    }
+    await engine.resyncBlockchain()
+    expect(rescans).equals(1)
+    expect(raw.synchronizerStatus).equals('SYNCING')
+  })
+
   it('stays off when the core stops the engine during the clear', async function () {
     const { engine } = await makeEngine()
     engine.engineOn = true
