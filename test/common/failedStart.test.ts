@@ -300,35 +300,75 @@ describe('an XRP connection', function () {
 
 describe('a Polkadot connection', function () {
   const { create } = ApiPromise
+  let broken: boolean
+  /** What a connect waits for. */
+  let answer: Promise<unknown>
+  let opened: number
+  let closed: number
 
-  afterEach(function () {
-    ApiPromise.create = create
-  })
-
-  it('is shared by two starts, and closed by the last stop', async function () {
-    let opened = 0
-    let closed = 0
-    const answer = makeDeferred<undefined>()
+  beforeEach(function () {
+    broken = false
+    answer = Promise.resolve()
+    opened = 0
+    closed = 0
     ApiPromise.create = async options => {
       await (options?.provider as WsProvider).disconnect()
+      await answer
+      if (broken) throw new Error('no node')
       ++opened
-      await answer.promise
       const api = {
         consts: { balances: { existentialDeposit: 1 } },
         disconnect: async () => ++closed
       }
       return api as unknown as ApiPromise
     }
-    const tools = new PolkadotTools({
+  })
+
+  afterEach(function () {
+    ApiPromise.create = create
+  })
+
+  const makeTools = (): PolkadotTools =>
+    new PolkadotTools({
       // Nothing listens here, and the fake above never connects:
       networkInfo: { rpcNodes: ['ws://127.0.0.1:1'] }
     } as any)
-    const engine = makeEngine(PolkadotEngine.prototype, tools)
+
+  it('fails for every wallet that waits, and then for none', async function () {
+    const tools = makeTools()
+    broken = true
+    const results = await Promise.allSettled([
+      tools.connectApi('a'),
+      tools.connectApi('b')
+    ])
+    expect(results.map(({ status }) => status)).deep.equals([
+      'rejected',
+      'rejected'
+    ])
+    broken = false
+    await tools.connectApi('b')
+    expect(opened).equals(1)
+  })
+
+  it('is opened anew by a start after the last stop', async function () {
+    const tools = makeTools()
+    const first = await tools.connectApi('a')
+    await tools.disconnectApi('a')
+    expect([opened, closed]).deep.equals([1, 1])
+    const second = await tools.connectApi('a')
+    expect(second).not.equals(first)
+    expect([opened, closed]).deep.equals([2, 1])
+  })
+
+  it('is shared by two starts, and closed by the last stop', async function () {
+    const first = makeDeferred<undefined>()
+    answer = first.promise
+    const engine = makeEngine(PolkadotEngine.prototype, makeTools())
 
     const starts = [engine.startEngine()]
     await engine.killEngine()
     starts.push(engine.startEngine())
-    answer.resolve(undefined)
+    first.resolve(undefined)
     await Promise.all(starts)
     expect(engine.engineOn).equals(true)
     expect([opened, closed]).deep.equals([1, 0])
