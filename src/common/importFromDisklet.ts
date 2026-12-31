@@ -29,18 +29,17 @@ import {
  *
  * The only module that knows the files' shapes. It runs before the engine
  * loads anything, and writes a marker row when it is done; with the marker
- * there, the files are never read again. An entry that cannot be stored is
- * logged and left out, and never keeps the wallet from starting. They are never written either --
+ * there, the files are never read again. They are never written either --
  * the core hands them out read-only -- and a resync deletes them, through
- * `deleteLegacyFiles`, so a forgotten history cannot come back.
+ * `deleteLegacyFiles`, so a forgotten history cannot come back. An entry that
+ * cannot be stored is logged and left out, and never keeps the wallet from
+ * starting.
  *
- * The files stay on disk after the import. A login can get a temporary
- * database, which is deleted at logout, and deleting the files then would
- * lose what the wallet's own database has not imported. A database that has
- * to be rebuilt reads them again too, and for memos and transaction keys
- * recorded at broadcast there is no other copy on this device. The balances
- * and cursors in them are old by then, and the next sync brings them up to
- * date.
+ * The files stay on disk after the import, except the ones an engine names in
+ * `deleteAfterImport`. A database that has to be rebuilt reads them again, and
+ * for memos and transaction keys recorded at broadcast there is no other copy
+ * on this device. The balances and cursors in them are old by then, and the
+ * next sync brings them up to date.
  */
 
 /** The `meta` row whose presence means the import has run. */
