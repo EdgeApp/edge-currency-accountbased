@@ -277,21 +277,22 @@ const describeRequest = (body: GraphqlBody): string => {
 const added = (transactions: EdgeTransaction[]): string[][] =>
   transactions.map(tx => [tx.txid, tx.nativeAmount])
 
+const USDC =
+  '0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC'
+const USDC_ID =
+  '0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7usdcUSDC'
+const TOKENS: EdgeTokenMap = {
+  [USDC_ID]: {
+    currencyCode: 'USDC',
+    denominations: [{ multiplier: '1000000', name: 'USDC' }],
+    displayName: 'USD Coin',
+    networkLocation: { contractAddress: USDC }
+  }
+}
+
 describe('SuiEngine balances and sends', function () {
   const SUI =
     '0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI'
-  const USDC =
-    '0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC'
-  const USDC_ID =
-    '0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7usdcUSDC'
-  const TOKENS: EdgeTokenMap = {
-    [USDC_ID]: {
-      currencyCode: 'USDC',
-      denominations: [{ multiplier: '1000000', name: 'USDC' }],
-      displayName: 'USD Coin',
-      networkLocation: { contractAddress: USDC }
-    }
-  }
   const DIGEST = '2WbsXjQJuKV2xc3du8GXwhCzch9gppCe89rb65c3nqZm'
   const GAS_COIN =
     '0x1111111111111111111111111111111111111111111111111111111111111111'
@@ -905,9 +906,6 @@ describe('SuiEngine history sweep', function () {
 })
 
 describe('SuiEngine transaction amounts', function () {
-  const USDC =
-    '0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC'
-
   /** Syncs one transaction the wallet sent, and returns what the engine reported. */
   const sendOne = async (
     changes: Array<[coinType: string, amount: string]>,
@@ -935,7 +933,8 @@ describe('SuiEngine transaction amounts', function () {
             false,
             'c1'
           )
-      }
+      },
+      tokens: TOKENS
     })
     await engine.queryTransactions()
     return transactions
@@ -952,12 +951,18 @@ describe('SuiEngine transaction amounts', function () {
   })
 
   it('charges a token send only its gas in SUI', async function () {
-    const [tx] = await sendOne([
+    const [tx, token] = await sendOne([
       [SUI, '-2500'],
       [USDC, '-1000000']
     ])
     assert.equal(tx.tokenId, null)
     assert.equal(tx.nativeAmount, '-2500')
+    assert.equal(tx.networkFee, '2500')
+    assert.equal(tx.parentNetworkFee, undefined)
+    // The fee is no amount of the token's:
+    assert.equal(token.nativeAmount, '-1000000')
+    assert.equal(token.networkFee, '0')
+    assert.equal(token.parentNetworkFee, '2500')
   })
 
   it('credits a send whose storage rebate beats its gas', async function () {
