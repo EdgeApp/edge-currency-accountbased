@@ -40,7 +40,6 @@ import {
   SafePiratechainWalletInfo
 } from './piratechainTypes'
 
-/** The longest a resync waits for the SDK to accept or refuse a rescan. */
 const RESCAN_ANSWER_MILLISECONDS = 10000
 
 export class PiratechainEngine extends CurrencyEngine<
@@ -61,6 +60,9 @@ export class PiratechainEngine extends CurrencyEngine<
   /** Set once this engine start has refreshed the cached address: */
   addressRefreshed: boolean
   makeSynchronizer: PiratechainIo['makeSynchronizer']
+
+  /** The longest a resync waits for the SDK to accept or refuse a rescan. */
+  protected rescanTimeout = RESCAN_ANSWER_MILLISECONDS
 
   // Synchronizer management
   started: boolean
@@ -389,7 +391,7 @@ export class PiratechainEngine extends CurrencyEngine<
     try {
       await timeout(
         synchronizer.rescan(this.birthdayHeight),
-        RESCAN_ANSWER_MILLISECONDS,
+        this.rescanTimeout,
         noAnswer
       )
     } catch (error: unknown) {
