@@ -143,7 +143,8 @@ export class ZcashEngine extends CurrencyEngine<
     makeSynchronizer: ZcashIo['makeSynchronizer']
   ) {
     super(env, tools, walletInfo, opts, makeZcashSyncTracker)
-    // The rows replace these, as for Pirate Chain:
+    // Not just tidying: what these hold must not stay on disk until a resync.
+    // See `deleteAfterImport` in `CurrencyEngine`:
     this.deleteAfterImport = [DATA_STORE_FILE, TRANSACTION_STORE_FILE]
     const { networkInfo } = env
     this.currentSettings = asZcashUserSettings(opts.userSettings ?? {})
@@ -217,7 +218,10 @@ export class ZcashEngine extends CurrencyEngine<
     this.otherData = asZcashWalletOtherData(raw)
   }
 
-  /** This engine records no receive addresses, so an import has none either. */
+  /**
+   * Leaves out the receive addresses of the old files, which must not reach
+   * the rows. This engine records none of its own.
+   */
   protected prepareImportedTransaction(
     transaction: EdgeTransaction
   ): EdgeTransaction {
