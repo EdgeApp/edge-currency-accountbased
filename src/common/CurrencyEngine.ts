@@ -1884,8 +1884,9 @@ function hasDetailChanged(
   return (
     isSend !== known.isSend ||
     signedTx !== known.signedTx ||
-    // The other states follow from the block height:
-    (confirmations === 'failed' && known.confirmations !== 'failed') ||
+    // These two are verdicts. The other states follow from the block height:
+    ((confirmations === 'dropped' || confirmations === 'failed') &&
+      confirmations !== known.confirmations) ||
     !matchJson(memos, known.memos) ||
     !matchJson(ourReceiveAddresses, known.ourReceiveAddresses) ||
     Object.keys(otherParams).some(
