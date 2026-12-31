@@ -50,6 +50,7 @@ function makeEngine(
   tools: FakeConnection | PolkadotTools | RippleTools
 ): any {
   return Object.assign(Object.create(prototype), {
+    addStatusToLoop: () => {},
     addToLoop: () => {},
     enabledTokenIds: [],
     engineOn: false,

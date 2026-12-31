@@ -239,6 +239,10 @@ export class CurrencyEngine<
   currencyInfo: EdgeCurrencyInfo
   currentSettings: any
   private readonly tasks = new Map<string, PeriodicTask>()
+
+  /** The delays of the tasks a resync does not wait for, by name. */
+  private readonly statusTasks = new Map<string, number>()
+
   walletId: string
   log: EdgeLog
   warn: (message: string, e?: Error) => void
@@ -1388,13 +1392,32 @@ export class CurrencyEngine<
   protected addToLoop(
     name: string,
     msGap: number,
+    callback?: () => Promise<void> | undefined
+  ): void {
+    if (this.tasks.get(name) != null) return
+    this.setTask(name, msGap, callback)
+  }
+
+  /**
+   * Schedules a periodic task that only reads the state of the network or the
+   * account, such as a balance, a block height or a fee. A resync does not
+   * wait for one, so it must write no transactions, and nothing that says how
+   * far the history has been read.
+   */
+  protected addStatusToLoop(name: string, msGap: number): void {
+    if (this.tasks.get(name) != null) return
+    this.statusTasks.set(name, msGap)
+    this.setTask(name, msGap)
+  }
+
+  private setTask(
+    name: string,
+    msGap: number,
     callback: () => Promise<void> | undefined = async () => {
       // @ts-expect-error
       await this[name]()
     }
   ): void {
-    if (this.tasks.get(name) != null) return
-
     const onError = (error: unknown): void => {
       this.log(name + ': ' + String(error))
     }
@@ -1406,6 +1429,7 @@ export class CurrencyEngine<
   protected removeFromLoop(name: string): void {
     this.tasks.get(name)?.stop()
     this.tasks.delete(name)
+    this.statusTasks.delete(name)
   }
 
   // Called by EthereumNetwork
@@ -1648,8 +1672,17 @@ export class CurrencyEngine<
    * find when they finish. A request that hangs holds up a resync no longer
    * than the limit, and then fails it: the pass would write its old cursor
    * into the cleared state, and the history before it would never come back.
+   *
+   * A late balance, height or fee does no such harm, so nothing waits for
+   * one. Each of those tasks starts over instead: the resync clears the
+   * balance, and a task whose request hangs would never read it again.
    */
   private async settleTasks(): Promise<void> {
+    for (const [name, msGap] of this.statusTasks) {
+      this.tasks.get(name)?.stop()
+      this.setTask(name, msGap)
+    }
+
     const stillRunning = new Error(
       'A sync pass is still running. Try the resync again.'
     )

@@ -806,9 +806,9 @@ export class EthereumEngine extends CurrencyEngine<
       })
       .catch(() => this.warn('Error fetching fees from Info Server'))
       .finally(() => {
-        this.addToLoop('updateNetworkFees', feeUpdateFrequencyMs)
+        this.addStatusToLoop('updateNetworkFees', feeUpdateFrequencyMs)
       })
-    this.addToLoop('updateOptimismRollupParams', ROLLUP_FEE_PARAMS)
+    this.addStatusToLoop('updateOptimismRollupParams', ROLLUP_FEE_PARAMS)
     this.ethNetwork.start()
 
     // Start decoy address generation background routine if needed

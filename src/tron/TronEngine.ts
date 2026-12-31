@@ -1530,10 +1530,16 @@ export class TronEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
-    this.addToLoop('checkBlockchainInnerLoop', BLOCKCHAIN_POLL_MILLISECONDS)
-    this.addToLoop('checkAccountInnerLoop', ACCOUNT_POLL_MILLISECONDS)
-    this.addToLoop('checkTokenBalances', ACCOUNT_POLL_MILLISECONDS)
-    this.addToLoop('checkUpdateNetworkFees', NETWORKFEES_POLL_MILLISECONDS)
+    this.addStatusToLoop(
+      'checkBlockchainInnerLoop',
+      BLOCKCHAIN_POLL_MILLISECONDS
+    )
+    this.addStatusToLoop('checkAccountInnerLoop', ACCOUNT_POLL_MILLISECONDS)
+    this.addStatusToLoop('checkTokenBalances', ACCOUNT_POLL_MILLISECONDS)
+    this.addStatusToLoop(
+      'checkUpdateNetworkFees',
+      NETWORKFEES_POLL_MILLISECONDS
+    )
     this.addToLoop('queryTransactions', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
   }

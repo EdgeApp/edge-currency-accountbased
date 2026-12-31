@@ -792,8 +792,11 @@ export class XrpEngine extends CurrencyEngine<
       if (!this.startRequested) await this.tools.disconnectApi(this.walletId)
       return
     }
-    this.addToLoop('checkServerInfoInnerLoop', BLOCKHEIGHT_POLL_MILLISECONDS)
-    this.addToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
+    this.addStatusToLoop(
+      'checkServerInfoInnerLoop',
+      BLOCKHEIGHT_POLL_MILLISECONDS
+    )
+    this.addStatusToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
     this.addToLoop('checkTransactionsInnerLoop', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
   }
