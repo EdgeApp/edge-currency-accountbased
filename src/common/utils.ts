@@ -174,14 +174,16 @@ export function makeMutex(): Mutex {
   let busy = false
   const queue: Array<() => void> = []
   return async function lock<T>(callback: () => T | Promise<T>): Promise<T> {
-    if (busy) await new Promise(resolve => queue.push(() => resolve(undefined)))
+    if (busy) await new Promise<void>(resolve => queue.push(resolve))
+    busy = true
     try {
-      busy = true
       return await callback()
     } finally {
-      busy = false
+      // The next in line takes over a mutex that stays busy, so a call that
+      // arrives before it resumes has to queue too:
       const resolve = queue.shift()
       if (resolve != null) resolve()
+      else busy = false
     }
   }
 }
