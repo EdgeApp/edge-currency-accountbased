@@ -34,6 +34,7 @@ import {
   makeEvmScanUrl
 } from '../networkAdapters/evmScanUrl'
 import { RpcAdapterConfig } from '../networkAdapters/RpcAdapter'
+import { describeFeeError } from './describeFeeError'
 
 export const printFees = (log: EdgeLog, fees: EthereumBaseMultiplier): void => {
   const keys = Object.keys(fees)
@@ -84,7 +85,7 @@ export const FeeProviders = (
 export const fetchFeesFromFeeHistory = async (
   fetch: EdgeFetchFunction,
   currencyInfo: EdgeCurrencyInfo,
-  _initOptions: EthereumInitOptions,
+  initOptions: EthereumInitOptions,
   log: EdgeLog,
   networkInfo: EthereumNetworkInfo
 ): Promise<EthereumBaseMultiplier | undefined> => {
@@ -138,7 +139,9 @@ export const fetchFeesFromFeeHistory = async (
     printFees(log, out)
     return out
   } catch (error) {
-    log.warn(`fetchFeesFromFeeHistory failed: ${String(error)}`)
+    log.warn(
+      `fetchFeesFromFeeHistory failed: ${describeFeeError(error, initOptions)}`
+    )
   }
 }
 

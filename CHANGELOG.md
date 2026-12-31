@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- fixed: (EVM) Log the reason a network fee request failed, without API keys
 - fixed: (XRP) A wallet started offline now connects and syncs once a server can be reached
 - fixed: (XRP) Stopping a wallet that never connected no longer throws or leaves a connection open
 

@@ -92,6 +92,7 @@ import {
   SafeEthWalletInfo,
   TxRpcParams
 } from './ethereumTypes'
+import { describeFeeError } from './fees/describeFeeError'
 import {
   calcMiningFees,
   calcOptimismRollupFees,
@@ -574,7 +575,7 @@ export class EthereumEngine extends CurrencyEngine<
         this.error(
           `Error fetching fees from ${
             externalFeeProvider.name
-          }. ${JSON.stringify(e)}`
+          }. ${describeFeeError(e, this.initOptions)}`
         )
       }
     }
@@ -586,7 +587,12 @@ export class EthereumEngine extends CurrencyEngine<
         if (baseFee == null) return
         this.networkInfo.networkFees.default.baseFee = baseFee
       } catch (error: any) {
-        this.error(`Error fetching base fee: ${JSON.stringify(error)}`)
+        this.error(
+          `Error fetching base fee: ${describeFeeError(
+            error,
+            this.initOptions
+          )}`
+        )
       }
     }
   }
@@ -799,11 +805,23 @@ export class EthereumEngine extends CurrencyEngine<
             if (baseFee == null) return
             this.networkInfo.networkFees.default.baseFee = baseFee
           } catch (error) {
-            this.error(`Error fetching base fee: ${JSON.stringify(error)}`)
+            this.error(
+              `Error fetching base fee: ${describeFeeError(
+                error,
+                this.initOptions
+              )}`
+            )
           }
         }
       })
-      .catch(() => this.warn('Error fetching fees from Info Server'))
+      .catch((error: unknown) =>
+        this.warn(
+          `Error fetching fees from Info Server: ${describeFeeError(
+            error,
+            this.initOptions
+          )}`
+        )
+      )
       .finally(() => {
         this.addToLoop('updateNetworkFees', feeUpdateFrequencyMs)
       })
