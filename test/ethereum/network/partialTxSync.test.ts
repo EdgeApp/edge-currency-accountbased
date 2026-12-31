@@ -8,6 +8,7 @@ import {
   EdgeTransactionsBlockHeightTuple,
   EthereumNetwork
 } from '../../../src/ethereum/EthereumNetwork'
+import { makeRecordingLog } from '../../fake/fakeLog'
 
 const txid =
   '0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789'
@@ -232,6 +233,55 @@ describe('a partial pass on a wallet that has not read its history', function ()
       [otherTxid]
     )
     assert.equal(sends, 1)
+  })
+
+  const partialUpdate = makeUpdate({
+    blockHeight: 400,
+    edgeTransactions: [makeTx()],
+    partial: true
+  })
+
+  it('logs each cause of a failing load once, and adds nothing', async function () {
+    const { network, added, engine } = makeFakeEngine()
+    const { log, errors } = makeRecordingLog()
+    engine.log = log
+    /** Polls with a load that fails for this cause, or works without one. */
+    const poll = async (cause?: string): Promise<void> => {
+      engine.transactionsLoaded = false
+      engine.loadTransactions = async () => {
+        if (cause != null) throw new Error(cause)
+        engine.transactionsLoaded = true
+      }
+      network.processEthereumNetworkUpdate(partialUpdate)
+      await new Promise(resolve => setTimeout(resolve, 0))
+    }
+
+    await poll('disk full')
+    await poll('disk full')
+    assert.lengthOf(errors, 1)
+    assert.include(errors[0], 'disk full')
+    await poll('locked')
+    assert.lengthOf(errors, 2)
+    assert.include(errors[1], 'locked')
+    assert.deepEqual(added, [])
+
+    // A load that works makes the same cause news again:
+    await poll()
+    assert.lengthOf(added, 1)
+    await poll('locked')
+    assert.lengthOf(errors, 3)
+  })
+
+  it('adds nothing when a resync lands during the load', async function () {
+    const { network, added, engine } = makeFakeEngine()
+    engine.transactionsLoaded = false
+    engine.loadTransactions = async () => {
+      ++engine.killCount
+      engine.transactionsLoaded = true
+    }
+    network.processEthereumNetworkUpdate(partialUpdate)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.deepEqual(added, [])
   })
 })
 
