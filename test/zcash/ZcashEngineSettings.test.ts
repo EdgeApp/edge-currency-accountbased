@@ -22,6 +22,7 @@ import { expectRejection } from '../expectRejection'
 import { fakeEngineCallbacks } from '../fake/fakeEngineCallbacks'
 import { makeRecordingLog } from '../fake/fakeLog'
 import { makeReadOnlyDisklet } from '../fake/fakeStorage'
+import { makeDeferred } from '../fake/makeDeferred'
 
 const MNEMONIC = 'fake mnemonic words'
 const BIRTHDAY = 2000000
@@ -29,21 +30,6 @@ const BIRTHDAY = 2000000
 const PRIVATE_KEYS = {
   zcashMnemonic: MNEMONIC,
   zcashBirthdayHeight: BIRTHDAY
-}
-
-interface Deferred<T> {
-  promise: Promise<T>
-  resolve: (value: T) => void
-  reject: (error: unknown) => void
-}
-
-function makeDeferred<T>(): Deferred<T> {
-  const deferred: Partial<Deferred<T>> = {}
-  deferred.promise = new Promise<T>((resolve, reject) => {
-    deferred.resolve = resolve
-    deferred.reject = reject
-  })
-  return deferred as Deferred<T>
 }
 
 async function waitUntil(check: () => boolean): Promise<void> {

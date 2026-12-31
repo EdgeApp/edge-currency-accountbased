@@ -8,6 +8,7 @@ import { XrpEngine } from '../../src/ripple/RippleEngine'
 import { RippleTools } from '../../src/ripple/RippleTools'
 import { SolanaEngine } from '../../src/solana/SolanaEngine'
 import { makeRecordingLog } from '../fake/fakeLog'
+import { makeDeferred } from '../fake/makeDeferred'
 
 /** A node connection that can fail, and counts the engines that hold it. */
 class FakeConnection {
@@ -15,7 +16,7 @@ class FakeConnection {
   subscribers = new Set<string>()
   broken = false
   /** What a connect waits for. */
-  answer: Promise<void> = Promise.resolve()
+  answer: Promise<unknown> = Promise.resolve()
   polkadotApi = {
     consts: { balances: { existentialDeposit: 1 } }
   }
@@ -127,13 +128,11 @@ describe('an engine whose start failed', function () {
     it(`stays off when the core stops it during the connect: ${name}`, async function () {
       const tools = new FakeConnection()
       const engine = makeEngine(prototype, tools)
-      let connect = (): void => {}
-      tools.answer = new Promise(resolve => {
-        connect = resolve
-      })
+      const answer = makeDeferred<undefined>()
+      tools.answer = answer.promise
       const start = engine.startEngine()
       await engine.killEngine()
-      connect()
+      answer.resolve(undefined)
       await start
       expect(engine.engineOn).equals(false)
       expect(tools.users).equals(0)
@@ -143,14 +142,12 @@ describe('an engine whose start failed', function () {
     it(`goes on with the second of two starts: ${name}`, async function () {
       const tools = new FakeConnection()
       const engine = makeEngine(prototype, tools)
-      let connect = (): void => {}
-      tools.answer = new Promise(resolve => {
-        connect = resolve
-      })
+      const answer = makeDeferred<undefined>()
+      tools.answer = answer.promise
       const first = engine.startEngine()
       await engine.killEngine()
       const second = engine.startEngine()
-      connect()
+      answer.resolve(undefined)
       await Promise.all([first, second])
       expect(engine.engineOn).equals(true)
       expect(tools.users + tools.subscribers.size).equals(1)
