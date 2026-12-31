@@ -1016,6 +1016,28 @@ describe('a full transaction list', function () {
     expect((await db(fixture).getTxs()).length).equals(LIMIT + 2)
   })
 
+  it('does not trim for each new transaction', async function () {
+    this.timeout(20000)
+    const { engine } = await makeFull()
+    const raw = engine as any
+    let trims = 0
+    const trimTransactions = raw.trimTransactions.bind(engine)
+    raw.trimTransactions = (safeTokenId: string) => {
+      ++trims
+      trimTransactions(safeTokenId)
+    }
+    for (let i = 0; i < 1000; ++i) {
+      engine.addTransaction(
+        null,
+        makeTx({ tokenId: null, txid: `0xnew${i}`, date: START + 9999 + i })
+      )
+    }
+    expect(trims).most(5)
+    await engine.save()
+    expect(engine.transactionList[''].length).equals(LIMIT)
+    expect(engine.transactionList[''][0].txid).equals('0xnew999')
+  })
+
   it('ignores a repeat of a transaction it holds on disk only', async function () {
     this.timeout(20000)
     const { engine } = await makeFull()
