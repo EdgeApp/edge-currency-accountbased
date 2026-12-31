@@ -38,6 +38,7 @@ import { timeout } from './promiseUtils'
 import type { SyncEngine, SyncTracker } from './SyncTracker'
 import { makeMetaTokens, validateToken } from './tokenHelpers'
 import {
+  assetDetail,
   joinTransaction,
   mergeTxDetail,
   PAGE_SIZE,
@@ -704,7 +705,8 @@ export class CurrencyEngine<
    * A report that arrived before its stored copy was read is compared with
    * it now, by the rule `addTransaction` follows: the stored copy stays
    * unless the report changes something, or the stored copy has no detail of
-   * this engine's. Any other copy in memory came from the database, or has
+   * this engine's. The core can have stored the report's amounts beside the
+   * detail of an older one, so the detail is compared as well. Any other copy in memory came from the database, or has
    * been compared, and is the newer one.
    */
   private mergeStoredTransactions(
@@ -737,7 +739,10 @@ export class CurrencyEngine<
       } else if (uncompared?.has(txid) === true) {
         // The core's own copy of this same report must not replace it:
         if (undetailed?.delete(txid) === true) continue
-        if (!hasTransactionChanged(transaction, list[index])) {
+        if (
+          !hasTransactionChanged(transaction, list[index]) &&
+          !hasDetailChanged(transaction, list[index])
+        ) {
           if (transaction.date !== list[index].date) needsSort = true
           list[index] = transaction
         }
@@ -1854,5 +1859,39 @@ function hasTransactionChanged(
         known.nativeAmount !== reported.nativeAmount ||
         knownParams.lastSeenTime !== reportedParams.lastSeenTime ||
         known.date !== reported.date))
+  )
+}
+
+/**
+ * True when a report has detail that differs from the stored copy's, unless
+ * the stored copy is in a later block. Detail the report leaves out is no
+ * difference, since a save keeps the stored value.
+ */
+function hasDetailChanged(
+  known: EdgeTransaction,
+  reported: EdgeTransaction
+): boolean {
+  if (known.blockHeight !== reported.blockHeight) return false
+  const { otherParams: knownParams = {} } = known
+  const {
+    confirmations,
+    isSend,
+    memos = known.memos,
+    otherParams = {},
+    ourReceiveAddresses = known.ourReceiveAddresses,
+    signedTx = known.signedTx
+  } = assetDetail(reported)
+  return (
+    isSend !== known.isSend ||
+    signedTx !== known.signedTx ||
+    // The other states follow from the block height:
+    (confirmations === 'failed' && known.confirmations !== 'failed') ||
+    !matchJson(memos, known.memos) ||
+    !matchJson(ourReceiveAddresses, known.ourReceiveAddresses) ||
+    Object.keys(otherParams).some(
+      key =>
+        otherParams[key] !== undefined &&
+        !matchJson(otherParams[key], knownParams[key])
+    )
   )
 }

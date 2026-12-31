@@ -548,6 +548,44 @@ describe('engine transaction store', function () {
       expect(assets[TOKEN_ID].isSend).equals(false)
     })
 
+    const changes: Array<[string, Partial<EdgeTransaction>]> = [
+      [
+        'direction',
+        {
+          isSend: false,
+          nativeAmount: '5000000',
+          ourReceiveAddresses: ['0xabc']
+        }
+      ],
+      ['verdict', { confirmations: 'failed' }],
+      ['memos', { memos: [{ type: 'text', value: 'new' }] }],
+      ['otherParams', { otherParams: { nonce: 7, gas: '2' } }]
+    ]
+    for (const [name, change] of changes) {
+      it(`keeps a report with a new ${name} the core stored first`, async function () {
+        const stored: EdgeTransaction = {
+          ...older,
+          confirmations: 'confirmed',
+          otherParams: { nonce: 7, gas: '1' }
+        }
+        const { fixture, engine } = await makeWarmEngine([stored])
+        const report = { ...stored, ...change }
+        engine.addTransaction(null, { ...report })
+        const { txs } = splitTransaction([['', report]], 'ethereum')
+        await db(fixture).saveTxs(txs)
+        await engine.save()
+
+        expect(engine.transactionList['']).deep.equals([report])
+        const [saved] = (await fixture.restart()).transactionList['']
+        const { nativeAmount } = report
+        // The row has no place for a field that is undefined:
+        expect(JSON.parse(JSON.stringify(saved))).deep.include({
+          nativeAmount,
+          ...change
+        })
+      })
+    }
+
     it('takes the detail from the next report after a stop before the save', async function () {
       const fixture = await makeStoreFixture()
       const report = (blockHeight = 19000000): EdgeTransaction =>
