@@ -34,6 +34,7 @@ import {
 import { deleteLegacyFiles, importFromDisklet } from './importFromDisklet'
 import { PluginEnvironment } from './innerPlugin'
 import { makePeriodicTask, PeriodicTask } from './periodicTask'
+import { timeout } from './promiseUtils'
 import type { SyncEngine, SyncTracker } from './SyncTracker'
 import { makeMetaTokens, validateToken } from './tokenHelpers'
 import {
@@ -1564,21 +1565,18 @@ export class CurrencyEngine<
    * into the cleared state, and the history before it would never come back.
    */
   private async settleTasks(): Promise<void> {
-    let timeout: ReturnType<typeof setTimeout> | undefined
-    const isSettled = await Promise.race([
-      Promise.all(
-        [...this.tasks.values()].map(async task => await task.settled())
-      ).then(() => true),
-      new Promise<boolean>(resolve => {
-        timeout = setTimeout(() => resolve(false), this.settleTimeout)
-      })
-    ])
-    clearTimeout(timeout)
-    if (isSettled) return
-    if (!this.dropsStalePasses) {
-      throw new Error('A sync pass is still running. Try the resync again.')
+    const stillRunning = new Error(
+      'A sync pass is still running. Try the resync again.'
+    )
+    const settled = Promise.all(
+      [...this.tasks.values()].map(async task => await task.settled())
+    )
+    try {
+      await timeout(settled, this.settleTimeout, stillRunning)
+    } catch (error: unknown) {
+      if (error !== stillRunning || !this.dropsStalePasses) throw error
+      this.log.warn('A sync pass is still running, so the resync goes on')
     }
-    this.log.warn('A sync pass is still running, so the resync goes on')
   }
 
   async changeUserSettings(userSettings: Object): Promise<void> {
