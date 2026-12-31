@@ -355,3 +355,62 @@ describe('a history pass that a resync overtakes', function () {
     assert.deepEqual(queried, [null, 'token1'])
   })
 })
+
+describe('syncNetwork across a resync', function () {
+  // The checkpoint a wallet's first start sends, which any height satisfies:
+  const options = {
+    subscribeParam: { address: 'address', checkpoint: '0' }
+  }
+
+  function makeSyncEngine(acquireUpdates: () => Promise<void>): {
+    engine: any // A partial fake, so it has no engine type
+    errors: string[]
+  } {
+    const { log, errors } = makeRecordingLog()
+    const engine = {
+      engineOn: true,
+      error: log.error,
+      ethNetwork: { acquireUpdates },
+      killCount: 0,
+      log,
+      walletLocalData: { highestTxBlockHeight: 0, publicKey: 'address' }
+    }
+    return { engine, errors }
+  }
+
+  it('makes a new pass when a kill cuts one short', async function () {
+    this.timeout(15000)
+    let passes = 0
+    const { engine, errors } = makeSyncEngine(async () => {
+      // A resync turns the engine off and on again during the first pass:
+      if (++passes === 1) ++engine.killCount
+    })
+    await EthereumEngine.prototype.syncNetwork.call(engine, options)
+    assert.equal(passes, 2)
+    assert.deepEqual(errors, [])
+  })
+
+  it('makes a new pass when one finds the engine off', async function () {
+    this.timeout(15000)
+    let passes = 0
+    const { engine, errors } = makeSyncEngine(async () => {
+      if (++passes === 1) setTimeout(() => (engine.engineOn = true), 10)
+    })
+    engine.engineOn = false
+    engine.killCount = 1
+    await EthereumEngine.prototype.syncNetwork.call(engine, options)
+    assert.equal(passes, 2)
+    assert.deepEqual(errors, [])
+  })
+
+  it('makes one pass before the first start', async function () {
+    let passes = 0
+    const { engine, errors } = makeSyncEngine(async () => {
+      ++passes
+    })
+    engine.engineOn = false
+    await EthereumEngine.prototype.syncNetwork.call(engine, options)
+    assert.equal(passes, 1)
+    assert.deepEqual(errors, [])
+  })
+})

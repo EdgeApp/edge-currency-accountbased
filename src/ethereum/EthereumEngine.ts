@@ -951,7 +951,17 @@ export class EthereumEngine extends CurrencyEngine<
     try {
       const retryResult = await retryWithBackoff(
         async () => {
+          const { killCount } = this
           await this.ethNetwork.acquireUpdates()
+
+          // The pass stops short once the engine is killed, so a resync still
+          // needs a whole one, even if the checkpoint below asks for nothing:
+          if (
+            killCount !== this.killCount ||
+            (!this.engineOn && killCount > 0)
+          ) {
+            throw new RetriableError('The engine stopped during the sync')
+          }
 
           // Check if we've caught up to the expected block height
           if (theirBlockheight > this.walletLocalData.highestTxBlockHeight) {
