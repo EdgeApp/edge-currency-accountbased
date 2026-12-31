@@ -158,8 +158,8 @@ export class CurrencyEngine<
   private readonly undetailedTxids: Map<string, Set<string>> = new Map()
 
   /**
-   * The length at which a list that could not be trimmed to its limit is
-   * worth trimming again, by asset.
+   * The length at which a list that has been trimmed is worth trimming
+   * again, by asset.
    */
   private readonly trimLimits: Map<string, number> = new Map()
 
@@ -961,9 +961,10 @@ export class CurrencyEngine<
     list.length = 0
     for (const tx of kept.reverse()) list.push(tx)
     this.walletLocalData.numTransactions[safeTokenId] = kept.length
+    // Never the length it has now, or each further transaction would trim:
     this.trimLimits.set(
       safeTokenId,
-      excess > 0 ? kept.length + MAX_TRANSACTIONS : MAX_TRANSACTIONS
+      kept.length + (excess > 0 ? MAX_TRANSACTIONS : SAVE_BATCH_SIZE)
     )
     this.sortTransactions(safeTokenId)
   }
