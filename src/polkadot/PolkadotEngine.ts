@@ -33,6 +33,7 @@ import {
   getOtherParams,
   makeEngineFetch,
   makeMutex,
+  matchJson,
   snooze
 } from '../common/utils'
 import { PolkadotTools } from './PolkadotTools'
@@ -250,8 +251,10 @@ export class PolkadotEngine extends CurrencyEngine<
 
   async queryLiberlandTransactions(): Promise<void> {
     // A long pass ends when the engine stops, since a resync waits for it.
-    // These are where the next pass stops reading, and this one moves them
-    // back in time as it goes, so one that ends early has to restore them:
+    // These ids do not end a pass early yet. Each transaction read replaces
+    // the id the next one is compared with, so every pass reads the whole
+    // history. Only a pass that gets to the end stores them, so one that a
+    // resync overtakes cannot put them back into the cleared state:
     const { killCount } = this
     const newestTxid = { ...this.otherData.newestTxid }
     let hasNextPage = true
@@ -323,10 +326,7 @@ export class PolkadotEngine extends CurrencyEngine<
             cursor: endCursor
           }
         )
-        if (killCount !== this.killCount) {
-          this.otherData.newestTxid = newestTxid
-          return
-        }
+        if (killCount !== this.killCount) return
         const cleanTransfersResponse =
           asLiberlandTransfersResponse(transfersResponse)
 
@@ -347,14 +347,12 @@ export class PolkadotEngine extends CurrencyEngine<
           )
           if (edgeTransaction != null) {
             const safeLldTokenId = ''
-            if (
-              this.otherData.newestTxid[safeLldTokenId] === edgeTransaction.txid
-            ) {
+            if (newestTxid[safeLldTokenId] === edgeTransaction.txid) {
               hasNextPage = false
               break
             }
 
-            this.otherData.newestTxid[safeLldTokenId] = edgeTransaction.txid
+            newestTxid[safeLldTokenId] = edgeTransaction.txid
             this.addTransaction(null, edgeTransaction)
           }
         }
@@ -432,10 +430,7 @@ export class PolkadotEngine extends CurrencyEngine<
             cursor: endCursor
           }
         )
-        if (killCount !== this.killCount) {
-          this.otherData.newestTxid = newestTxid
-          return
-        }
+        if (killCount !== this.killCount) return
         const cleanMeritsResponse = asLiberlandMeritsResponse(meritsResponses)
 
         const totalCount = cleanMeritsResponse.data.merits.totalCount
@@ -455,14 +450,12 @@ export class PolkadotEngine extends CurrencyEngine<
             tx
           )
           if (edgeTransaction != null) {
-            if (
-              this.otherData.newestTxid[llmTokenId] === edgeTransaction.txid
-            ) {
+            if (newestTxid[llmTokenId] === edgeTransaction.txid) {
               hasNextPage = false
               break
             }
 
-            this.otherData.newestTxid[llmTokenId] = edgeTransaction.txid
+            newestTxid[llmTokenId] = edgeTransaction.txid
             this.addTransaction(llmTokenId, edgeTransaction)
           }
         }
@@ -480,6 +473,10 @@ export class PolkadotEngine extends CurrencyEngine<
       }
     }
 
+    if (!matchJson(newestTxid, this.otherData.newestTxid)) {
+      this.otherData.newestTxid = newestTxid
+      this.walletLocalDataDirty = true
+    }
     this.syncTracker.updateHistoryRatio(llmTokenId, 1)
     this.sendTransactionEvents()
   }
