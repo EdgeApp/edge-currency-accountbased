@@ -7,7 +7,11 @@ import {
 } from 'edge-core-js'
 import { describe, it } from 'mocha'
 
-import { splitTransaction, TxDetail } from '../../src/common/txStore'
+import {
+  readChainIndex,
+  splitTransaction,
+  TxDetail
+} from '../../src/common/txStore'
 import { fakeLog, makeRecordingLog } from '../fake/fakeLog'
 import {
   db,
@@ -574,6 +578,49 @@ describe('engine transaction store', function () {
     const { assets } = detail.rows[0] as TxDetail
     expect(assets[TOKEN_ID].otherParams).deep.equals({ nonce: 0 })
     expect(assets[''].currencyCode).equals('ETH')
+  })
+
+  it('lists a long history once, newest first', async function () {
+    this.timeout(20000)
+    const fixture = await makeStoreFixture()
+    // Three pages, with txids in another order than the dates:
+    const count = 1200
+    const split = Array.from({ length: count }, (_, i) =>
+      splitTransaction(
+        [
+          [
+            '',
+            makeTx({
+              tokenId: null,
+              txid: `0x${(i * 7) % count}`,
+              // In pairs, so the txid has to settle some:
+              date: 1717000000 + Math.floor(i / 2)
+            })
+          ]
+        ],
+        'ethereum'
+      )
+    )
+    await db(fixture).saveTxs(split.flatMap(item => item.txs))
+
+    const { runSql } = db(fixture)
+    const statements: string[] = []
+    Object.assign(db(fixture), {
+      runSql: async (...args: Parameters<typeof runSql>) => {
+        statements.push(args[0].join('?'))
+        return await runSql(...args)
+      }
+    })
+    const index = await readChainIndex(db(fixture))
+    const stored = split.map(item => item.txs[0])
+    stored.sort((a, b) => (a.txid < b.txid ? 1 : -1))
+    stored.sort((a, b) => Date.parse(b.date) - Date.parse(a.date))
+    expect(index.map(entry => entry.txid)).deep.equals(
+      stored.map(tx => tx.txid)
+    )
+    // Each page goes on from the key, which has an index. A date has none:
+    expect(statements.length).equals(3)
+    for (const sql of statements) expect(sql).match(/ORDER BY txid\s+LIMIT/)
   })
 
   it('forgets everything a resync clears', async function () {
