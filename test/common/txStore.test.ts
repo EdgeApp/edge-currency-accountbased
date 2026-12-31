@@ -1,5 +1,6 @@
 import { expect } from 'chai'
 import {
+  EdgeTokenId,
   EdgeTransaction,
   EdgeTx,
   EdgeTxDatabase,
@@ -474,6 +475,33 @@ describe('engine transaction store', function () {
       const saved = txs.find(tx => tx.txid === '0xb')
       expect(saved?.signedTx).equals('0xsigned')
       expect(saved?.networkFee).equals('7')
+    })
+
+    it('does not sort the list again for batches that change nothing', async function () {
+      this.timeout(20000)
+      const { fixture, engine } = await makeWarmEngine([])
+      // A large report, which the core has stored before the engine saves:
+      const report = Array.from({ length: 300 }, (_, i) =>
+        makeTx({ tokenId: null, txid: `0x${i}`, date: 1717000000 - i })
+      )
+      const { txs } = splitTransaction(
+        report.map(tx => ['', tx]),
+        'ethereum'
+      )
+      await db(fixture).saveTxs(txs)
+      for (const tx of report) engine.addTransaction(null, tx)
+
+      const raw = engine as any
+      let sorts = 0
+      const sortTransactions = raw.sortTransactions.bind(engine)
+      raw.sortTransactions = (tokenId: EdgeTokenId) => {
+        ++sorts
+        sortTransactions(tokenId)
+      }
+      await engine.save()
+      expect(sorts).equals(0)
+      expect(raw.uncomparedTxids.size).equals(0)
+      expect(engine.transactionList['']).deep.equals(report)
     })
 
     it('takes a report that changes the stored copy', async function () {

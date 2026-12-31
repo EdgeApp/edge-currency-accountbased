@@ -713,8 +713,9 @@ export class CurrencyEngine<
   ): void {
     const list = this.transactionList[safeTokenId] ?? []
     this.transactionList[safeTokenId] = list
-    const indexes = new Map<string, number>()
-    list.forEach((tx, i) => indexes.set(normalizeAddress(tx.txid), i))
+    // Sorting and indexing a long list is slow, and a save merges many batches
+    // that change nothing in it:
+    let needsSort = false
     const uncompared = this.uncomparedTxids.get(safeTokenId)
     const undetailed = this.undetailedTxids.get(safeTokenId)
 
@@ -725,21 +726,26 @@ export class CurrencyEngine<
       )
 
       const txid = normalizeAddress(transaction.txid)
-      const index = indexes.get(txid)
+      const index = this.txIdMap[safeTokenId]?.[txid]
       if (index == null) {
-        if (list.length < MAX_TRANSACTIONS) list.push(transaction)
-        else this.markStoredOnly(safeTokenId, transaction)
+        if (list.length < MAX_TRANSACTIONS) {
+          list.push(transaction)
+          needsSort = true
+        } else {
+          this.markStoredOnly(safeTokenId, transaction)
+        }
       } else if (uncompared?.has(txid) === true) {
         // The core's own copy of this same report must not replace it:
         if (undetailed?.delete(txid) === true) continue
         if (!hasTransactionChanged(transaction, list[index])) {
+          if (transaction.date !== list[index].date) needsSort = true
           list[index] = transaction
         }
       }
     }
 
     // This is what builds `txIdList` and `txIdMap`:
-    this.sortTransactions(safeTokenId)
+    if (needsSort) this.sortTransactions(safeTokenId)
   }
 
   /** The engine's own counters and per-chain cursors, from their row. */
