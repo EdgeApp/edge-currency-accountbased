@@ -223,7 +223,7 @@ interface ChainRow {
 }
 
 /** Transactions read from the database at once. */
-const PAGE_SIZE = 500
+export const PAGE_SIZE = 500
 
 function parseChainRows(rows: ChainRow[], log: EdgeLog): EdgeTx[] {
   const out: EdgeTx[] = []
@@ -237,15 +237,10 @@ function parseChainRows(rows: ChainRow[], log: EdgeLog): EdgeTx[] {
   return out
 }
 
-/** Where a page of the chain's transactions ended. */
-export interface ChainCursor {
-  date: number
-  txid: string
-}
-
 /** What a walk needs to choose the transactions it reads in full. */
 export interface ChainIndexEntry {
   txid: string
+  date: number
   blockHeight: number
   /** As this engine spells them in JSON. Empty when the row is damaged. */
   safeTokenIds: string[]
@@ -265,31 +260,39 @@ const asNativeAmounts = asMaybe(asJSON(asObject(asString)), () => ({}))
 
 /**
  * Lists this wallet's transactions, newest first, without their documents.
+ *
+ * The table's only key is the txid, so the pages follow that and the sort is
+ * done here. `date` comes out of the document, so a page by date would read
+ * and sort the whole wallet each time.
  */
 export async function readChainIndex(
-  db: EdgeTxDatabase,
-  after: ChainCursor = { date: Number.MAX_SAFE_INTEGER, txid: '' }
-): Promise<{ entries: ChainIndexEntry[]; cursor?: ChainCursor }> {
-  const rows = await db.runSql<ChainIndexRow>`
-    SELECT txid, date, block_height AS blockHeight,
-      json_extract(doc, '$.nativeAmounts') AS nativeAmounts,
-      txid IN (SELECT key FROM ${db.txDetail}) AS hasDetail
-    FROM ${db.tx_chain}
-    WHERE date < ${after.date}
-      OR (date = ${after.date} AND txid < ${after.txid})
-    ORDER BY date DESC, txid DESC
-    LIMIT ${PAGE_SIZE}`
-  const last = rows[rows.length - 1]
-  return {
-    entries: rows.map(({ txid, blockHeight, hasDetail, nativeAmounts }) => ({
-      txid,
-      blockHeight,
-      hasDetail: hasDetail === 1,
-      safeTokenIds: Object.keys(asNativeAmounts(nativeAmounts))
-    })),
-    cursor:
-      rows.length < PAGE_SIZE ? undefined : { date: last.date, txid: last.txid }
+  db: EdgeTxDatabase
+): Promise<ChainIndexEntry[]> {
+  const out: ChainIndexEntry[] = []
+  let after = ''
+  while (true) {
+    const rows = await db.runSql<ChainIndexRow>`
+      SELECT txid, date, block_height AS blockHeight,
+        json_extract(doc, '$.nativeAmounts') AS nativeAmounts,
+        txid IN (SELECT key FROM ${db.txDetail}) AS hasDetail
+      FROM ${db.tx_chain}
+      WHERE txid > ${after}
+      ORDER BY txid
+      LIMIT ${PAGE_SIZE}`
+    for (const { txid, date, blockHeight, hasDetail, nativeAmounts } of rows) {
+      out.push({
+        txid,
+        date,
+        blockHeight,
+        hasDetail: hasDetail === 1,
+        safeTokenIds: Object.keys(asNativeAmounts(nativeAmounts))
+      })
+    }
+    if (rows.length < PAGE_SIZE) break
+    after = rows[rows.length - 1].txid
   }
+  // The sort is stable, so equal dates keep the txid order:
+  return out.reverse().sort((a, b) => b.date - a.date)
 }
 
 /**
