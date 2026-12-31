@@ -330,6 +330,52 @@ describe('MoneroEngine restarts', function () {
     ])
   })
 
+  it('clears the history between a stop and a start when the backend changes', async function () {
+    const { engine } = await makeEngine({ confirmed: [], pending: [] })
+    const raw = engine as any
+    const events: string[] = []
+    raw.walletId = Buffer.alloc(32, 0x11).toString('base64')
+    const record = (name: string): void => {
+      const method = raw[name].bind(engine)
+      raw[name] = async (...args: unknown[]) => {
+        events.push(name)
+        await method(...args)
+      }
+    }
+    record('killEngine')
+    record('clearBlockchainCache')
+    raw.startEngine = async () => {
+      events.push('startEngine')
+      engine.engineOn = true
+      raw.startRequested = true
+    }
+    raw.tools.cppBridge.deleteWallet = async () => {
+      // Long enough for a change that does not wait to get in:
+      await new Promise(resolve => setTimeout(resolve, 5))
+      events.push('deleteWallet')
+    }
+
+    const { backend } = raw.currentWalletSettings
+    const other = backend === 'lws' ? 'monerod' : 'lws'
+    await engine.changeWalletSettings({ backend })
+    assert.deepEqual(events, [])
+
+    await Promise.all([
+      engine.resyncBlockchain(),
+      engine.changeWalletSettings({ backend: other })
+    ])
+    assert.deepEqual(events, [
+      'killEngine',
+      'clearBlockchainCache',
+      'deleteWallet',
+      'startEngine',
+      'killEngine',
+      'clearBlockchainCache',
+      'startEngine'
+    ])
+    assert.equal(raw.currentWalletSettings.backend, other)
+  })
+
   it('stays off when the core stops the engine during a resync', async function () {
     const { engine } = await makeEngine({ confirmed: [], pending: [] })
     const raw = engine as any
