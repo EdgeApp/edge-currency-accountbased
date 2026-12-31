@@ -442,7 +442,11 @@ export class ZanoEngine extends CurrencyEngine<
       const page = await this.tools.zano.getTransactions(nativeId, offset)
       if (generation !== this.storeGeneration) return
       const transfers = page.transfers ?? []
-      transfers.forEach(this.processTransaction)
+      const saved = await this.readSavedTransactions(
+        transfers.map(tx => tx.tx_hash)
+      )
+      if (generation !== this.storeGeneration) return
+      for (const tx of transfers) this.processTransaction(tx, saved)
 
       const lastItemIndex = page.last_item_index
       const totalTransfers = page.total_transfers
@@ -486,14 +490,22 @@ export class ZanoEngine extends CurrencyEngine<
       const pendingPage = await this.tools.zano.getTransactions(nativeId, 0)
       if (generation !== this.storeGeneration) return
       const pendingTransfers = pendingPage.transfers ?? []
-      pendingTransfers.forEach(this.processTransaction)
+      const saved = await this.readSavedTransactions(
+        pendingTransfers.map(tx => tx.tx_hash)
+      )
+      if (generation !== this.storeGeneration) return
+      for (const tx of pendingTransfers) this.processTransaction(tx, saved)
     }
 
     this.sendTransactionEvents()
     this.syncTracker.updateHistoryRatio(1)
   }
 
-  processTransaction = (tx: RecentTransaction): void => {
+  /** `saved` has the stored copies, for one that memory does not hold. */
+  processTransaction = (
+    tx: RecentTransaction,
+    saved: EdgeTransaction[]
+  ): void => {
     const { comment, fee } = tx
 
     const memos: EdgeMemo[] = []
@@ -583,8 +595,7 @@ export class ZanoEngine extends CurrencyEngine<
       // memos forward rather than letting the rebuild erase them:
       let txMemos = memos
       if (isSend && paymentIds.size === 0) {
-        const saved = this.findSavedMemos(tokenId, tx.tx_hash)
-        if (saved != null) txMemos = saved
+        txMemos = this.findSavedMemos(tokenId, tx.tx_hash, saved) ?? memos
       }
 
       const edgeTransaction: EdgeTransaction = {
@@ -615,11 +626,15 @@ export class ZanoEngine extends CurrencyEngine<
    */
   private findSavedMemos(
     tokenId: EdgeTokenId,
-    txid: string
+    txid: string,
+    saved: EdgeTransaction[]
   ): EdgeMemo[] | undefined {
     const index = this.findTransaction(tokenId, txid.toLowerCase())
-    if (index < 0) return undefined
-    const memos = this.transactionList[tokenId ?? ''][index]?.memos
+    const known =
+      index < 0
+        ? saved.find(tx => tx.txid === txid && tx.tokenId === tokenId)
+        : this.transactionList[tokenId ?? ''][index]
+    const memos = known?.memos
     if (memos == null || memos.length === 0) return undefined
     return memos
   }

@@ -131,6 +131,8 @@ interface FakeEngineOptions {
   archiveSetupError?: Error
   /** Transactions already recorded, as txid to block height. */
   recorded?: { [txid: string]: number }
+  /** Transactions in the database but not in memory, likewise. */
+  saved?: { [txid: string]: number }
   /** The stored watermark this query starts from. */
   watermark?: string
 }
@@ -144,6 +146,7 @@ const makeEngine = (
     archiveClients = [],
     archiveSetupError,
     recorded = {},
+    saved = {},
     watermark
   } = options
   const txids = Object.keys(recorded)
@@ -164,6 +167,10 @@ const makeEngine = (
     transactionList: {
       '': txids.map(txid => ({ blockHeight: recorded[txid] }))
     },
+    readSavedTransactions: async (txids: string[]) =>
+      txids
+        .filter(txid => saved[txid] != null)
+        .map(txid => ({ txid, tokenId: null, blockHeight: saved[txid] })),
     getArchiveClients: async () => {
       if (archiveSetupError != null) throw archiveSetupError
       return archiveClients
@@ -300,6 +307,18 @@ describe('queryTransactionsInner block dates', function () {
 
     assert.equal(processed.length, 0)
     assert.isUndefined(newestTxid)
+  })
+
+  it('looks up no block for a transaction only the database holds', async function () {
+    const processed: unknown[][] = []
+    const node = makeClients({
+      pages: [{ totalCount: 1, txs: [makeTx(HEIGHT)] }],
+      blockError: new Error('getBlock should not run')
+    })
+
+    await syncQuery(makeEngine(processed, [], { saved: { [TXID]: 123 } }), node)
+
+    assert.equal(processed.length, 0)
   })
 
   it('dates a transaction it holds only as pending', async function () {
