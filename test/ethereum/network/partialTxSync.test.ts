@@ -9,6 +9,13 @@ import {
   EthereumNetwork
 } from '../../../src/ethereum/EthereumNetwork'
 import { RateLimitError } from '../../../src/ethereum/networkAdapters/networkAdapterTypes'
+import {
+  db,
+  Fixture,
+  makeStoreFixture,
+  TestEngine,
+  TOKEN_ID
+} from '../../common/txStoreFixture'
 import { makeRecordingLog } from '../../fake/fakeLog'
 import { Deferred, makeDeferred } from '../../fake/makeDeferred'
 
@@ -94,6 +101,11 @@ function makeFakeEngine(): {
     walletLocalDataDirty: false,
     addTransaction(tokenId: EdgeTokenId, tx: EdgeTransaction) {
       added.push(tx)
+    },
+    hasSettledCopy(tokenId: EdgeTokenId, txid: string) {
+      const index = state.txIdMap[tokenId ?? '']?.[normalizeAddress(txid)]
+      const known = state.transactionList[tokenId ?? '']?.[index]
+      return known != null && known.blockHeight !== 0
     },
     currencyEngineCallbacks: { onNewTokens() {} },
     currencyInfo: { pluginId: 'test' },
@@ -286,6 +298,219 @@ describe('a partial pass on a wallet that has not read its history', function ()
     network.processEthereumNetworkUpdate(partialUpdate)
     await new Promise(resolve => setTimeout(resolve, 0))
     assert.deepEqual(added, [])
+  })
+})
+
+describe('a partial pass on a wallet with more history than memory holds', function () {
+  const COUNT = 2600
+  const PARTIAL = '1000'
+  const WHOLE = '5000'
+  // The oldest transactions are the ones that only the database holds:
+  const oldTxid = '0x1'
+
+  const makeRows = (nativeAmount: string): EdgeTransaction[] =>
+    Array.from({ length: COUNT }, (_, i) =>
+      makeTx({
+        txid: `0x${i.toString(16)}`,
+        date: 1717000000 + i,
+        nativeAmount
+      })
+    )
+
+  /** Reports the whole history to an engine, and saves what it takes. */
+  async function sync(
+    engine: TestEngine,
+    nativeAmount: string,
+    partial: boolean
+  ): Promise<void> {
+    // The network reads only this much of a chain's own engine:
+    Object.assign(engine, { networkInfo: { networkAdapterConfigs: [] } })
+    const network = new EthereumNetwork(engine as unknown as EthereumEngine)
+    network.processEthereumNetworkUpdate(
+      makeUpdate({
+        blockHeight: 500,
+        edgeTransactions: makeRows(nativeAmount),
+        includesInternal: !partial,
+        partial
+      })
+    )
+    // A partial pass can wait for the history first:
+    if (partial) await engine.load()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await engine.save()
+    assert.lengthOf(engine.transactionList[''], 2500)
+    assert.notProperty(engine.txIdMap[''], '1')
+  }
+
+  async function countAmounts(
+    fixture: Fixture
+  ): Promise<{ [nativeAmount: string]: number }> {
+    const out: { [nativeAmount: string]: number } = {}
+    for (const tx of await db(fixture).getTxs()) {
+      const amount = tx.nativeAmounts.get(null) ?? 'none'
+      out[amount] = (out[amount] ?? 0) + 1
+    }
+    return out
+  }
+
+  /** The engine again, or a new one over the same storage. */
+  const cases: Array<
+    [string, (fixture: Fixture, engine: TestEngine) => Promise<TestEngine>]
+  > = [
+    ['in one session', async (_fixture, engine) => engine],
+    ['across a restart', async fixture => await fixture.restart()],
+    [
+      'across a restart with a checkpoint',
+      async fixture => await fixture.restart({ seenTxCheckpoint: '500' })
+    ]
+  ]
+
+  for (const [when, next] of cases) {
+    it(`takes the whole amounts after the partial ones, ${when}`, async function () {
+      this.timeout(120000)
+      const fixture = await makeStoreFixture()
+      await sync(fixture.engine, PARTIAL, true)
+      assert.deepEqual(await countAmounts(fixture), { [PARTIAL]: COUNT })
+
+      const engine = await next(fixture, fixture.engine)
+      await sync(engine, WHOLE, false)
+      assert.deepEqual(await countAmounts(fixture), { [WHOLE]: COUNT })
+
+      // The correction is what counts as stored now:
+      engine.addTransaction(null, makeRows(WHOLE)[1], undefined, true)
+      assert.equal(engine.dirtyTxids.size, 0)
+    })
+
+    it(`keeps the whole amounts from a later partial pass, ${when}`, async function () {
+      this.timeout(120000)
+      const fixture = await makeStoreFixture()
+      await sync(fixture.engine, WHOLE, false)
+
+      const engine = await next(fixture, fixture.engine)
+      await sync(engine, PARTIAL, true)
+      assert.deepEqual(await countAmounts(fixture), { [WHOLE]: COUNT })
+    })
+  }
+
+  it('keeps the whole amounts of transactions that also moved a token', async function () {
+    this.timeout(120000)
+    const fixture = await makeStoreFixture()
+    // The token has room in memory, so these are read whole at a load:
+    for (const tx of makeRows('7').slice(0, 50)) {
+      fixture.engine.addTransaction(TOKEN_ID, {
+        ...tx,
+        currencyCode: 'USDC',
+        tokenId: TOKEN_ID
+      })
+    }
+    await sync(fixture.engine, WHOLE, false)
+
+    const engine = await fixture.restart()
+    assert.lengthOf(engine.transactionList[TOKEN_ID], 50)
+    await sync(engine, PARTIAL, true)
+    assert.deepEqual(await countAmounts(fixture), { [WHOLE]: COUNT })
+  })
+
+  it('does not show a corrected transaction as a new one', async function () {
+    this.timeout(120000)
+    const fixture = await makeStoreFixture()
+    await sync(fixture.engine, PARTIAL, true)
+    const engine = await fixture.restart()
+    engine.seenTxCheckpoint = '400'
+    engine.addTransaction(null, makeRows(WHOLE)[1], undefined, true)
+    assert.deepEqual(
+      engine.transactionEvents.map(event => [
+        event.transaction.txid,
+        event.isNew
+      ]),
+      [[oldTxid, false]]
+    )
+  })
+
+  it('leaves alone one that a report not known to be whole changes', async function () {
+    this.timeout(120000)
+    const fixture = await makeStoreFixture()
+    await sync(fixture.engine, WHOLE, false)
+    const engine = await fixture.restart()
+
+    // A chain can have a source that leaves out internal transactions:
+    const network = new EthereumNetwork(
+      Object.assign(engine, {
+        networkInfo: { networkAdapterConfigs: [] }
+      }) as unknown as EthereumEngine
+    )
+    const [, old] = makeRows(PARTIAL)
+    network.processEthereumNetworkUpdate(
+      makeUpdate({ blockHeight: 500, edgeTransactions: [old] })
+    )
+    // Other chains report one transfer, a rounded date, or only the fee:
+    const [, whole] = makeRows(WHOLE)
+    engine.addTransaction(null, { ...whole, nativeAmount: '-7' })
+    engine.addTransaction(null, { ...whole, date: whole.date + 0.5 })
+    engine.addTransaction(null, { ...whole, networkFee: '9' })
+    assert.equal(engine.dirtyTxids.size, 0)
+    assert.deepEqual(engine.transactionEvents, [])
+  })
+
+  it('leaves alone one whose report lacks its gas details', async function () {
+    this.timeout(120000)
+    const fixture = await makeStoreFixture()
+    await sync(fixture.engine, WHOLE, false)
+    const engine = await fixture.restart()
+    const network = new EthereumNetwork(
+      Object.assign(engine, {
+        networkInfo: { networkAdapterConfigs: [] }
+      }) as unknown as EthereumEngine
+    )
+    const [, first, second] = makeRows(PARTIAL)
+    network.processEthereumNetworkUpdate(
+      makeUpdate({
+        blockHeight: 500,
+        edgeTransactions: [first, second],
+        includesInternal: true,
+        incompleteTxids: new Set([normalizeAddress(first.txid)])
+      })
+    )
+    assert.deepEqual([...engine.dirtyTxids], [normalizeAddress(second.txid)])
+  })
+
+  it('leaves alone one the core stored without its detail', async function () {
+    this.timeout(120000)
+    const fixture = await makeStoreFixture()
+    await sync(fixture.engine, WHOLE, false)
+    await db(fixture).runSql`DELETE FROM ${db(fixture).txDetail}`
+    await sync(await fixture.restart(), PARTIAL, true)
+    assert.deepEqual(await countAmounts(fixture), { [WHOLE]: COUNT })
+  })
+})
+
+describe('a partial pass on a wallet with a dropped transaction', function () {
+  it('leaves it alone', async function () {
+    const fixture = await makeStoreFixture()
+    const dropped = makeTx({
+      blockHeight: -1,
+      confirmations: 'dropped',
+      nativeAmount: '5000'
+    })
+    fixture.engine.addTransaction(null, dropped)
+    await fixture.engine.save()
+
+    const engine = await fixture.restart()
+    const network = new EthereumNetwork(
+      Object.assign(engine, {
+        networkInfo: { networkAdapterConfigs: [] }
+      }) as unknown as EthereumEngine
+    )
+    network.processEthereumNetworkUpdate(
+      makeUpdate({
+        blockHeight: 400,
+        edgeTransactions: [makeTx()],
+        partial: true
+      })
+    )
+    assert.equal(engine.transactionList[''][0].nativeAmount, '5000')
+    assert.equal(engine.transactionList[''][0].blockHeight, -1)
+    assert.equal(engine.dirtyTxids.size, 0)
   })
 })
 

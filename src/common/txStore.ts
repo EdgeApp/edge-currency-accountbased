@@ -312,8 +312,9 @@ export interface ChainIndexEntry {
   txid: string
   date: number
   blockHeight: number
-  /** As this engine spells them in JSON. Empty when the row is damaged. */
-  safeTokenIds: string[]
+  /** By asset, as this engine spells one. Empty when the row is damaged. */
+  nativeAmounts: { [safeTokenId: string]: string }
+  networkFees: { [safeTokenId: string]: string }
   /** False for one the core stored and this engine never saved. */
   hasDetail: boolean
 }
@@ -323,10 +324,11 @@ interface ChainIndexRow {
   date: number
   blockHeight: number
   nativeAmounts: string | null
+  networkFees: string | null
   hasDetail: number
 }
 
-const asNativeAmounts = asMaybe(asJSON(asObject(asString)), () => ({}))
+const asIndexAmounts = asMaybe(asJSON(asObject(asString)), () => ({}))
 
 /**
  * Lists this wallet's transactions, newest first, without their documents.
@@ -344,18 +346,20 @@ export async function readChainIndex(
     const rows = await db.runSql<ChainIndexRow>`
       SELECT txid, date, block_height AS blockHeight,
         json_extract(doc, '$.nativeAmounts') AS nativeAmounts,
+        json_extract(doc, '$.networkFees') AS networkFees,
         txid IN (SELECT key FROM ${db.txDetail}) AS hasDetail
       FROM ${db.tx_chain}
       WHERE txid > ${after}
       ORDER BY txid
       LIMIT ${PAGE_SIZE}`
-    for (const { txid, date, blockHeight, hasDetail, nativeAmounts } of rows) {
+    for (const row of rows) {
       out.push({
-        txid,
-        date,
-        blockHeight,
-        hasDetail: hasDetail === 1,
-        safeTokenIds: Object.keys(asNativeAmounts(nativeAmounts))
+        txid: row.txid,
+        date: row.date,
+        blockHeight: row.blockHeight,
+        hasDetail: row.hasDetail === 1,
+        nativeAmounts: asIndexAmounts(row.nativeAmounts),
+        networkFees: asIndexAmounts(row.networkFees)
       })
     }
     if (rows.length < PAGE_SIZE) break
