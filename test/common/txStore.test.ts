@@ -495,6 +495,29 @@ describe('engine transaction store', function () {
       expect(engine.dirtyTxids.size).equals(0)
     })
 
+    it('reads the saved copies of what memory does not hold', async function () {
+      const memos = [{ type: 'text' as const, value: 'hello' }]
+      const { fixture, engine } = await makeWarmEngine([
+        pending,
+        { ...older, memos }
+      ])
+      // The core's own row is not a copy this engine saved:
+      const { txs } = splitTransaction(
+        [['', makeTx({ tokenId: null, txid: '0xd' })]],
+        'ethereum'
+      )
+      await db(fixture).saveTxs(txs)
+      const saved = await (engine as any).readSavedTransactions([
+        '0xb',
+        '0xd',
+        '0xnone'
+      ])
+      expect(saved.length).equals(1)
+      expect(saved[0]).includes({ txid: '0xb', tokenId: null })
+      expect(saved[0].memos).deep.equals(memos)
+      expect(list(engine)).deep.equals([['0xa', 0]])
+    })
+
     it('loads again after a load that failed', async function () {
       const { fixture, engine } = await makeWarmEngine([pending, older])
       const txDatabase = db(fixture)

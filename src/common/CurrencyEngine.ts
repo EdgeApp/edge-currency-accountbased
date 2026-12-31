@@ -626,6 +626,36 @@ export class CurrencyEngine<
     })
   }
 
+  /**
+   * The stored copies of some transactions, one for each asset this engine
+   * has saved. Memory does not hold all of them: a login with a checkpoint
+   * loads only the ones that can still change.
+   */
+  protected async readSavedTransactions(
+    txids: string[]
+  ): Promise<EdgeTransaction[]> {
+    const { db } = this
+    const transactions = await readChainTransactions(db, this.log, txids)
+    if (transactions.length === 0) return []
+    const [detailRows] = await db.getRows([
+      { table: 'txDetail', keys: transactions.map(tx => tx.txid) }
+    ])
+
+    const out: EdgeTransaction[] = []
+    transactions.forEach((tx, i) => {
+      const detail = detailRows.rows[i] as TxDetail | undefined
+      for (const tokenId of tx.nativeAmounts.keys()) {
+        // The core stored this one, and the engine has not saved it yet:
+        if (detail?.assets?.[tokenId ?? ''] == null) continue
+        const edgeTransaction = joinTransaction(tx, tokenId, detail, id =>
+          this.getCurrencyCode(id)
+        )
+        if (edgeTransaction != null) out.push(edgeTransaction)
+      }
+    })
+    return out
+  }
+
   private logUnnamed(unnamed: Map<string, number>): void {
     for (const [tokenId, count] of unnamed) {
       this.log.warn(
