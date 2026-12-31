@@ -269,15 +269,32 @@ function asTokenMap<T>(asValue: Cleaner<T>): Cleaner<Map<EdgeTokenId, T>> {
     )
 }
 
+/** ISO 8601, and it has to parse. */
+const asIsoDate: Cleaner<string> = raw => {
+  const text = asString(raw)
+  if (isNaN(Date.parse(text))) {
+    throw new TypeError(`Expected an ISO 8601 date, got ${JSON.stringify(raw)}`)
+  }
+  return text
+}
+
 /**
  * A `tx_chain` document. The core checked every field as it was written, so
- * this only turns the per-asset objects back into the maps `EdgeTx` has.
+ * this turns the per-asset objects back into the maps `EdgeTx` has, and names
+ * the fields every transaction needs, which finds a row damaged since.
  */
 const asChainDocument = asJSON(
   asObject({
+    walletId: asString,
     txid: asString,
+    pluginId: asString,
+    date: asIsoDate,
+    blockHeight: asNumber,
+    isSend: asBoolean,
     nativeAmounts: asTokenMap(asString),
     networkFees: asTokenMap(asString),
+    ourReceiveAddresses: asArray(asString),
+    memos: asArray(asEdgeMemo),
     tokenData: asTokenMap<EdgeTxTokenData>(asObject(raw => raw))
   }).withRest
 )
@@ -295,7 +312,7 @@ function parseChainRows(rows: ChainRow[], log: EdgeLog): EdgeTx[] {
   const out: EdgeTx[] = []
   for (const { doc, txid } of rows) {
     try {
-      out.push(asChainDocument(doc) as unknown as EdgeTx)
+      out.push(asChainDocument(doc))
     } catch (error: unknown) {
       log.error(`Could not read stored transaction ${txid}:`, error)
     }
