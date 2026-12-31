@@ -260,14 +260,21 @@ export class XrpEngine extends CurrencyEngine<
     // it contains the routine to check for unactivated tokens. This solves
     // a majority of race conditions when adding a new token and immediately
     // checking the unactivatedTokenIds on a wallet.
-    await this.tools.rippleApiPromise
-    await this.checkAccountInnerLoop()
+    // Without a connection, the account loop checks once there is one.
+    const rippleApi = await this.tools.waitForApi()
+    if (rippleApi == null) return
+    try {
+      await this.checkAccountInnerLoop()
+    } catch (e: any) {
+      this.error(`Error checking for unactivated tokens: `, e)
+    }
   }
 
   // Poll on the blockheight
   async checkServerInfoInnerLoop(): Promise<void> {
+    const { rippleApi: feeApi } = this.tools
     try {
-      const response = await this.tools.rippleApi.request({ command: 'fee' })
+      const response = await feeApi.request({ command: 'fee' })
       this.otherData.recommendedFee = response.result.drops.open_ledger_fee
       this.walletLocalDataDirty = true
     } catch (e: any) {
@@ -276,14 +283,15 @@ export class XrpEngine extends CurrencyEngine<
           e
         )}. Using default fee.`
       )
-      await this.tools.reconnectApi()
+      await this.tools.reconnectApi(feeApi)
       if (this.otherData.recommendedFee !== this.networkInfo.defaultFee) {
         this.otherData.recommendedFee = this.networkInfo.defaultFee
         this.walletLocalDataDirty = true
       }
     }
+    const { rippleApi } = this.tools
     try {
-      const response = await this.tools.rippleApi.request({
+      const response = await rippleApi.request({
         command: 'server_info'
       })
       const blockHeight = response.result.info.validated_ledger?.seq
@@ -294,7 +302,7 @@ export class XrpEngine extends CurrencyEngine<
       this.updateBlockHeight(blockHeight)
     } catch (e: any) {
       this.error(`Error fetching height: `, e)
-      await this.tools.reconnectApi()
+      await this.tools.reconnectApi(rippleApi)
     }
   }
 
@@ -625,6 +633,7 @@ export class XrpEngine extends CurrencyEngine<
   }
 
   async checkTransactionsInnerLoop(): Promise<void> {
+    const { rippleApi } = this.tools
     const blockHeight = this.walletLocalData.blockHeight
     const address = this.walletLocalData.publicKey
     let startBlock: number = -1 // A value of -1 instructs the server to use the earliest validated ledger version available
@@ -646,7 +655,7 @@ export class XrpEngine extends CurrencyEngine<
     }
 
     try {
-      const response: AccountTxResponse = await this.tools.rippleApi.request({
+      const response: AccountTxResponse = await rippleApi.request({
         command: 'account_tx',
         account: address,
         forward: true, // returns oldest to newest
@@ -667,17 +676,18 @@ export class XrpEngine extends CurrencyEngine<
       this.syncTracker.setHistoryRatios([null, ...this.enabledTokenIds], 1)
     } catch (e: any) {
       this.error(`Error fetching transactions: `, e)
-      await this.tools.reconnectApi()
+      await this.tools.reconnectApi(rippleApi)
     }
   }
 
   // Check all account balance and other relevant info
   async checkAccountInnerLoop(): Promise<void> {
+    const { rippleApi } = this.tools
     const address = this.walletLocalData.publicKey
     const newUnactivatedTokenIds: string[] = []
 
     try {
-      const accountInfo = await this.tools.rippleApi.request({
+      const accountInfo = await rippleApi.request({
         command: 'account_info',
         account: address,
         ledger_index: 'current'
@@ -687,7 +697,7 @@ export class XrpEngine extends CurrencyEngine<
       this.nonce = Sequence
 
       const detectedTokenIds: string[] = []
-      const getBalInfo = await this.tools.rippleApi.getBalances(address)
+      const getBalInfo = await rippleApi.getBalances(address)
       getBalInfo.forEach(({ currency, issuer, value }) => {
         if (issuer == null) return
         const tokenId = makeTokenId({ currency, issuer })
@@ -714,7 +724,7 @@ export class XrpEngine extends CurrencyEngine<
 
       if (this.enabledTokenIds.length > 0) {
         // Check for unactivated tokens
-        const acctLinesResponse = await this.tools.rippleApi.request({
+        const acctLinesResponse = await rippleApi.request({
           command: 'account_lines',
           account: address
         })
@@ -746,7 +756,7 @@ export class XrpEngine extends CurrencyEngine<
         })
       } else {
         this.error(`Error fetching address info: `, e)
-        await this.tools.reconnectApi()
+        await this.tools.reconnectApi(rippleApi)
         return
       }
     }
