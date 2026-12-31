@@ -16,6 +16,7 @@ import { EthereumEngine } from '../EthereumEngine'
 import { BroadcastResults, EthereumNetworkUpdate } from '../EthereumNetwork'
 import { asEtherscanGetBlockHeight } from '../ethereumSchema'
 import { asRpcResultString, RpcResultString } from '../ethereumTypes'
+import { cleanServerText } from '../fees/describeFeeError'
 import { resolveServerApiKey } from './apiKeyTemplate'
 import { NetworkAdapter } from './networkAdapterTypes'
 
@@ -122,7 +123,10 @@ export class RpcAdapter extends NetworkAdapter<RpcAdapterConfig> {
                 if (response.error != null) {
                   const errorMessage = `multicast get_baseFeePerGas error response from ${
                     parse(baseUrl).hostname
-                  }: ${JSON.stringify(response.error)}`
+                  }: ${cleanServerText(
+                    JSON.stringify(response.error),
+                    this.ethEngine.initOptions
+                  )}`
                   this.ethEngine.warn(errorMessage)
                   throw new Error(errorMessage)
                 }

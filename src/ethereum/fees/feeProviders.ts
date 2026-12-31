@@ -34,6 +34,7 @@ import {
   makeEvmScanUrl
 } from '../networkAdapters/evmScanUrl'
 import { RpcAdapterConfig } from '../networkAdapters/RpcAdapter'
+import { describeFeeError } from './describeFeeError'
 
 export const printFees = (log: EdgeLog, fees: EthereumBaseMultiplier): void => {
   const keys = Object.keys(fees)
@@ -49,12 +50,14 @@ export const printFees = (log: EdgeLog, fees: EthereumBaseMultiplier): void => {
   }
 }
 
-export type FeeProviderFunction = () => Promise<
-  EthereumBaseMultiplier | undefined
->
+/** A source of gas prices, and its name for the log. */
+export interface FeeProvider {
+  name: string
+  getFees: () => Promise<EthereumBaseMultiplier | undefined>
+}
 interface FeeProviderMap {
   infoFeeProvider: () => Promise<EthereumFees>
-  externalFeeProviders: FeeProviderFunction[]
+  externalFeeProviders: FeeProvider[]
 }
 
 export const FeeProviders = (
@@ -64,27 +67,29 @@ export const FeeProviders = (
   log: EdgeLog,
   networkInfo: EthereumNetworkInfo
 ): FeeProviderMap => {
-  const providerFns = [
-    fetchFeesFromFeeHistory,
-    fetchFeesFromEvmScan,
-    fetchFeesFromEvmGasStation,
-    fetchFeesFromRpc
+  // The names are literals, since a minified build renames the functions:
+  const providers = [
+    { name: 'FeeHistory', fetchFees: fetchFeesFromFeeHistory },
+    { name: 'EvmScan', fetchFees: fetchFeesFromEvmScan },
+    { name: 'EvmGasStation', fetchFees: fetchFeesFromEvmGasStation },
+    { name: 'RPC', fetchFees: fetchFeesFromRpc }
   ]
 
   return {
     infoFeeProvider: async () =>
       await fetchFeesFromInfoServer(fetch, currencyInfo),
-    externalFeeProviders: providerFns.map(
-      provider => async () =>
-        await provider(fetch, currencyInfo, initOptions, log, networkInfo)
-    )
+    externalFeeProviders: providers.map(({ name, fetchFees }) => ({
+      name,
+      getFees: async () =>
+        await fetchFees(fetch, currencyInfo, initOptions, log, networkInfo)
+    }))
   }
 }
 
 export const fetchFeesFromFeeHistory = async (
   fetch: EdgeFetchFunction,
   currencyInfo: EdgeCurrencyInfo,
-  _initOptions: EthereumInitOptions,
+  initOptions: EthereumInitOptions,
   log: EdgeLog,
   networkInfo: EthereumNetworkInfo
 ): Promise<EthereumBaseMultiplier | undefined> => {
@@ -138,7 +143,9 @@ export const fetchFeesFromFeeHistory = async (
     printFees(log, out)
     return out
   } catch (error) {
-    log.warn(`fetchFeesFromFeeHistory failed: ${String(error)}`)
+    log.warn(
+      `fetchFeesFromFeeHistory failed: ${describeFeeError(error, initOptions)}`
+    )
   }
 }
 
@@ -177,7 +184,11 @@ export const fetchFeesFromRpc = async (
   const fetchResponse = await fetch(server, opts)
   if (!fetchResponse.ok) {
     const text = await fetchResponse.text()
-    throw new Error(`fetchFeesFromRpc fetch error: ${text}`)
+    throw new Error(
+      `fetchFeesFromRpc fetch error: ${fetchResponse.status} from ${
+        parse(server).hostname
+      }: ${text}`
+    )
   }
 
   const json = await fetchResponse.json()
@@ -256,8 +267,11 @@ export const fetchFeesFromEvmScan = async (
   const isValid = esGasResponse != null && !isRateLimited
 
   if (!isValid) {
+    // Etherscan refuses with `NOTOK` and puts its reason in `result`:
+    const { message, result } = esGasResponse
+    const reason = typeof result === 'string' ? `: ${result}` : ''
     throw new Error(
-      `fetchFeesFromEvmScan unrecognized response message: ${esGasResponse.message}`
+      `fetchFeesFromEvmScan unrecognized response message: ${message}${reason}`
     )
   }
 
@@ -299,6 +313,13 @@ export const fetchFeesFromEvmGasStation = async (
   const apiKeyParams =
     gasStationApiKey !== '' ? `?api-key=${gasStationApiKey}` : ''
   const result = await fetch(`${evmGasStationUrl}${apiKeyParams}`)
+  if (!result.ok) {
+    throw new Error(
+      `EvmGasStation fetch error: ${result.status} from ${
+        parse(evmGasStationUrl).hostname
+      }`
+    )
+  }
   const jsonObj = await result.json()
 
   const fees = asEvmGasStation(currencyInfo.pluginId, jsonObj)
@@ -354,6 +375,9 @@ export const fetchFeesFromInfoServer = async (
     opts.timeout,
     fetch
   )
+  if (!result.ok) {
+    throw new Error(`Info server fetch error: ${result.status}`)
+  }
   const json = await result.json()
   return asEthereumFees(json)
 }

@@ -92,6 +92,7 @@ import {
   SafeEthWalletInfo,
   TxRpcParams
 } from './ethereumTypes'
+import { describeFeeError, replaceApiKeys } from './fees/describeFeeError'
 import {
   calcMiningFees,
   calcOptimismRollupFees,
@@ -99,11 +100,7 @@ import {
   makeArbitrumRollupFeeCache,
   refreshArbitrumL1Gas
 } from './fees/ethMiningFees'
-import {
-  FeeProviderFunction,
-  FeeProviders,
-  printFees
-} from './fees/feeProviders'
+import { FeeProvider, FeeProviders, printFees } from './fees/feeProviders'
 import { RpcAdapter } from './networkAdapters/RpcAdapter'
 
 // How long to wait before the next scheduled sync
@@ -138,7 +135,7 @@ export class EthereumEngine extends CurrencyEngine<
   otherMethods: EthereumOtherMethods
   utils: EthereumUtils
   infoFeeProvider: () => Promise<EthereumFees>
-  externalFeeProviders: FeeProviderFunction[]
+  externalFeeProviders: FeeProvider[]
   optimismRollupParams?: OptimismRollupParams
   private syncNetworkAbortController?: AbortController
 
@@ -179,7 +176,10 @@ export class EthereumEngine extends CurrencyEngine<
     this.infoFeeProvider = infoFeeProvider
     this.externalFeeProviders = [
       ...externalFeeProviders,
-      this.updateNetworkFeesFromBaseFeePerGas
+      {
+        name: 'BaseFeePerGas',
+        getFees: this.updateNetworkFeesFromBaseFeePerGas
+      }
     ]
 
     this.utils = {
@@ -553,9 +553,9 @@ export class EthereumEngine extends CurrencyEngine<
    */
   async updateNetworkFees(): Promise<void> {
     // Update network gasPrice:
-    for (const externalFeeProvider of this.externalFeeProviders) {
+    for (const { name, getFees } of this.externalFeeProviders) {
       try {
-        const ethereumFee = await externalFeeProvider()
+        const ethereumFee = await getFees()
         if (ethereumFee == null) continue
 
         const ethereumFeeInts: { [key: string]: string } = {}
@@ -572,9 +572,10 @@ export class EthereumEngine extends CurrencyEngine<
         break
       } catch (e: any) {
         this.error(
-          `Error fetching fees from ${
-            externalFeeProvider.name
-          }. ${JSON.stringify(e)}`
+          `Error fetching fees from ${name}. ${describeFeeError(
+            e,
+            this.initOptions
+          )}`
         )
       }
     }
@@ -586,7 +587,12 @@ export class EthereumEngine extends CurrencyEngine<
         if (baseFee == null) return
         this.networkInfo.networkFees.default.baseFee = baseFee
       } catch (error: any) {
-        this.error(`Error fetching base fee: ${JSON.stringify(error)}`)
+        this.error(
+          `Error fetching base fee: ${describeFeeError(
+            error,
+            this.initOptions
+          )}`
+        )
       }
     }
   }
@@ -799,11 +805,23 @@ export class EthereumEngine extends CurrencyEngine<
             if (baseFee == null) return
             this.networkInfo.networkFees.default.baseFee = baseFee
           } catch (error) {
-            this.error(`Error fetching base fee: ${JSON.stringify(error)}`)
+            this.error(
+              `Error fetching base fee: ${describeFeeError(
+                error,
+                this.initOptions
+              )}`
+            )
           }
         }
       })
-      .catch(() => this.warn('Error fetching fees from Info Server'))
+      .catch((error: unknown) =>
+        this.warn(
+          `Error fetching fees from Info Server: ${describeFeeError(
+            error,
+            this.initOptions
+          )}`
+        )
+      )
       .finally(() => {
         this.addToLoop('updateNetworkFees', feeUpdateFrequencyMs)
       })
@@ -851,16 +869,9 @@ export class EthereumEngine extends CurrencyEngine<
   async dumpData(): Promise<EdgeDataDump> {
     const dataDump = await super.dumpData()
 
-    const secrets = Object.values(this.initOptions)
-      .flatMap(v => (Array.isArray(v) ? v : typeof v === 'string' ? [v] : []))
-      .filter(s => s.length > 0)
-    let json = JSON.stringify(this.networkInfo.networkAdapterConfigs)
-    for (const secret of secrets) {
-      json = json.split(secret).join('***')
-    }
-
+    const json = JSON.stringify(this.networkInfo.networkAdapterConfigs)
     dataDump.data.networkConfig = {
-      networkAdapterConfigs: JSON.parse(json)
+      networkAdapterConfigs: JSON.parse(replaceApiKeys(json, this.initOptions))
     }
     return dataDump
   }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- fixed: (EVM) Log the reason a gas price or base fee request failed
 - fixed: (XRP) A wallet started offline now connects and syncs once a server can be reached
 - fixed: (XRP) Keep the wallet's address out of the log when a balance or transaction request fails
 - fixed: (XRP) Spending from a wallet that has not connected yet fails with an error that says so
