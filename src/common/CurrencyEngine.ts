@@ -37,9 +37,9 @@ import { makePeriodicTask, PeriodicTask } from './periodicTask'
 import type { SyncEngine, SyncTracker } from './SyncTracker'
 import { makeMetaTokens, validateToken } from './tokenHelpers'
 import {
-  ChainCursor,
   joinTransaction,
   mergeTxDetail,
+  PAGE_SIZE,
   readChainIndex,
   readChainTransactions,
   readUnsettledChain,
@@ -484,13 +484,10 @@ export class CurrencyEngine<
     const hasRoom = (safeTokenId: string): boolean =>
       (stored.get(safeTokenId)?.length ?? 0) < MAX_TRANSACTIONS
 
-    let after: ChainCursor | undefined
-    do {
-      const page = await readChainIndex(txDatabase, after)
-      after = page.cursor
-
+    const index = await readChainIndex(txDatabase)
+    for (let start = 0; start < index.length; start += PAGE_SIZE) {
       const wanted: string[] = []
-      for (const entry of page.entries) {
+      for (const entry of index.slice(start, start + PAGE_SIZE)) {
         const { hasDetail, safeTokenIds } = entry
         // A damaged row is read too, which is what logs it:
         if (safeTokenIds.length === 0 || safeTokenIds.some(hasRoom)) {
@@ -507,7 +504,7 @@ export class CurrencyEngine<
         wanted
       )
       await this.collectStored(stored, unnamed, transactions)
-    } while (after != null)
+    }
     this.logUnnamed(unnamed)
 
     // The network runs during the walk, so its reports are already in memory.
