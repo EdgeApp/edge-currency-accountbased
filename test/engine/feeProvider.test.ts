@@ -8,7 +8,9 @@ import { currencyInfo as ftmCurrencyInfo } from '../../src/ethereum/info/fantomI
 // TODO: Loop for all plugins
 describe(`FTM Network Fees`, function () {
   it('Validate Info Server Fees', async function () {
-    this.timeout(5000)
+    // The request tries the second info server after 5 seconds, so one stalled
+    // server must not use up the whole limit.
+    this.timeout(15000)
     const fees = await fetchFeesFromInfoServer(fetch, ftmCurrencyInfo, {
       timeout: 5000
     })

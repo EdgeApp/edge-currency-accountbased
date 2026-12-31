@@ -250,15 +250,28 @@ export function makeEngineFetch(
 ): EdgeFetchFunction {
   return async (input, init) => {
     const initOverload = getInitOverload()
+    // Platform fetch errors quote the URL, which can carry an API key:
+    const redact = (error: unknown): unknown =>
+      typeof input === 'string' ? redactUrls(error, [input]) : error
     try {
-      return await io.fetch(input, {
+      const response = await io.fetch(input, {
         ...initOverload,
         ...init,
         corsBypass: 'auto'
       })
+      // So do the errors for a body that does not arrive or is not JSON:
+      const { json, text } = response
+      response.json = async () =>
+        await json.call(response).catch((error: unknown) => {
+          throw redact(error)
+        })
+      response.text = async () =>
+        await text.call(response).catch((error: unknown) => {
+          throw redact(error)
+        })
+      return response
     } catch (error: unknown) {
-      // Platform fetch errors quote the URL, which can carry an API key:
-      throw typeof input === 'string' ? redactUrls(error, [input]) : error
+      throw redact(error)
     }
   }
 }

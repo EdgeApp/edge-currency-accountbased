@@ -757,13 +757,9 @@ export class MoneroEngine extends CurrencyEngine<
   private mirrorStoredTxSecrets(): void {
     if (this.txSecretsMirrored) return
 
-    // loadTransactions marks itself loaded at the START of its disk reads, so
-    // a caller racing the first load can arrive here with a still-empty list
-    // even though the store has transactions. Latching the session flag on
-    // that walk would skip the real copy until the next launch, so leave the
-    // flag unset and let the caller that ran after the load finish the job.
-    // The load fills the list in one assignment, so empty-while-racing is the
-    // only shape this needs to guard:
+    // A load that could not read the store leaves the list empty even though
+    // the wallet has transactions. Latching the session flag on that walk
+    // would skip the real copy until the next launch, so leave it unset:
     const storedCount = this.walletLocalData.numTransactions[''] ?? 0
     const loadedCount = this.transactionList['']?.length ?? 0
     if (loadedCount === 0 && storedCount > 0) return

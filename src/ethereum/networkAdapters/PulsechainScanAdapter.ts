@@ -3,6 +3,7 @@ import {
   asArray,
   asBoolean,
   asJSON,
+  asMaybe,
   asNumber,
   asObject,
   asOptional,
@@ -22,6 +23,7 @@ export interface PulsechainScanAdapterConfig {
 export class PulsechainScanAdapter extends NetworkAdapter<PulsechainScanAdapterConfig> {
   fetchInternalTxs = null
   batchMulticastRpc = null
+  fetchTxLookup = null
   broadcast = null
   connect = null
   disconnect = null
@@ -106,6 +108,9 @@ export class PulsechainScanAdapter extends NetworkAdapter<PulsechainScanAdapterC
     const currencyCode = this.ethEngine.getCurrencyCode(tokenId)
     if (currencyCode == null) throw new Error(`Unknown token ${tokenId}`)
     const gasPrice = scanTx.gas_price
+    // A reverted transaction moves no value, though its sender still pays the fee
+    const isFailed = scanTx.status === 'error'
+    const value = isFailed ? '0' : scanTx.value
     const nativeNetworkFee: string =
       gasPrice != null ? mul(gasPrice, scanTx.gas_used) : '0'
 
@@ -115,7 +120,7 @@ export class PulsechainScanAdapter extends NetworkAdapter<PulsechainScanAdapterC
 
     if (isSpend) {
       if (tokenTx) {
-        nativeAmount = sub('0', scanTx.value)
+        nativeAmount = sub('0', value)
         networkFee = '0'
         parentNetworkFee = nativeNetworkFee
       } else {
@@ -124,12 +129,12 @@ export class PulsechainScanAdapter extends NetworkAdapter<PulsechainScanAdapterC
           nativeAmount = sub('0', nativeNetworkFee)
           networkFee = nativeNetworkFee
         } else {
-          nativeAmount = sub(sub('0', scanTx.value), nativeNetworkFee)
+          nativeAmount = sub(sub('0', value), nativeNetworkFee)
           networkFee = nativeNetworkFee
         }
       }
     } else {
-      nativeAmount = scanTx.value
+      nativeAmount = value
       networkFee = '0'
       ourReceiveAddresses.push(this.ethEngine.walletLocalData.publicKey)
     }
@@ -149,6 +154,7 @@ export class PulsechainScanAdapter extends NetworkAdapter<PulsechainScanAdapterC
 
     const edgeTransaction: EdgeTransaction = {
       blockHeight,
+      confirmations: isFailed ? 'failed' : undefined,
       currencyCode,
       date: new Date(scanTx.timestamp).getTime() / 1000,
       feeRateUsed:
@@ -216,7 +222,8 @@ const asPulsechainScanAddressTransaction = asObject({
   // }),
   gas_limit: asString,
   block: asNumber,
-  // status: asString,
+  /** `ok`, or `error` for a reverted transaction */
+  status: asMaybe(asString),
   // confirmations: asNumber,
   // type: asNumber,
   to: asAddress,

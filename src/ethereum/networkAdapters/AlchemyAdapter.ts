@@ -2,7 +2,6 @@ import { add, div, gt, mul, sub } from 'biggystring'
 import {
   asArray,
   asEither,
-  asMaybe,
   asNull,
   asNumber,
   asObject,
@@ -13,6 +12,7 @@ import {
 import { EdgeTokenId, EdgeTransaction, JsonObject } from 'edge-core-js/types'
 import parse from 'url-parse'
 
+import { isPendingTransaction } from '../../common/CurrencyEngine'
 import { asMaybeContractLocation } from '../../common/tokenHelpers'
 import { decimalToHex, hexToDecimal } from '../../common/utils'
 import { EthereumEngine } from '../EthereumEngine'
@@ -22,6 +22,7 @@ import {
   getFeeRateUsed
 } from '../EthereumNetwork'
 import { EthereumNetworkInfo, EthereumTxOtherParams } from '../ethereumTypes'
+import { EvmTxDetails, makeEvmTxDetails, makeFailedSend } from '../evmTxDetails'
 import { resolveServerApiKey } from './apiKeyTemplate'
 import { TransactionProcessingContext } from './EvmScanAdapter'
 import { GetTxsParams, NetworkAdapter } from './networkAdapterTypes'
@@ -83,6 +84,7 @@ export interface AlchemyAdapterConfig {
 export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
   fetchInternalTxs = null
   batchMulticastRpc = null
+  fetchTxLookup = null
   broadcast = null
   connect = null
   disconnect = null
@@ -391,8 +393,8 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
   private async fetchTxDetails(
     baseUrl: string,
     txids: string[]
-  ): Promise<Map<string, AlchemyTxDetails>> {
-    const txDetails = new Map<string, AlchemyTxDetails>()
+  ): Promise<Map<string, EvmTxDetails>> {
+    const txDetails = new Map<string, EvmTxDetails>()
     for (let start = 0; start < txids.length; start += MAX_SPENDS_PER_BATCH) {
       const batch = txids.slice(start, start + MAX_SPENDS_PER_BATCH)
       const requests = batch.flatMap(txid => [
@@ -405,21 +407,9 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
         // A pending, reorged or not-yet-indexed hash answers null; leave its
         // details out (the transfer still lists, without fee or nonce)
         // rather than failing the whole page.
-        const tx = asMaybe(asAlchemyTransaction)(results[i * 2])
-        const receipt = asMaybe(asAlchemyReceipt)(results[i * 2 + 1])
-        if (tx == null || receipt == null) continue
-        const gasPrice = receipt.effectiveGasPrice ?? tx.gasPrice ?? '0x0'
-        txDetails.set(batch[i].toLowerCase(), {
-          from: tx.from,
-          to: tx.to,
-          nonce: hexToDecimal(tx.nonce),
-          gas: hexToDecimal(tx.gas),
-          gasPrice: hexToDecimal(gasPrice),
-          gasUsed: hexToDecimal(receipt.gasUsed),
-          blockHeight: parseInt(receipt.blockNumber, 16),
-          succeeded:
-            receipt.status == null ? undefined : receipt.status !== '0x0'
-        })
+        const details = makeEvmTxDetails(results[i * 2], results[i * 2 + 1])
+        if (details == null) continue
+        txDetails.set(batch[i].toLowerCase(), details)
       }
     }
     return txDetails
@@ -438,7 +428,7 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
   ): Promise<EdgeTransaction[]> {
     const pending = (
       this.ethEngine.transactionList[tokenId ?? ''] ?? []
-    ).filter(tx => tx.blockHeight === 0 && tx.isSend)
+    ).filter(tx => isPendingTransaction(tx) && tx.isSend)
     if (pending.length === 0) return []
 
     const txDetails = await this.fetchTxDetails(
@@ -450,7 +440,9 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
       const details = txDetails.get(tx.txid.toLowerCase())
       // Not mined yet, or mined fine (asset transfers report those):
       if (details == null || details.succeeded !== false) continue
-      failed.push(makeFailedSend(tx, details))
+      failed.push(
+        makeFailedSend(tx, details, this.ethEngine.walletLocalData.publicKey)
+      )
     }
     return failed
   }
@@ -510,49 +502,6 @@ export class AlchemyAdapter extends NetworkAdapter<AlchemyAdapterConfig> {
 }
 
 /**
- * Sender, nonce and gas figures for one of the wallet's own transactions,
- * as decimal strings.
- */
-export interface AlchemyTxDetails {
-  from: string
-  to: string | null
-  nonce: string
-  gas: string
-  gasPrice: string
-  gasUsed: string
-  blockHeight: number
-  /** From the receipt status; undefined on a pre-Byzantium receipt */
-  succeeded: boolean | undefined
-}
-
-/**
- * The row for a wallet send whose receipt shows a revert: the value stayed
- * put, the fee was still paid, and the row keeps its pending metadata.
- */
-export function makeFailedSend(
-  pending: EdgeTransaction,
-  details: AlchemyTxDetails
-): EdgeTransaction {
-  const fee = mul(details.gasPrice, details.gasUsed)
-  const tokenTx = pending.tokenId != null
-  return {
-    ...pending,
-    blockHeight: details.blockHeight,
-    confirmations: 'failed',
-    feeRateUsed: getFeeRateUsed(details.gasPrice, details.gas, details.gasUsed),
-    isSend: true,
-    nativeAmount: tokenTx ? '0' : sub('0', fee),
-    networkFee: tokenTx ? '0' : fee,
-    parentNetworkFee: tokenTx ? fee : undefined,
-    otherParams: {
-      ...pending.otherParams,
-      gasPrice: details.gasPrice,
-      gasUsed: details.gasUsed
-    }
-  }
-}
-
-/**
  * Folds asset transfers into one EdgeTransaction per transaction hash, with
  * the same amount and fee conventions as `processEvmScanTransaction`:
  * a spend's nativeAmount includes the fee, a self-send nets to the fee alone,
@@ -566,7 +515,7 @@ export function makeFailedSend(
 export function processAlchemyTransfers(
   context: TransactionProcessingContext,
   transfers: AlchemyAssetTransfer[],
-  txDetails: Map<string, AlchemyTxDetails>
+  txDetails: Map<string, EvmTxDetails>
 ): EdgeTransaction[] {
   const ourAddress = context.forWhichAddress.toLowerCase()
   const tokenTx = context.forWhichTokenId != null
@@ -717,22 +666,6 @@ const asTokenBalancesResult = asObject({
       tokenBalance: asEither(asString, asNull)
     })
   )
-})
-
-const asAlchemyTransaction = asObject({
-  from: asString,
-  to: asEither(asString, asNull),
-  nonce: asString,
-  gas: asString,
-  gasPrice: asOptional(asString)
-})
-
-const asAlchemyReceipt = asObject({
-  blockNumber: asString,
-  gasUsed: asString,
-  effectiveGasPrice: asOptional(asString),
-  /** `0x1` success, `0x0` reverted; absent before Byzantium */
-  status: asOptional(asString)
 })
 
 const asRpcResponse = asObject({

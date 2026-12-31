@@ -91,6 +91,62 @@ describe('makeEngineFetch', function () {
     assert.strictEqual(error.message, 'Native fetch: rpc.test')
     assertNoSecret(error)
   })
+
+  it('keeps the requested URL out of a body that is not JSON', async function () {
+    // node-fetch quotes the URL when the body does not parse:
+    const io = {
+      fetch: async (url: string) => ({
+        json: async () => {
+          throw new Error(`invalid json response body at ${url}`)
+        },
+        ok: true,
+        text: async () => ''
+      })
+    } as unknown as EdgeIo
+    const response = await makeEngineFetch(io)(KEYED_URL)
+
+    assert.isTrue(response.ok)
+    const error = await response.json().then(
+      () => assert.fail('json should reject'),
+      (error: unknown) => error
+    )
+    assert.instanceOf(error, Error)
+    assert.strictEqual(error.message, 'invalid json response body at rpc.test')
+    assertNoSecret(error)
+  })
+
+  it('keeps the requested URL out of a body that does not arrive', async function () {
+    // node-fetch quotes the URL when the connection ends early:
+    const io = {
+      fetch: async (url: string) => ({
+        json: async () => {},
+        ok: false,
+        text: async () => {
+          throw new Error(`Invalid response body while trying to fetch ${url}`)
+        }
+      })
+    } as unknown as EdgeIo
+    const response = await makeEngineFetch(io)(KEYED_URL)
+
+    const error = await response.text().then(
+      () => assert.fail('text should reject'),
+      (error: unknown) => error
+    )
+    assert.instanceOf(error, Error)
+    assert.strictEqual(
+      error.message,
+      'Invalid response body while trying to fetch rpc.test'
+    )
+    assertNoSecret(error)
+  })
+
+  it('still reads a body that is JSON', async function () {
+    const io = {
+      fetch: async () => new Response('{"answer":42}')
+    } as unknown as EdgeIo
+    const response = await makeEngineFetch(io)(KEYED_URL)
+    assert.deepEqual(await response.json(), { answer: 42 })
+  })
 })
 
 function assertNoSecret(error: Error): void {

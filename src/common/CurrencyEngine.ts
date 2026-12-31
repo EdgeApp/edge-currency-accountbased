@@ -65,6 +65,18 @@ interface TransactionList {
   [tokenId: string]: EdgeTransaction[]
 }
 
+/**
+ * Whether a transaction can still be mined. A dropped or failed one is
+ * settled, even though it may never get a block height.
+ */
+export function isPendingTransaction(tx: EdgeTransaction): boolean {
+  return (
+    tx.blockHeight === 0 &&
+    tx.confirmations !== 'dropped' &&
+    tx.confirmations !== 'failed'
+  )
+}
+
 export class CurrencyEngine<
   Tools extends EdgeCurrencyTools & {
     io: EdgeIo
@@ -96,6 +108,10 @@ export class CurrencyEngine<
 
   transactionListDirty: boolean
   transactionsLoaded: boolean
+  /** The load that is reading files now, for later callers to wait on */
+  private historyLoad: Promise<void> | undefined
+  /** Raised by each clear, so a load can tell its files are out of date */
+  private historyClearCount = 0
   transactionList: TransactionList
   txIdMap: TxidMap // Maps txid to index of tx in
   txIdList: TxidList // Map of array of txids in chronological order
@@ -357,12 +373,28 @@ export class CurrencyEngine<
 
   protected async loadTransactions(): Promise<void> {
     if (this.transactionsLoaded) {
+      await this.historyLoad
       this.log('Transactions already loaded')
       return
     }
     this.transactionsLoaded = true
+    const load = this.readTransactions()
+    this.historyLoad = load
+    try {
+      await load
+    } catch (error: unknown) {
+      // Let the next caller try again, unless a clear has replaced the history
+      if (this.historyLoad === load) this.transactionsLoaded = false
+      throw error
+    } finally {
+      if (this.historyLoad === load) this.historyLoad = undefined
+    }
+  }
 
+  /** Adds the history on disk to the lists in memory */
+  private async readTransactions(): Promise<void> {
     const disklet = this.walletLocalDisklet
+    const clearCount = this.historyClearCount
 
     let txIdList: TxidList | undefined
     try {
@@ -399,6 +431,9 @@ export class CurrencyEngine<
         this.log.crash(e, { currencyPluginId: this.currencyInfo.pluginId })
       }
     }
+
+    // The files no longer matter if the history was cleared during the reads
+    if (clearCount !== this.historyClearCount) return
 
     // Migrate old data from currency codes to tokenIds if needed
     const needsMigration =
@@ -455,7 +490,25 @@ export class CurrencyEngine<
       // Manually add transactions via addTransaction()
       for (const tokenId of Object.keys(transactionList)) {
         for (const edgeTransaction of transactionList[tokenId]) {
-          this.addTransaction(tokenId, edgeTransaction)
+          const { txid } = edgeTransaction
+          // The clock for dropping a transaction started when it was last
+          // seen, not when it is loaded, and the copy in memory is newer:
+          const loaded =
+            this.transactionList[tokenId]?.[
+              this.findTransaction(tokenId, normalizeAddress(txid))
+            ]
+          if (
+            edgeTransaction.blockHeight === 0 &&
+            loaded?.blockHeight === 0 &&
+            !isPendingTransaction(loaded)
+          ) {
+            continue
+          }
+          this.addTransaction(
+            tokenId,
+            edgeTransaction,
+            maxLastSeenTime(edgeTransaction, loaded)
+          )
         }
       }
     }
@@ -514,7 +567,7 @@ export class CurrencyEngine<
     }
   }
 
-  protected findTransaction(tokenId: EdgeTokenId, txid: string): number {
+  findTransaction(tokenId: EdgeTokenId, txid: string): number {
     const safeTokenId = tokenId ?? ''
     if (this.txIdMap[safeTokenId] != null) {
       const index = this.txIdMap[safeTokenId][txid]
@@ -627,11 +680,11 @@ export class CurrencyEngine<
     this.txIdList[safeTokenId] = txIdList
   }
 
-  protected getUnconfirmedTxs(): EdgeTransaction[] {
+  getUnconfirmedTxs(): EdgeTransaction[] {
     const transactions: EdgeTransaction[] = []
     for (const tokenId of Object.keys(this.transactionList)) {
       for (const tx of this.transactionList[tokenId]) {
-        if (tx.blockHeight === 0) {
+        if (isPendingTransaction(tx)) {
           transactions.push(tx)
         }
       }
@@ -702,7 +755,10 @@ export class CurrencyEngine<
       const otherParams = asMaybeOtherParamsLastSeenTime(tx.otherParams)
       if (otherParams != null) {
         const lastSeen = otherParams.lastSeenTime
-        if (Date.now() / 1000 - lastSeen > DROPPED_TX_TIME_GAP) {
+        if (
+          Date.now() / 1000 - lastSeen > DROPPED_TX_TIME_GAP &&
+          this.canTimeOut(tx)
+        ) {
           tx.confirmations = 'dropped'
           tx.nativeAmount = '0'
           return true
@@ -711,6 +767,14 @@ export class CurrencyEngine<
     }
 
     return false
+  }
+
+  /**
+   * Whether a pending transaction nobody has seen for a day may be dropped.
+   * An engine that can look transactions up overrides this to do so first.
+   */
+  protected canTimeOut(tx: EdgeTransaction): boolean {
+    return true
   }
 
   updateBlockHeight(blockHeight: number): void {
@@ -735,6 +799,17 @@ export class CurrencyEngine<
     this.sendTransactionEvents()
   }
 
+  /**
+   * Overwrites a stored transaction, matched by txid, and queues its change
+   * event. Unlike `addTransaction`, this always takes the new version, so it
+   * can settle a row whose block height does not change.
+   */
+  replaceTransaction(tokenId: EdgeTokenId, tx: EdgeTransaction): void {
+    const index = this.findTransaction(tokenId, normalizeAddress(tx.txid))
+    if (index === -1) return
+    this.updateTransaction(tokenId, tx, index)
+  }
+
   protected updateTransaction(
     tokenId: EdgeTokenId,
     edgeTransaction: EdgeTransaction,
@@ -757,26 +832,30 @@ export class CurrencyEngine<
     if (this.transactionListDirty) {
       await this.loadTransactions()
       this.log('transactionListDirty. Saving...')
+      // A change made during the writes, or a failed write, saves it again
+      this.transactionListDirty = false
       let jsonString = JSON.stringify(this.transactionList)
       promises.push(
         disklet.setText(TRANSACTION_STORE_FILE, jsonString).catch(e => {
+          this.transactionListDirty = true
           this.error('Error saving transactionList ', e)
         })
       )
       jsonString = JSON.stringify(this.txIdList)
       promises.push(
         disklet.setText(TXID_LIST_FILE, jsonString).catch(e => {
+          this.transactionListDirty = true
           this.error('Error saving txIdList ', e)
         })
       )
       jsonString = JSON.stringify(this.txIdMap)
       promises.push(
         disklet.setText(TXID_MAP_FILE, jsonString).catch(e => {
+          this.transactionListDirty = true
           this.error('Error saving txIdMap ', e)
         })
       )
       await Promise.all(promises)
-      this.transactionListDirty = false
     }
     if (this.walletLocalDataDirty) {
       this.log('walletLocalDataDirty. Saving...')
@@ -963,10 +1042,15 @@ export class CurrencyEngine<
     this.walletLocalDataDirty = true
     this.syncComplete = false
     this.syncTracker.resetSync()
-    this.transactionList = {}
-    this.txIdList = {}
-    this.txIdMap = {}
+    this.transactionList = { '': [] }
+    this.txIdList = { '': [] }
+    this.txIdMap = { '': {} }
     this.transactionListDirty = true
+    // The empty list is the current history, so the save must not load the
+    // files it is about to overwrite:
+    this.transactionsLoaded = true
+    this.historyLoad = undefined
+    this.historyClearCount++
     this.setOtherData({})
     await this.saveWalletLoop()
   }
@@ -1208,4 +1292,14 @@ export class CurrencyEngine<
   ): Promise<EdgeTransaction> {
     throw new Error('not implemented')
   }
+}
+
+/** The latest `lastSeenTime` any of these copies of a transaction carries */
+function maxLastSeenTime(
+  ...copies: Array<EdgeTransaction | undefined>
+): number | undefined {
+  const times = copies
+    .map(tx => asMaybeOtherParamsLastSeenTime(tx?.otherParams)?.lastSeenTime)
+    .filter((time): time is number => time != null)
+  return times.length === 0 ? undefined : Math.max(...times)
 }

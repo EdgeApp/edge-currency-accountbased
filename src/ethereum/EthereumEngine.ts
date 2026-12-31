@@ -27,7 +27,7 @@ import abi from 'ethereumjs-abi'
 import EthereumUtil from 'ethereumjs-util'
 import ethWallet from 'ethereumjs-wallet'
 
-import { CurrencyEngine } from '../common/CurrencyEngine'
+import { CurrencyEngine, isPendingTransaction } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
 import {
   RetryCancelledError,
@@ -752,11 +752,16 @@ export class EthereumEngine extends CurrencyEngine<
     return out
   }
 
+  protected canTimeOut(tx: EdgeTransaction): boolean {
+    return this.ethNetwork.hasPolledPendingTx(tx.txid)
+  }
+
   // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
   async clearBlockchainCache() {
     await super.clearBlockchainCache()
     this.otherData.nextNonce = '0'
     this.otherData.unconfirmedNextNonce = '0'
+    this.ethNetwork.resetNextNonce()
   }
 
   // ****************************************************************************
@@ -1821,8 +1826,8 @@ export class EthereumEngine extends CurrencyEngine<
     )
 
     // Transaction checks:
-    // The transaction must be found and not confirmed or dropped.
-    if (replacedTx == null || replacedTx.blockHeight !== 0) {
+    // The transaction must be found and still waiting to be mined.
+    if (replacedTx == null || !isPendingTransaction(replacedTx)) {
       return null
     }
     // Other params checks:
@@ -1922,10 +1927,14 @@ export class EthereumEngine extends CurrencyEngine<
       const txid = normalizeAddress(txOtherParams.replacedTxid)
       const index = this.findTransaction(edgeTransaction.tokenId, txid)
 
-      if (index !== -1) {
-        const replacedEdgeTransaction =
-          this.transactionList[edgeTransaction.tokenId ?? ''][index]
+      const replacedEdgeTransaction: EdgeTransaction | undefined =
+        this.transactionList[edgeTransaction.tokenId ?? '']?.[index]
 
+      // The original may have been mined before its replacement went out
+      if (
+        replacedEdgeTransaction != null &&
+        isPendingTransaction(replacedEdgeTransaction)
+      ) {
         // Use the RBF metadata because metadata for replaced transaction is not
         // present in edge-currency-accountbased state
         const metadata = edgeTransaction.metadata
@@ -1934,13 +1943,11 @@ export class EthereumEngine extends CurrencyEngine<
         const updatedEdgeTransaction: EdgeTransaction = {
           ...replacedEdgeTransaction,
           metadata,
-          confirmations: 'dropped'
+          confirmations: 'dropped',
+          nativeAmount: '0'
         }
 
-        this.addTransaction(
-          updatedEdgeTransaction.tokenId,
-          updatedEdgeTransaction
-        )
+        this.replaceTransaction(edgeTransaction.tokenId, updatedEdgeTransaction)
       }
     }
 

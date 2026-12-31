@@ -22,6 +22,7 @@ import {
 } from '../../common/utils'
 import { EthereumEngine } from '../EthereumEngine'
 import { BroadcastResults, EthereumNetworkUpdate } from '../EthereumNetwork'
+import { EvmTxDetails, EvmTxOutcome } from '../evmTxDetails'
 import { AlchemyAdapterConfig } from './AlchemyAdapter'
 import { AmberdataAdapterConfig } from './AmberdataAdapter'
 import { BlockbookAdapterConfig } from './BlockbookAdapter'
@@ -38,6 +39,23 @@ export interface GetTxsParams {
   startDate: number
   tokenId: EdgeTokenId
 }
+
+/** Where a transaction stands, according to the servers of one adapter */
+export type TxLookup =
+  | (EvmTxOutcome & {
+      status: 'mined'
+      /** Missing when the server has the receipt but not the transaction */
+      details: EvmTxDetails | undefined
+    })
+  /** A server holds it, and it has no receipt yet */
+  | { status: 'pending' }
+  /** No server knows it, and enough of them answered to believe that */
+  | { status: 'unknown' }
+  /**
+   * Not enough answers to tell. `isMissing` is true when some server does not
+   * know it, and no server has it.
+   */
+  | { status: 'unavailable'; isMissing: boolean }
 
 export type NetworkAdapterConfig =
   | AlchemyAdapterConfig
@@ -113,6 +131,9 @@ export abstract class NetworkAdapter<
     | null
 
   abstract fetchTokenBalances: (() => Promise<EthereumNetworkUpdate>) | null
+
+  /** Asks where one transaction stands. Settles with an answer, never rejects */
+  abstract fetchTxLookup: ((txid: string) => Promise<TxLookup>) | null
 
   abstract fetchTxs: ((...args: any[]) => Promise<EthereumNetworkUpdate>) | null
 
