@@ -43,6 +43,8 @@ export class PolkadotTools implements EdgeCurrencyTools {
   // The SDK is wallet-agnostic and we need to track how many wallets are relying on it and disconnect if zero
   polkadotApi!: ApiPromise
   polkadotApiSubscribers: Set<string>
+  /** The connect in progress, which every caller shares. */
+  private polkadotApiOpening: Promise<ApiPromise> | undefined
 
   constructor(env: PluginEnvironment<PolkadotNetworkInfo>) {
     const { builtinTokens, currencyInfo, io, networkInfo } = env
@@ -186,10 +188,13 @@ export class PolkadotTools implements EdgeCurrencyTools {
 
   async connectApi(walletId: string): Promise<ApiPromise> {
     if (this.polkadotApi == null) {
-      this.polkadotApi = await ApiPromise.create({
+      this.polkadotApiOpening ??= ApiPromise.create({
         initWasm: false,
         provider: new WsProvider(this.networkInfo.rpcNodes[0])
+      }).finally(() => {
+        this.polkadotApiOpening = undefined
       })
+      this.polkadotApi = await this.polkadotApiOpening
     }
     this.polkadotApiSubscribers.add(walletId)
     return this.polkadotApi
