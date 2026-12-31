@@ -34,6 +34,7 @@ import {
 } from 'edge-core-js/types'
 import { base16 } from 'rfc4648'
 import {
+  Client,
   DeletedNode,
   getBalanceChanges,
   isCreatedNode,
@@ -90,6 +91,10 @@ const BLOCKHEIGHT_POLL_MILLISECONDS = getRandomDelayMs(20000)
 const TRANSACTION_POLL_MILLISECONDS = getRandomDelayMs(20000)
 const ADDRESS_QUERY_LOOKBACK_BLOCKS = 30 * 60 // ~ one minute
 
+// How soon a wallet that failed to connect asks for the connection again.
+// The tools decide when the next attempt really starts.
+const REJOIN_MILLISECONDS = 1000
+
 // How long to wait before a transaction is accepted into a ledge close (block)
 // afterwhich the transaction is dropped
 const TX_EXPIRATION_TIME_MS = 1000 * 60 * 1 // 1 min
@@ -106,6 +111,15 @@ interface XrpParams {
   preparedTx: PaymentJson
 }
 
+/** Marks one start of an engine. */
+interface StartAttempt {
+  /** The subscription to the connection, kept until the engine stops. */
+  subscriberId: string
+}
+
+/** Numbers the subscriptions of all engines, so each one has its own id. */
+let subscriberCount = 0
+
 export class XrpEngine extends CurrencyEngine<
   RippleTools,
   SafeRippleWalletInfo,
@@ -115,6 +129,10 @@ export class XrpEngine extends CurrencyEngine<
   networkInfo: XrpNetworkInfo
   nonce: number
   otherMethods: RippleOtherMethods
+
+  /** Marks the latest start, until the engine stops. */
+  private startAttempt?: StartAttempt
+  private retryTimer?: ReturnType<typeof setTimeout>
 
   constructor(
     env: PluginEnvironment<XrpNetworkInfo>,
@@ -159,7 +177,7 @@ export class XrpEngine extends CurrencyEngine<
           }
 
           const xrpTransaction: OfferCreate =
-            await this.tools.rippleApi.autofill(transaction)
+            await this.getRippleApi().autofill(transaction)
 
           // Add 2 minutes worth of blocks to the LastLedgerSequence since users have
           // 1 min to confirm a DEX transaction after it has already been created
@@ -224,6 +242,15 @@ export class XrpEngine extends CurrencyEngine<
     this.otherData = asXrpWalletOtherData(raw)
   }
 
+  /** The client for a spend, which cannot go on without one. */
+  private getRippleApi(): Client {
+    const rippleApi: Client | undefined = this.tools.rippleApi
+    if (rippleApi == null) {
+      throw new Error('The wallet is not connected to an XRP server yet')
+    }
+    return rippleApi
+  }
+
   getRecipientBalance = async (recipient: string): Promise<string> => {
     try {
       const accountInfo = await this.tools.rippleApi.request({
@@ -260,14 +287,21 @@ export class XrpEngine extends CurrencyEngine<
     // it contains the routine to check for unactivated tokens. This solves
     // a majority of race conditions when adding a new token and immediately
     // checking the unactivatedTokenIds on a wallet.
-    await this.tools.rippleApiPromise
-    await this.checkAccountInnerLoop()
+    // Without a connection, the account loop checks once there is one.
+    const rippleApi = await this.tools.waitForApi()
+    if (rippleApi == null) return
+    try {
+      await this.checkAccountInnerLoop()
+    } catch (error: any) {
+      this.error(`Error checking for unactivated tokens: `, error)
+    }
   }
 
   // Poll on the blockheight
   async checkServerInfoInnerLoop(): Promise<void> {
+    const { rippleApi: feeApi } = this.tools
     try {
-      const response = await this.tools.rippleApi.request({ command: 'fee' })
+      const response = await feeApi.request({ command: 'fee' })
       this.otherData.recommendedFee = response.result.drops.open_ledger_fee
       this.walletLocalDataDirty = true
     } catch (e: any) {
@@ -276,14 +310,16 @@ export class XrpEngine extends CurrencyEngine<
           e
         )}. Using default fee.`
       )
-      await this.tools.reconnectApi()
+      // Do this first, since the reconnect rejects during an outage:
       if (this.otherData.recommendedFee !== this.networkInfo.defaultFee) {
         this.otherData.recommendedFee = this.networkInfo.defaultFee
         this.walletLocalDataDirty = true
       }
+      await this.tools.reconnectApi(feeApi)
     }
+    const { rippleApi } = this.tools
     try {
-      const response = await this.tools.rippleApi.request({
+      const response = await rippleApi.request({
         command: 'server_info'
       })
       const blockHeight = response.result.info.validated_ledger?.seq
@@ -294,7 +330,7 @@ export class XrpEngine extends CurrencyEngine<
       this.updateBlockHeight(blockHeight)
     } catch (e: any) {
       this.error(`Error fetching height: `, e)
-      await this.tools.reconnectApi()
+      await this.tools.reconnectApi(rippleApi)
     }
   }
 
@@ -624,7 +660,17 @@ export class XrpEngine extends CurrencyEngine<
     }
   }
 
+  /**
+   * An error's name and message for the log, without the wallet's address.
+   * xrpl quotes the whole request when it is not connected or times out.
+   */
+  private describeError(error: Error): string {
+    const { publicKey } = this.walletLocalData
+    return safeErrorMessage(error).split(publicKey).join('<address>')
+  }
+
   async checkTransactionsInnerLoop(): Promise<void> {
+    const { rippleApi } = this.tools
     const blockHeight = this.walletLocalData.blockHeight
     const address = this.walletLocalData.publicKey
     let startBlock: number = -1 // A value of -1 instructs the server to use the earliest validated ledger version available
@@ -646,7 +692,7 @@ export class XrpEngine extends CurrencyEngine<
     }
 
     try {
-      const response: AccountTxResponse = await this.tools.rippleApi.request({
+      const response: AccountTxResponse = await rippleApi.request({
         command: 'account_tx',
         account: address,
         forward: true, // returns oldest to newest
@@ -666,18 +712,19 @@ export class XrpEngine extends CurrencyEngine<
       this.walletLocalData.lastAddressQueryHeight = blockHeight
       this.syncTracker.setHistoryRatios([null, ...this.enabledTokenIds], 1)
     } catch (e: any) {
-      this.error(`Error fetching transactions: `, e)
-      await this.tools.reconnectApi()
+      this.error(`Error fetching transactions: ${this.describeError(e)}`)
+      await this.tools.reconnectApi(rippleApi)
     }
   }
 
   // Check all account balance and other relevant info
   async checkAccountInnerLoop(): Promise<void> {
+    const { rippleApi } = this.tools
     const address = this.walletLocalData.publicKey
     const newUnactivatedTokenIds: string[] = []
 
     try {
-      const accountInfo = await this.tools.rippleApi.request({
+      const accountInfo = await rippleApi.request({
         command: 'account_info',
         account: address,
         ledger_index: 'current'
@@ -687,7 +734,7 @@ export class XrpEngine extends CurrencyEngine<
       this.nonce = Sequence
 
       const detectedTokenIds: string[] = []
-      const getBalInfo = await this.tools.rippleApi.getBalances(address)
+      const getBalInfo = await rippleApi.getBalances(address)
       getBalInfo.forEach(({ currency, issuer, value }) => {
         if (issuer == null) return
         const tokenId = makeTokenId({ currency, issuer })
@@ -714,7 +761,7 @@ export class XrpEngine extends CurrencyEngine<
 
       if (this.enabledTokenIds.length > 0) {
         // Check for unactivated tokens
-        const acctLinesResponse = await this.tools.rippleApi.request({
+        const acctLinesResponse = await rippleApi.request({
           command: 'account_lines',
           account: address
         })
@@ -745,8 +792,8 @@ export class XrpEngine extends CurrencyEngine<
           this.updateBalance(tokenId, '0')
         })
       } else {
-        this.error(`Error fetching address info: `, e)
-        await this.tools.reconnectApi()
+        this.error(`Error fetching address info: ${this.describeError(e)}`)
+        await this.tools.reconnectApi(rippleApi)
         return
       }
     }
@@ -770,17 +817,39 @@ export class XrpEngine extends CurrencyEngine<
   // ****************************************************************************
 
   async startEngine(): Promise<void> {
+    // The wallet id cannot name the subscription, since an engine that is
+    // stopping may overlap a newer start of the same wallet.
+    // A second start without a stop keeps the subscription it has:
+    const attempt: StartAttempt = {
+      subscriberId:
+        this.startAttempt?.subscriberId ??
+        `${this.walletId}#${++subscriberCount}`
+    }
+    this.startAttempt = attempt
+    clearTimeout(this.retryTimer)
+    await this.tryStart(attempt)
+  }
+
+  /** Starts polling once connected, and keeps trying until then. */
+  private async tryStart(
+    attempt: StartAttempt,
+    isRetry = false
+  ): Promise<void> {
     try {
-      await this.tools.connectApi(this.walletId)
-    } catch (e: unknown) {
-      this.log.error(`Error connecting to server `, String(e))
-      setTimeout(() => {
-        if (this.engineOn) {
-          this.startEngine().catch(e => console.log(e.message))
-        }
-      }, 10000)
+      await this.tools.connectApi(attempt.subscriberId)
+    } catch (error: unknown) {
+      if (this.startAttempt !== attempt) return
+      // The tools log each new reason:
+      if (!isRetry) this.log.error(`Error connecting to server `, String(error))
+      this.retryTimer = setTimeout(() => {
+        this.tryStart(attempt, true).catch((error: unknown) => {
+          this.log.error(`Error starting the engine: `, String(error))
+        })
+      }, REJOIN_MILLISECONDS)
       return
     }
+    if (this.startAttempt !== attempt) return
+
     this.addToLoop('checkServerInfoInnerLoop', BLOCKHEIGHT_POLL_MILLISECONDS)
     this.addToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
     this.addToLoop('checkTransactionsInnerLoop', TRANSACTION_POLL_MILLISECONDS)
@@ -788,8 +857,11 @@ export class XrpEngine extends CurrencyEngine<
   }
 
   async killEngine(): Promise<void> {
+    const attempt = this.startAttempt
+    this.startAttempt = undefined
+    clearTimeout(this.retryTimer)
     await super.killEngine()
-    await this.tools.disconnectApi(this.walletId)
+    if (attempt != null) await this.tools.disconnectApi(attempt.subscriberId)
   }
 
   async resyncBlockchain(): Promise<void> {
@@ -831,7 +903,7 @@ export class XrpEngine extends CurrencyEngine<
         edgeToken.networkLocation
       )
       const networkFee = SET_TRUST_LINE_FEE
-      const xrpTransaction: TrustSet = await this.tools.rippleApi.autofill({
+      const xrpTransaction: TrustSet = await this.getRippleApi().autofill({
         TransactionType: 'TrustSet',
         Account: this.walletLocalData.publicKey,
         Fee: networkFee,
@@ -986,7 +1058,7 @@ export class XrpEngine extends CurrencyEngine<
     if (accountCache.has(tokenId)) return
 
     try {
-      const trustLines = await this.tools.rippleApi.request({
+      const trustLines = await this.getRippleApi().request({
         command: 'account_lines',
         account: publicAddress
       })
@@ -1075,7 +1147,7 @@ export class XrpEngine extends CurrencyEngine<
   async broadcastTx(
     edgeTransaction: EdgeTransaction
   ): Promise<EdgeTransaction> {
-    const response = await this.tools.rippleApi.submit(edgeTransaction.signedTx)
+    const response = await this.getRippleApi().submit(edgeTransaction.signedTx)
     const {
       engine_result_code: resultCode,
       engine_result_message: resultMessage

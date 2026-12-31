@@ -4,6 +4,7 @@ import { describe, it } from 'mocha'
 
 import { EthereumNetworkInfo } from '../../../src/ethereum/ethereumTypes'
 import { fetchFeesFromEvmGasStation } from '../../../src/ethereum/fees/feeProviders'
+import { expectRejection } from '../../expectRejection'
 import { fakeLog } from '../../fake/fakeLog'
 
 const GAS_STATION_URL = 'https://gasstation.example.com/v2'
@@ -84,6 +85,25 @@ describe('fetchFeesFromEvmGasStation', function () {
 
     expect(urls).to.deep.equal([`${GAS_STATION_URL}?api-key=test-key`])
     expect(fees?.lowFee).to.equal('300000000000')
+  })
+
+  it('gives the status and host of a failed request', async function () {
+    const fetch: any = async () => ({
+      ok: false,
+      status: 429,
+      json: async () => JSON.parse('')
+    })
+
+    await expectRejection(
+      fetchFeesFromEvmGasStation(
+        fetch,
+        currencyInfo,
+        { gasStationApiKey: 'test-key' },
+        fakeLog,
+        makeNetworkInfo(GAS_STATION_URL)
+      ),
+      'Error: EvmGasStation fetch error: 429 from gasstation.example.com'
+    )
   })
 
   it('skips chains without a gas station', async function () {

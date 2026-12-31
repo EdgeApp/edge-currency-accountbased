@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- fixed: (EVM) Log the reason a gas price or base fee request failed
+- fixed: (XRP) A wallet started offline now connects and syncs once a server can be reached
+- fixed: (XRP) Keep the wallet's address out of the log when a balance or transaction request fails
+- fixed: (XRP) Spending from a wallet that has not connected yet fails with an error that says so
+- fixed: (XRP) Stopping a wallet that never connected no longer throws or leaves a connection open
+- fixed: (XRP) Use the default network fee while no server can be reached
+
 ## 4.111.1 (2026-12-26)
 
 - added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release. The published library behaves the same.

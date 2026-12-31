@@ -67,7 +67,11 @@ export async function callEthFeeHistory(
   const fetchResponse = await fetch(server, opts)
   if (!fetchResponse.ok) {
     const text = await fetchResponse.text()
-    throw new Error(`eth_feeHistory fetch error: ${text}`)
+    throw new Error(
+      `eth_feeHistory fetch error: ${fetchResponse.status} from ${
+        parse(server).hostname
+      }: ${text}`
+    )
   }
 
   const json = await fetchResponse.json()
