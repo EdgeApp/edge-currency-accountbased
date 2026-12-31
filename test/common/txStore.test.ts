@@ -504,6 +504,29 @@ describe('engine transaction store', function () {
       expect(engine.transactionList['']).deep.equals(report)
     })
 
+    it('sorts the list when a stored copy has another date', async function () {
+      const stored = { ...pending, blockHeight: 19000001 }
+      const { engine } = await makeWarmEngine([stored, older])
+      // A server that lags has the first one in an earlier block:
+      engine.addTransaction(null, {
+        ...stored,
+        blockHeight: 18999999,
+        date: older.date - 1
+      })
+      engine.addTransaction(null, { ...older })
+      expect(list(engine)).deep.equals([
+        ['0xb', 19000000],
+        ['0xa', 18999999]
+      ])
+
+      await engine.save()
+      expect(list(engine)).deep.equals([
+        ['0xa', 19000001],
+        ['0xb', 19000000]
+      ])
+      expect(engine.txIdMap['']).deep.equals({ a: 0, b: 1 })
+    })
+
     it('takes a report that changes the stored copy', async function () {
       const { engine } = await makeWarmEngine([older])
       engine.addTransaction(null, { ...older, networkFee: '5' })
