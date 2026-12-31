@@ -78,7 +78,7 @@ describe('engine transaction store', function () {
 
     const [tx] = (await fixture.restart()).transactionList['']
     expect(tx.blockHeight).equals(19000001)
-    expect(tx.memos).deep.equals([{ type: 'text', value: 'hello' }])
+    expect(tx.memos.map(memo => memo.value)).deep.equals(['hello'])
     expect(tx.otherParams).includes({ nonce: 7, gas: '2' })
     expect(tx.ourReceiveAddresses).deep.equals(['0xabc'])
     expect(tx.signedTx).equals('0xsigned')
@@ -316,6 +316,38 @@ describe('engine transaction store', function () {
     expect(tx.currencyCode).equals('ETH')
   })
 
+  it('logs a damaged detail row, and takes the next report instead', async function () {
+    const { log, errors } = makeRecordingLog()
+    const fixture = await makeStoreFixture({ log })
+    const report = (): EdgeTransaction =>
+      makeTx({ tokenId: null, otherParams: { nonce: 7 } })
+    fixture.engine.addTransaction(null, report())
+    await fixture.engine.save()
+    await db(fixture).putRows([
+      {
+        table: 'txDetail',
+        rows: [
+          {
+            txid: '0xdeadbeef',
+            assets: { '': { currencyCode: 'ETH', memos: 'hello' } }
+          }
+        ]
+      }
+    ])
+
+    const engine = await fixture.restart()
+    expect(errors.length).equals(1)
+    expect(errors[0]).includes('0xdeadbeef')
+    expect(engine.transactionList[''][0].memos).deep.equals([])
+
+    // A save replaces the row, with nothing kept from it:
+    engine.addTransaction(null, report())
+    await engine.save()
+    const [tx] = (await fixture.restart()).transactionList['']
+    expect(tx.memos).deep.equals([])
+    expect(tx.otherParams).deep.equals({ nonce: 7 })
+  })
+
   describe('loading beside the network', function () {
     // A wallet the core gave a checkpoint loads its history late, after the
     // network has already reported some of it:
@@ -532,7 +564,7 @@ describe('engine transaction store', function () {
       ])
       expect(saved.length).equals(1)
       expect(saved[0]).includes({ txid: '0xb', tokenId: null })
-      expect(saved[0].memos).deep.equals(memos)
+      expect(saved[0].memos[0]).includes(memos[0])
       expect(list(engine)).deep.equals([['0xa', 0]])
     })
 

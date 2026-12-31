@@ -1,4 +1,16 @@
-import { asJSON, asMaybe, asObject, asString, Cleaner } from 'cleaners'
+import {
+  asArray,
+  asBoolean,
+  asEither,
+  asJSON,
+  asMaybe,
+  asNumber,
+  asObject,
+  asOptional,
+  asString,
+  asValue,
+  Cleaner
+} from 'cleaners'
 import {
   EdgeConfirmationState,
   EdgeLog,
@@ -87,6 +99,60 @@ export interface TxDetail {
   txid: string
   /** Keyed the way this engine has always spelled a `tokenId` in JSON. */
   assets: { [safeTokenId: string]: TxAssetDetail }
+}
+
+const asEdgeMemo = asObject<EdgeMemo>({
+  type: asValue('text', 'number', 'hex'),
+  value: asString,
+  hidden: asOptional(asBoolean),
+  memoName: asOptional(asString)
+})
+
+const asConfirmations = asEither(
+  asNumber,
+  asValue<EdgeConfirmationState[]>(
+    'confirmed',
+    'dropped',
+    'failed',
+    'syncing',
+    'unconfirmed'
+  )
+)
+
+const asTxDetail = asObject<TxDetail>({
+  txid: asString,
+  assets: asObject(
+    asObject<TxAssetDetail>({
+      currencyCode: asString,
+      confirmations: asOptional(asConfirmations),
+      otherParams: asOptional(asObject(raw => raw)),
+      isSend: asOptional(asBoolean),
+      memos: asOptional(asArray(asEdgeMemo)),
+      ourReceiveAddresses: asOptional(asArray(asString)),
+      signedTx: asOptional(asString)
+    })
+  )
+})
+
+/**
+ * Reads transactions' rows, in the order asked for. A damaged one is logged,
+ * and left out like one that is not there.
+ */
+export async function readTxDetails(
+  db: EdgeTxDatabase,
+  log: EdgeLog,
+  txids: string[]
+): Promise<Array<TxDetail | undefined>> {
+  const [{ rows }] = await db.getRows([{ table: 'txDetail', keys: txids }])
+  return txids.map((txid, i) => {
+    if (rows[i] == null) return undefined
+    try {
+      return asTxDetail(rows[i])
+    } catch (error: unknown) {
+      log.error(`Could not read the stored detail of ${txid}:`, error)
+      return undefined
+    }
+  })
 }
 
 /** The residue of one asset's view of a transaction. */
