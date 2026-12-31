@@ -706,8 +706,9 @@ export class CurrencyEngine<
    * it now, by the rule `addTransaction` follows: the stored copy stays
    * unless the report changes something, or the stored copy has no detail of
    * this engine's. The core can have stored the report's amounts beside the
-   * detail of an older one, so the detail is compared as well. Any other copy in memory came from the database, or has
-   * been compared, and is the newer one.
+   * detail of an older one, so the detail is compared as well. Any other copy
+   * in memory came from the database, or has been compared, and is the newer
+   * one.
    */
   private mergeStoredTransactions(
     safeTokenId: string,
