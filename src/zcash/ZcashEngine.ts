@@ -728,7 +728,6 @@ export class ZcashEngine extends CurrencyEngine<
       // early rescan progress - and a status transition cannot bound it either,
       // since iOS suppresses the synchronizer's post-rescan SYNCED entirely.
       this.rescanSettling = true
-      let synchronizer: ZcashSynchronizer | undefined
       try {
         // A start still in flight opened the wallet file this resync
         // discards. Have it stopped rather than installed, so the next start
@@ -739,27 +738,29 @@ export class ZcashEngine extends CurrencyEngine<
           async () => await this.clearBlockchainCache(),
           async () => await super.killEngine()
         )
-        synchronizer = this.synchronizer
+      } finally {
+        // A clear that fails has emptied the memory by then, so the history
+        // has to be read again either way:
+        const { synchronizer } = this
         try {
           await synchronizer?.rescan()
         } catch (e: any) {
           this.warn('resyncBlockchain failed: ', e)
         }
-      } finally {
-        // Unconditionally, including the paths that never reach the rewind: a
-        // throw from the calls above, or no synchronizer to rescan. Leaving this
-        // armed would swallow every report for the rest of the session.
+        // Unconditionally, including with no synchronizer to rescan. Leaving
+        // this armed would swallow every report for the rest of the session.
         this.rescanSettling = false
+        // With no synchronizer to rescan (an invalid custom entry, a server
+        // that failed to start, or a start this resync discarded), the cleared
+        // cache leaves the SDK marked uninitialized, so the next synchronizer
+        // syncNetwork builds starts the wallet over from the seed. Marking it
+        // initialized here would have that synchronizer open the old wallet
+        // file without a rewind:
+        if (synchronizer != null) {
+          this.initData()
+          this.synchronizerStatus = 'SYNCING'
+        }
       }
-      // With no synchronizer to rescan (an invalid custom entry, a server
-      // that failed to start, or a start this resync discarded), the cleared
-      // cache leaves the SDK marked uninitialized, so the next synchronizer
-      // syncNetwork builds starts the wallet over from the seed. Marking it
-      // initialized here would have that synchronizer open the old wallet
-      // file without a rewind:
-      if (synchronizer == null) return
-      this.initData()
-      this.synchronizerStatus = 'SYNCING'
     })
   }
 
