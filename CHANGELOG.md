@@ -7,6 +7,7 @@
 - changed: Require edge-core-js v2.57.0 or later
 - fixed: (Pirate, Zcash) Leave the viewing key out of log exports
 - fixed: (Ripple) Report whole native amounts for token transactions
+- fixed: (Sui) Report the network fee of a token transaction in SUI, not in the token
 
 ## 4.111.1 (2026-12-26)
 
