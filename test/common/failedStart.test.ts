@@ -12,12 +12,16 @@ import { makeRecordingLog } from '../fake/fakeLog'
 /** A node connection that can fail, and counts the engines that hold it. */
 class FakeConnection {
   users = 0
+  subscribers = new Set<string>()
   broken = false
+  /** What a connect waits for. */
+  answer: Promise<void> = Promise.resolve()
   polkadotApi = {
     consts: { balances: { existentialDeposit: 1 } }
   }
 
   async connectClient(): Promise<void> {
+    await this.answer
     if (this.broken) throw new Error('no node')
     ++this.users
   }
@@ -26,8 +30,15 @@ class FakeConnection {
     --this.users
   }
 
-  connectApi = this.connectClient
-  disconnectApi = async (): Promise<void> => {}
+  async connectApi(walletId: string): Promise<void> {
+    await this.answer
+    if (this.broken) throw new Error('no node')
+    this.subscribers.add(walletId)
+  }
+
+  async disconnectApi(walletId: string): Promise<void> {
+    this.subscribers.delete(walletId)
+  }
 }
 
 /** An engine with only the members its start and kill reach. */
@@ -109,6 +120,40 @@ describe('an engine whose start failed', function () {
       await engine.killEngine()
       await engine.killEngine()
       expect(tools.users).equals(1)
+    })
+  }
+
+  for (const [name, prototype] of engines) {
+    it(`stays off when the core stops it during the connect: ${name}`, async function () {
+      const tools = new FakeConnection()
+      const engine = makeEngine(prototype, tools)
+      let connect = (): void => {}
+      tools.answer = new Promise(resolve => {
+        connect = resolve
+      })
+      const start = engine.startEngine()
+      await engine.killEngine()
+      connect()
+      await start
+      expect(engine.engineOn).equals(false)
+      expect(tools.users).equals(0)
+      expect(tools.subscribers.size).equals(0)
+    })
+
+    it(`goes on with the second of two starts: ${name}`, async function () {
+      const tools = new FakeConnection()
+      const engine = makeEngine(prototype, tools)
+      let connect = (): void => {}
+      tools.answer = new Promise(resolve => {
+        connect = resolve
+      })
+      const first = engine.startEngine()
+      await engine.killEngine()
+      const second = engine.startEngine()
+      connect()
+      await Promise.all([first, second])
+      expect(engine.engineOn).equals(true)
+      expect(tools.users + tools.subscribers.size).equals(1)
     })
   }
 

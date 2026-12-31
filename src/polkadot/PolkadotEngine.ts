@@ -586,8 +586,15 @@ export class PolkadotEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
+    const { killCount } = this
     this.startRequested = true
     await this.tools.connectApi(this.walletId)
+    // The core stopped the engine during the connect, so it stays off. A
+    // newer start shares this connection, and keeps it:
+    if (killCount !== this.killCount) {
+      if (!this.startRequested) await this.tools.disconnectApi(this.walletId)
+      return
+    }
     this.api = this.tools.polkadotApi
     this.minimumAddressBalance =
       this.api.consts.balances.existentialDeposit.toString()
