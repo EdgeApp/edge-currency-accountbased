@@ -94,20 +94,37 @@ describe('a transaction pass over a failing server', function () {
     })
   }
 
-  it('records nothing from a Midgard page that arrives after a stop', async function () {
-    const engine = engines[0].make(async () => {
-      ++engine.killCount
-      return {
+  /** The last page of a history, which would end the pass normally. */
+  const emptyPages: Array<[number, unknown]> = [
+    [
+      0,
+      {
         ok: true,
         json: async () => ({ actions: [], meta: { nextPageToken: '' } })
       }
+    ],
+    [1, []]
+  ]
+  for (const [index, page] of emptyPages) {
+    const { name, make, run } = engines[index]
+    it(`records nothing from a page that arrives after a stop: ${name}`, async function () {
+      const engine = make(async () => {
+        ++engine.killCount
+        return page
+      })
+      const goesOn = (): void => {
+        throw new Error('The pass went on')
+      }
+      engine.syncTracker = {
+        setHistoryRatios: goesOn,
+        updateHistoryRatio: goesOn
+      }
+      const before = JSON.stringify(engine.otherData)
+      await run(engine)
+      expect(JSON.stringify(engine.otherData)).equals(before)
+      expect(engine.walletLocalDataDirty).equals(false)
     })
-    engine.syncTracker.setHistoryRatios = () => {
-      throw new Error('The pass went on')
-    }
-    await engines[0].run(engine)
-    expect(engine.walletLocalDataDirty).equals(false)
-  })
+  }
 })
 
 /** Answers the nth request of a pass, counting from 1. */
