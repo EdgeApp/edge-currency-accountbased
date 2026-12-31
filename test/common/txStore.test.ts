@@ -84,6 +84,24 @@ describe('engine transaction store', function () {
     expect(tx.signedTx).equals('0xsigned')
   })
 
+  it('forgets when a transaction was last pending once it confirms', async function () {
+    const fixture = await makeStoreFixture()
+    const { engine } = fixture
+    const report = (blockHeight: number): EdgeTransaction =>
+      makeTx({ tokenId: null, blockHeight, otherParams: { nonce: 7 } })
+    engine.addTransaction(null, report(0))
+    await engine.save()
+    engine.addTransaction(null, report(19000001))
+    await engine.save()
+
+    const later = await fixture.restart()
+    const [tx] = later.transactionList['']
+    expect(tx.otherParams).deep.equals({ nonce: 7 })
+    // So the same report changes nothing:
+    later.addTransaction(null, report(19000001))
+    expect(later.dirtyTxids.size).equals(0)
+  })
+
   it('keeps the two assets of one transaction apart', async function () {
     const fixture = await makeStoreFixture()
     // A token transfer is two `EdgeTransaction`s sharing a txid, and one
