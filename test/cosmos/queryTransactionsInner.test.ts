@@ -321,6 +321,31 @@ describe('queryTransactionsInner block dates', function () {
     assert.equal(processed.length, 0)
   })
 
+  it('looks for the saved copy of each asset on its own', async function () {
+    const processed: unknown[][] = []
+    const engine = makeEngine(processed, [])
+    // One transaction, whose second asset is still pending in the database:
+    engine.tokenIdFromDenom = denom => (denom === 'uaxl' ? null : denom)
+    const saved = [
+      { txid: TXID, tokenId: null, blockHeight: 123 },
+      { txid: TXID, tokenId: 'uusdc', blockHeight: 0 }
+    ]
+    ;(engine as any).readSavedTransactions = async () => saved
+    const tx = makeTx(HEIGHT)
+    tx.result.events[0].attributes[1].value = '79230000uaxl,5uusdc'
+    const node = makeClients({
+      pages: [{ totalCount: 1, txs: [tx] }],
+      blockTime: BLOCK_TIME
+    })
+    await syncQuery(engine, node)
+    assert.equal(processed.length, 2)
+
+    saved[1].blockHeight = 123
+    processed.length = 0
+    await syncQuery(engine, node)
+    assert.equal(processed.length, 0)
+  })
+
   it('dates a transaction it holds only as pending', async function () {
     const processed: unknown[][] = []
     const archive = makeClients({ blockTime: BLOCK_TIME })
@@ -422,6 +447,30 @@ describe('queryTransactionsInner across a resync', function () {
       engine.otherData['coin_received.receiver']?.newestTxid,
       undefined
     )
+  })
+
+  it('records nothing when the resync lands while it reads the saved copies', async function () {
+    const processed: unknown[][] = []
+    const engine = makeEngine(processed, [], { watermark: 'old' })
+    engine.killCount = 0
+    ;(engine as any).readSavedTransactions = async () => {
+      ++engine.killCount
+      engine.otherData['coin_received.receiver'] = { newestTxid: undefined }
+      return []
+    }
+    const clients = makeClients({
+      pages: [{ totalCount: 1, txs: [makeTx(HEIGHT)] }],
+      blockTime: BLOCK_TIME
+    })
+    let dated = 0
+    engine.queryBlockDate = async () => {
+      ++dated
+      return BLOCK_DATE
+    }
+    await syncQuery(engine, clients)
+    assert.equal(dated, 0)
+    assert.deepEqual(processed, [])
+    assert.isUndefined(engine.otherData['coin_received.receiver']?.newestTxid)
   })
 
   it('leaves the watermarks alone when the pass is out of date', async function () {

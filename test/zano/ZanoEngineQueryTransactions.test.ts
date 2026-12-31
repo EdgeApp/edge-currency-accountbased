@@ -1,5 +1,7 @@
 import { assert } from 'chai'
 import {
+  EdgeMemo,
+  EdgeTokenId,
   EdgeTransaction,
   EdgeTransactionEvent,
   makeMemoryTxDatabase
@@ -310,66 +312,202 @@ describe('ZanoEngine.queryTransactions', function () {
     assert.equal(memo?.type, 'hex')
   })
 
-  it('keeps the payment id of a confirmed send after a new login', async function () {
-    const paymentId = {
+  const landings: Array<[string, number]> = [
+    ['a page', 0],
+    ['the pending sweep', 1]
+  ]
+  for (const [name, offset] of landings) {
+    it(`discards ${name} when a resync lands as it reads the saved copies`, async function () {
+      const { engine, queryTransactions, requests, storedTx } =
+        await makeEngine(
+          {
+            history: [makeTransfer('c0', 100), makeTransfer('c1', 101)],
+            unconfirmed: [makeTransfer('mempool', 0)]
+          },
+          offset
+        )
+      const raw = engine as any
+      raw.readSavedTransactions = async () => {
+        // The first page of a pass that starts further on is not the sweep:
+        if (requests[requests.length - 1] === 0) {
+          engine.otherData.transactionQueryOffset = 0
+          ++raw.storeGeneration
+        }
+        return []
+      }
+
+      await queryTransactions()
+
+      assert.equal(engine.otherData.transactionQueryOffset, 0)
+      assert.isUndefined(storedTx('c0'))
+      assert.isUndefined(storedTx('mempool'))
+    })
+  }
+
+  describe('after a new login', function () {
+    const TOKEN_ID = 'ff'.repeat(32)
+    const makePaymentId = (value: string): EdgeMemo => ({
       memoName: 'paymentId',
-      type: 'hex' as const,
-      value: '0123456789abcdef'
+      type: 'hex',
+      value
+    })
+
+    /** A send as the history has it, which names no payment id. */
+    const makeSent = (
+      height: number,
+      assetIds: string[]
+    ): RecentTransaction => {
+      const sent = makeTransfer('aa', height)
+      sent.subtransfers_by_pid = [
+        {
+          payment_id: '',
+          subtransfers: assetIds.map(assetId => ({
+            amount: 1000000000000,
+            asset_id: assetId,
+            is_income: false
+          }))
+        }
+      ]
+      return sent
     }
-    const sent = makeTransfer('aa', 100)
-    sent.subtransfers_by_pid?.[0].subtransfers.forEach(transfer => {
-      transfer.is_income = false
-    })
-    const txDatabase = await makeMemoryTxDatabase({
-      walletId: 'zano-wallet',
-      pluginId: 'zano'
-    })
-    const events: EdgeTransactionEvent[] = []
-    const login = async (): Promise<ZanoEngine> => {
-      const { tools } = makeFakeTools({ history: [sent], unconfirmed: [] })
-      const engine = await makeFakeZanoEngine({
-        onTransactions(transactionEvents) {
-          events.push(...transactionEvents)
-        },
-        tools,
-        txDatabase
+
+    /**
+     * Saves the broadcast copies in one session, runs a pass in the next, and
+     * returns the memos that pass reported, by asset.
+     */
+    const relogin = async (opts: {
+      wallet: FakeWallet
+      offset: number
+      sends: Array<{ tokenId: EdgeTokenId; memo: EdgeMemo }>
+      /** True if the first session sees the send confirm. */
+      confirms: boolean
+    }): Promise<Array<[EdgeTokenId, string[]]>> => {
+      const { wallet, offset, sends, confirms } = opts
+      const txDatabase = await makeMemoryTxDatabase({
+        walletId: 'zano-wallet',
+        pluginId: 'zano'
       })
-      ;(engine as any).nativeId = { get: async () => 7 }
-      return engine
+      const events: EdgeTransactionEvent[] = []
+      const login = async (): Promise<ZanoEngine> => {
+        const engine = await makeFakeZanoEngine({
+          onTransactions(transactionEvents) {
+            events.push(...transactionEvents)
+          },
+          tools: makeFakeTools(wallet).tools,
+          txDatabase
+        })
+        engine.allTokensMap = {
+          [TOKEN_ID]: {
+            currencyCode: 'TOK',
+            denominations: [{ name: 'TOK', multiplier: '1' }],
+            displayName: 'Token',
+            networkLocation: {}
+          }
+        }
+        ;(engine as any).nativeId = { get: async () => 7 }
+        return engine
+      }
+
+      // The broadcast is the only thing that knows the id:
+      const first = await login()
+      for (const { tokenId, memo } of sends) {
+        await first.saveTx({
+          blockHeight: 0,
+          currencyCode: tokenId == null ? 'ZANO' : 'TOK',
+          date: 1750000000,
+          isSend: true,
+          memos: [memo],
+          nativeAmount: '-1000000000000',
+          networkFee: '10000000000',
+          networkFees: [],
+          ourReceiveAddresses: [],
+          signedTx: '',
+          tokenId,
+          txid: 'aa',
+          walletId: ''
+        })
+      }
+      if (confirms) await first.queryTransactions()
+      first.walletLocalData.blockHeight = 1000
+      // Or the next login takes this for a wallet from before the restart:
+      first.otherData.chainEpoch = ZANO_CHAIN_EPOCH
+      first.otherData.transactionQueryOffset = offset
+      first.walletLocalDataDirty = true
+      await (first as any).saveWalletLoop()
+
+      events.length = 0
+      const second = await login()
+      assert.equal(second.otherData.transactionQueryOffset, offset)
+      // Only a transaction that can still change is in memory:
+      assert.equal(second.transactionList[''].length, confirms ? 0 : 1)
+      await second.queryTransactions()
+      return events
+        .filter(event => event.transaction.txid === 'aa')
+        .map(({ transaction: { memos, tokenId } }) => [
+          tokenId,
+          memos.map(memo => memo.value)
+        ])
     }
 
-    // The broadcast is the only thing that knows the id:
-    const first = await login()
-    await first.saveTx({
-      blockHeight: 0,
-      currencyCode: 'ZANO',
-      date: 1750000000,
-      isSend: true,
-      memos: [paymentId],
-      nativeAmount: '-1000000000000',
-      networkFee: '10000000000',
-      networkFees: [],
-      ourReceiveAddresses: [],
-      signedTx: '',
-      tokenId: null,
-      txid: 'aa',
-      walletId: ''
-    })
-    await first.queryTransactions()
-    first.walletLocalData.blockHeight = 1000
-    // Or the next login takes this for a wallet from before the restart:
-    first.otherData.chainEpoch = ZANO_CHAIN_EPOCH
-    first.walletLocalDataDirty = true
-    await (first as any).saveWalletLoop()
+    const memo = makePaymentId('0123456789abcdef')
+    const sends = [{ tokenId: null, memo }]
+    const later = makeTransfer('bb', 101)
 
-    events.length = 0
-    const second = await login()
-    assert.isUndefined(second.transactionList['']?.[0])
-    await second.queryTransactions()
-    assert.deepEqual(
-      events.map(event => event.transaction.memos.map(memo => memo.value)),
-      [[paymentId.value]]
-    )
+    it('keeps the payment id of a confirmed send', async function () {
+      const memos = await relogin({
+        wallet: {
+          history: [makeSent(100, [FAKE_NATIVE_ASSET_ID])],
+          unconfirmed: []
+        },
+        offset: 0,
+        sends,
+        confirms: true
+      })
+      assert.deepEqual(memos, [[null, [memo.value]]])
+    })
+
+    it('keeps the payment id of a send the pending sweep reads again', async function () {
+      const memos = await relogin({
+        wallet: {
+          history: [makeSent(100, [FAKE_NATIVE_ASSET_ID]), later],
+          unconfirmed: []
+        },
+        offset: 1,
+        sends,
+        confirms: true
+      })
+      assert.deepEqual(memos, [[null, [memo.value]]])
+    })
+
+    it('keeps the payment id of a send that was still pending', async function () {
+      const memos = await relogin({
+        wallet: {
+          history: [later, makeSent(102, [FAKE_NATIVE_ASSET_ID])],
+          unconfirmed: []
+        },
+        offset: 0,
+        sends,
+        confirms: false
+      })
+      assert.deepEqual(memos, [[null, [memo.value]]])
+    })
+
+    it('keeps the memo of each asset of one send', async function () {
+      const tokenMemo = makePaymentId('fedcba9876543210')
+      const memos = await relogin({
+        wallet: {
+          history: [makeSent(100, [FAKE_NATIVE_ASSET_ID, TOKEN_ID])],
+          unconfirmed: []
+        },
+        offset: 0,
+        sends: [...sends, { tokenId: TOKEN_ID, memo: tokenMemo }],
+        confirms: true
+      })
+      assert.deepEqual(memos, [
+        [null, [memo.value]],
+        [TOKEN_ID, [tokenMemo.value]]
+      ])
+    })
   })
 
   it('reports history progress as a climbing fraction of the total', async function () {
