@@ -249,6 +249,11 @@ export class PolkadotEngine extends CurrencyEngine<
   }
 
   async queryLiberlandTransactions(): Promise<void> {
+    // A long pass ends when the engine stops, since a resync waits for it.
+    // These are where the next pass stops reading, and this one moves them
+    // back in time as it goes, so one that ends early has to restore them:
+    const { killCount } = this
+    const newestTxid = { ...this.otherData.newestTxid }
     let hasNextPage = true
     let endCursor = null
     let processedCount = 0
@@ -318,6 +323,10 @@ export class PolkadotEngine extends CurrencyEngine<
             cursor: endCursor
           }
         )
+        if (killCount !== this.killCount) {
+          this.otherData.newestTxid = newestTxid
+          return
+        }
         const cleanTransfersResponse =
           asLiberlandTransfersResponse(transfersResponse)
 
@@ -423,6 +432,10 @@ export class PolkadotEngine extends CurrencyEngine<
             cursor: endCursor
           }
         )
+        if (killCount !== this.killCount) {
+          this.otherData.newestTxid = newestTxid
+          return
+        }
         const cleanMeritsResponse = asLiberlandMeritsResponse(meritsResponses)
 
         const totalCount = cleanMeritsResponse.data.merits.totalCount
@@ -473,6 +486,7 @@ export class PolkadotEngine extends CurrencyEngine<
 
   async queryTransactions(): Promise<void> {
     return await this.queryTxMutex(async () => {
+      const { killCount } = this
       // The last subscan url in the array will be the active one where the transactions can be appropriately compared to the network blockheight.
       // Legacy chains have different heights and their transactions will be marked confirmed
 
@@ -505,6 +519,7 @@ export class PolkadotEngine extends CurrencyEngine<
         }
 
         await this.queryTransactionsInner(subscanBaseUrl, isActiveChain)
+        if (killCount !== this.killCount) return
       }
 
       this.syncTracker.updateHistoryRatio(null, 1)
@@ -516,6 +531,7 @@ export class PolkadotEngine extends CurrencyEngine<
     subscanBaseUrl: string,
     isActiveChain: boolean
   ): Promise<void> {
+    const { killCount } = this
     // Skip pages we don't need
     let page = Math.floor(
       this.otherData.subscanUrlMap[subscanBaseUrl].txCount /
@@ -538,6 +554,7 @@ export class PolkadotEngine extends CurrencyEngine<
           '/v2/scan/transfers',
           payload
         )
+        if (killCount !== this.killCount) return
         const cleanResponse = asTransactions(response.data)
         count = cleanResponse.count
         transfers = cleanResponse.transfers
@@ -546,6 +563,7 @@ export class PolkadotEngine extends CurrencyEngine<
         if (retries >= SUBSCAN_RETRY_LIMIT) throw e
         ++retries
         await snooze(SUBSCAN_RETRY_MILLISECONDS)
+        if (killCount !== this.killCount) return
         continue
       }
       retries = 0

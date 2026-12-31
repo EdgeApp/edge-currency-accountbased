@@ -380,6 +380,8 @@ export class StellarEngine extends CurrencyEngine<
   // Polling version
   // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
   async checkTransactionsInnerLoop() {
+    // A long pass ends when the engine stops, since a resync waits for it:
+    const { killCount } = this
     const blockHeight = this.walletLocalData.blockHeight
 
     const address = this.walletLocalData.publicKey
@@ -394,11 +396,13 @@ export class StellarEngine extends CurrencyEngine<
         } else {
           page = await page.next()
         }
+        if (killCount !== this.killCount) return
         if (page.records.length === 0) {
           break
         }
         for (const tx of page.records) {
           pagingToken = await this.processTransaction(tx)
+          if (killCount !== this.killCount) return
         }
       } catch (e: any) {
         // eslint-disable-next-line @typescript-eslint/strict-boolean-expressions
