@@ -25,6 +25,7 @@ import type {
 
 import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
+import { DATA_STORE_FILE, TRANSACTION_STORE_FILE } from '../common/types'
 import { cleanTxLogs, getOtherParams, matchJson } from '../common/utils'
 import type { ZcashIo, ZcashSynchronizer } from './zcashIo'
 import { isIronwoodMigrationSpend, mapMigrationStatus } from './zcashMigration'
@@ -142,6 +143,8 @@ export class ZcashEngine extends CurrencyEngine<
     makeSynchronizer: ZcashIo['makeSynchronizer']
   ) {
     super(env, tools, walletInfo, opts, makeZcashSyncTracker)
+    // The rows replace these, as for Pirate Chain:
+    this.deleteAfterImport = [DATA_STORE_FILE, TRANSACTION_STORE_FILE]
     const { networkInfo } = env
     this.currentSettings = asZcashUserSettings(opts.userSettings ?? {})
     this.pluginId = this.currencyInfo.pluginId
@@ -212,6 +215,13 @@ export class ZcashEngine extends CurrencyEngine<
 
   setOtherData(raw: any): void {
     this.otherData = asZcashWalletOtherData(raw)
+  }
+
+  /** This engine records no receive addresses, so an import has none either. */
+  protected prepareImportedTransaction(
+    transaction: EdgeTransaction
+  ): EdgeTransaction {
+    return { ...transaction, ourReceiveAddresses: [] }
   }
 
   initData(): void {
