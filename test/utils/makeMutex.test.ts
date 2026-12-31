@@ -2,6 +2,7 @@ import { expect } from 'chai'
 import { describe, it } from 'mocha'
 
 import { makeMutex } from '../../src/common/utils'
+import { makeDeferred } from '../fake/makeDeferred'
 
 describe('makeMutex', function () {
   it('runs one callback at a time, whenever a call arrives', async function () {
@@ -9,10 +10,7 @@ describe('makeMutex', function () {
     // call at each point along the way:
     for (let microtasks = 0; microtasks < 10; ++microtasks) {
       const lock = makeMutex()
-      let release = (): void => {}
-      const gate = new Promise<void>(resolve => {
-        release = resolve
-      })
+      const gate = makeDeferred<undefined>()
       const order: string[] = []
       let running = 0
       let mostRunning = 0
@@ -25,9 +23,9 @@ describe('makeMutex', function () {
         })
       }
 
-      const first = lock(async () => await gate)
+      const first = lock(async () => await gate.promise)
       const waiting = run('waiting')
-      release()
+      gate.resolve(undefined)
       for (let i = 0; i < microtasks; ++i) await Promise.resolve()
       await Promise.all([first, waiting, run('late')])
       expect(mostRunning).equals(1)

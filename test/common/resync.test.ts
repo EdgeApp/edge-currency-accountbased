@@ -6,6 +6,7 @@ import plugins from '../../src/index'
 import { fakeEngineCallbacks } from '../fake/fakeEngineCallbacks'
 import { fakeLog, makeRecordingLog } from '../fake/fakeLog'
 import { makeMemoryPluginStore, makeReadOnlyDisklet } from '../fake/fakeStorage'
+import { Deferred, makeDeferred } from '../fake/makeDeferred'
 import {
   db,
   makeStoreFixture,
@@ -13,19 +14,6 @@ import {
   TestEngine,
   WALLET_ID
 } from './txStoreFixture'
-
-interface Deferred {
-  promise: Promise<void>
-  resolve: () => void
-}
-
-function makeDeferred(): Deferred {
-  let finish = (): void => {}
-  const promise = new Promise<void>(resolve => {
-    finish = resolve
-  })
-  return { promise, resolve: finish }
-}
 
 const tick = async (): Promise<void> => {
   await new Promise(resolve => setTimeout(resolve, 5))
@@ -35,12 +23,12 @@ const tick = async (): Promise<void> => {
 async function makeSlowClear(): Promise<{
   engine: TestEngine
   events: string[]
-  clearing: Deferred
+  clearing: Deferred<undefined>
 }> {
   const { engine } = await makeStoreFixture()
   await engine.startEngine()
   const events: string[] = []
-  const clearing = makeDeferred()
+  const clearing = makeDeferred<undefined>()
   // The clear is protected:
   const raw = engine as any
   raw.clearBlockchainCache = async () => {
@@ -161,7 +149,7 @@ describe('resyncBlockchain', function () {
     const resync = engine.resyncBlockchain()
     await tick()
     await engine.killEngine()
-    clearing.resolve()
+    clearing.resolve(undefined)
     await resync
     expect(events).deep.equals(['clear', 'cleared'])
     expect(engine.engineOn).equals(false)
@@ -170,7 +158,7 @@ describe('resyncBlockchain', function () {
   it('clears an engine that is off without starting it', async function () {
     const { engine, events, clearing } = await makeSlowClear()
     await engine.killEngine()
-    clearing.resolve()
+    clearing.resolve(undefined)
     await engine.resyncBlockchain()
     expect(events).deep.equals(['clear', 'cleared'])
     expect(engine.engineOn).equals(false)
@@ -181,7 +169,7 @@ describe('resyncBlockchain', function () {
     const both = [engine.resyncBlockchain(), engine.resyncBlockchain()]
     await tick()
     expect(events).deep.equals(['clear'])
-    clearing.resolve()
+    clearing.resolve(undefined)
     await Promise.all(both)
     const once = ['clear', 'cleared', 'start']
     expect(events).deep.equals([...once, ...once])
@@ -191,7 +179,7 @@ describe('resyncBlockchain', function () {
 
   it('forgets what a pass still running at the resync finds', async function () {
     const { engine } = await makeStoreFixture()
-    const answer = makeDeferred()
+    const answer = makeDeferred<undefined>()
     let passes = 0
     // A sync loop, as a chain engine adds one:
     const raw = engine as any
@@ -208,7 +196,7 @@ describe('resyncBlockchain', function () {
 
     const resync = engine.resyncBlockchain()
     await tick()
-    answer.resolve()
+    answer.resolve(undefined)
     await resync
     expect(engine.transactionList['']?.length ?? 0).equals(0)
     expect(engine.walletLocalData.lastAddressQueryHeight).equals(0)
