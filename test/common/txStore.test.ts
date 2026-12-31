@@ -1391,6 +1391,38 @@ describe('a first sync past the limit', function () {
     })
   }
 
+  it('stores what a running save has yet to write', async function () {
+    this.timeout(120000)
+    const fixture = await makeStoreFixture()
+    const { engine } = fixture
+    const total = 9000
+    const add = (from: number, to: number): void => {
+      for (let i = from; i < to; ++i) {
+        engine.addTransaction(
+          null,
+          makeTx({
+            tokenId: null,
+            txid: `0x${i.toString(16)}`,
+            date: 1717000000 + i
+          })
+        )
+      }
+    }
+    add(0, LIMIT)
+
+    // The rest arrives while the save writes its first batch:
+    const { batchWrite } = db(fixture)
+    db(fixture).batchWrite = async batch => {
+      db(fixture).batchWrite = batchWrite
+      add(LIMIT, total)
+      await batchWrite(batch)
+    }
+    await engine.save()
+    await engine.save()
+    expect((await db(fixture).getTxs()).length).equals(total)
+    expect(engine.transactionList[''].length).equals(LIMIT)
+  })
+
   it('keeps what the database refused', async function () {
     this.timeout(60000)
     const fixture = await makeStoreFixture()
