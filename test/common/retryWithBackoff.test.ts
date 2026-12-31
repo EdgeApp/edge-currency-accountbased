@@ -86,6 +86,32 @@ describe('retryWithBackoff', () => {
       }
     })
 
+    it('should not wait after a cancel during a failing attempt', async () => {
+      const { setTimeout: realSetTimeout } = global
+      let timers = 0
+      global.setTimeout = ((callback: () => void) => {
+        ++timers
+        return realSetTimeout(callback, 0)
+      }) as typeof global.setTimeout
+      try {
+        const abortController = new AbortController()
+        let error: unknown
+        await retryWithBackoff(
+          async () => {
+            abortController.abort()
+            throw new Error('Temporary network error')
+          },
+          { signal: abortController.signal }
+        ).catch((e: unknown) => {
+          error = e
+        })
+        expect(error).to.be.instanceOf(RetryCancelledError)
+        expect(timers).to.equal(0)
+      } finally {
+        global.setTimeout = realSetTimeout
+      }
+    })
+
     it('should not retry non-retriable errors', async () => {
       let attempts = 0
 
