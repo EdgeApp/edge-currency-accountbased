@@ -822,6 +822,11 @@ export class CosmosEngine extends CurrencyEngine<
             this.otherData[queryString]?.newestTxid
         )
 
+        const saved = await this.readSavedTransactions(
+          txs.slice(newestTxidIndex + 1).map(tx => toHex(tx.hash).toUpperCase())
+        )
+        if (killCount !== this.killCount) return { newestTxid, lastTimestamp }
+
         for (let i = newestTxidIndex + 1; i < txs.length; i++) {
           const tx = txs[i]
           if (tx == null) break
@@ -840,7 +845,7 @@ export class CosmosEngine extends CurrencyEngine<
           }
           if (netBalanceChanges.length === 0) continue
           // Nothing to date or add for a transaction we already recorded:
-          if (this.hasConfirmedTx(txidHex, netBalanceChanges)) continue
+          if (this.hasConfirmedTx(txidHex, netBalanceChanges, saved)) continue
 
           const date = await this.queryBlockDate(clients, tx.height)
           if (killCount !== this.killCount) return { newestTxid, lastTimestamp }
@@ -953,9 +958,14 @@ export class CosmosEngine extends CurrencyEngine<
 
   /**
    * True when every coin in the transaction is already recorded at a block
-   * height, which leaves nothing to date or add.
+   * height, which leaves nothing to date or add. `saved` has the stored
+   * copies, for a transaction that memory does not hold.
    */
-  hasConfirmedTx(txid: string, coins: CosmosCoin[]): boolean {
+  hasConfirmedTx(
+    txid: string,
+    coins: CosmosCoin[],
+    saved: EdgeTransaction[]
+  ): boolean {
     for (const coin of coins) {
       let tokenId: EdgeTokenId
       try {
@@ -966,8 +976,10 @@ export class CosmosEngine extends CurrencyEngine<
       // `addTransaction` keys the transaction map through `normalizeAddress`,
       // so an uppercase Cosmos txid only matches once normalized:
       const index = this.findTransaction(tokenId, normalizeAddress(txid))
-      if (index < 0) return false
-      const tx = this.transactionList[tokenId ?? '']?.[index]
+      const tx =
+        index < 0
+          ? saved.find(tx => tx.txid === txid && tx.tokenId === tokenId)
+          : this.transactionList[tokenId ?? '']?.[index]
       if (tx == null || tx.blockHeight <= 0) return false
     }
     return true

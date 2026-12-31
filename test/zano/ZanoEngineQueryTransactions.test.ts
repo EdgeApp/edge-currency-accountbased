@@ -1,12 +1,16 @@
 import { assert } from 'chai'
-import { EdgeTransaction, EdgeTransactionEvent } from 'edge-core-js'
+import {
+  EdgeTransaction,
+  EdgeTransactionEvent,
+  makeMemoryTxDatabase
+} from 'edge-core-js'
 import { describe, it } from 'mocha'
 import type {
   GetRecentTransactionsResponse,
   RecentTransaction
 } from 'react-native-zano'
 
-import { ZanoEngine } from '../../src/zano/ZanoEngine'
+import { ZANO_CHAIN_EPOCH, ZanoEngine } from '../../src/zano/ZanoEngine'
 import { ZanoTools } from '../../src/zano/ZanoTools'
 import {
   FAKE_NATIVE_ASSET_ID,
@@ -304,6 +308,68 @@ describe('ZanoEngine.queryTransactions', function () {
     const memo = deposit?.memos.find(memo => memo.memoName === 'paymentId')
     assert.equal(memo?.value, 'a1b2c3d4e5f60718')
     assert.equal(memo?.type, 'hex')
+  })
+
+  it('keeps the payment id of a confirmed send after a new login', async function () {
+    const paymentId = {
+      memoName: 'paymentId',
+      type: 'hex' as const,
+      value: '0123456789abcdef'
+    }
+    const sent = makeTransfer('aa', 100)
+    sent.subtransfers_by_pid?.[0].subtransfers.forEach(transfer => {
+      transfer.is_income = false
+    })
+    const txDatabase = await makeMemoryTxDatabase({
+      walletId: 'zano-wallet',
+      pluginId: 'zano'
+    })
+    const events: EdgeTransactionEvent[] = []
+    const login = async (): Promise<ZanoEngine> => {
+      const { tools } = makeFakeTools({ history: [sent], unconfirmed: [] })
+      const engine = await makeFakeZanoEngine({
+        onTransactions(transactionEvents) {
+          events.push(...transactionEvents)
+        },
+        tools,
+        txDatabase
+      })
+      ;(engine as any).nativeId = { get: async () => 7 }
+      return engine
+    }
+
+    // The broadcast is the only thing that knows the id:
+    const first = await login()
+    await first.saveTx({
+      blockHeight: 0,
+      currencyCode: 'ZANO',
+      date: 1750000000,
+      isSend: true,
+      memos: [paymentId],
+      nativeAmount: '-1000000000000',
+      networkFee: '10000000000',
+      networkFees: [],
+      ourReceiveAddresses: [],
+      signedTx: '',
+      tokenId: null,
+      txid: 'aa',
+      walletId: ''
+    })
+    await first.queryTransactions()
+    first.walletLocalData.blockHeight = 1000
+    // Or the next login takes this for a wallet from before the restart:
+    first.otherData.chainEpoch = ZANO_CHAIN_EPOCH
+    first.walletLocalDataDirty = true
+    await (first as any).saveWalletLoop()
+
+    events.length = 0
+    const second = await login()
+    assert.isUndefined(second.transactionList['']?.[0])
+    await second.queryTransactions()
+    assert.deepEqual(
+      events.map(event => event.transaction.memos),
+      [[paymentId]]
+    )
   })
 
   it('reports history progress as a climbing fraction of the total', async function () {
