@@ -1292,6 +1292,73 @@ describe('Monero wallet servers', function () {
     })
   })
 
+  describe('form of the server address', function () {
+    const LINE = 'init: server address is not in an expected form for Nym'
+    const countLines = ({ lines }: Harness): number =>
+      lines.filter(line => line.endsWith(LINE)).length
+
+    const cases: Array<[string, WalletOptions, number]> = [
+      ['a light wallet server', light(SERVER_A), 0],
+      ['a port and a path', light('http://light.example.com:8080/a@b'), 0],
+      ['capital letters', light(' HTTPS://light.example.com'), 0],
+      ['an IPv6 host', light('http://[2001:db8::1]:8080'), 0],
+      ['no scheme', light('light.example.com:8080'), 1],
+      ['an unknown scheme', light('ftp://light.example.com'), 1],
+      ['a name', light('https://name@light.example.com'), 1],
+      ['a name and a word', light('https://name:word@light.example.com'), 1],
+      ['text after the port', light('https://light.example.com:8080?a'), 1],
+      ['no host', light('https://'), 1],
+      ['no scheme, without Nym', light('light.example.com:8080', 'none'), 0],
+      ['a full node', full(NODE_A), 0],
+      ['a full node without a scheme', full('node.example.com:18081'), 0],
+      ['a full node with an IPv6 host', full('[2001:db8::1]:18081'), 0],
+      ['a full node with an @ in its path', full('node.example.com/a@b'), 0],
+      ['a full node with a name', full('name@node.example.com:18081'), 1],
+      ['a full node with a word', full('http://a:b@node.example.com'), 1],
+      ['the highest port', light('https://light.example.com:65535'), 0],
+      ['a port too high', light('https://light.example.com:65536'), 1],
+      ['a full node, highest port', full('http://node.example.com:65535'), 0],
+      ['a full node, port too high', full('http://node.example.com:65536'), 1],
+      ...['#', '?', '\\', ' ', '\t'].flatMap(
+        (text): Array<[string, WalletOptions, number]> => {
+          const name = JSON.stringify(text)
+          return [
+            [
+              `${name} in the host`,
+              light(`https://light.example.com${text}:8080`),
+              1
+            ],
+            [
+              `${name} in the host of a full node`,
+              full(`http://node.example.com${text}:18081`),
+              1
+            ]
+          ]
+        }
+      )
+    ]
+    for (const [title, wallet, count] of cases) {
+      it(`${
+        count === 0 ? 'is expected' : 'is logged'
+      }: ${title}`, async function () {
+        const harness = await makeHarness()
+        await harness.startWallet(wallet)
+        assert.equal(countLines(harness), count)
+        // The wallet opens in each case:
+        assert.equal(harness.library.callsOf('openWallet').length, 1)
+      })
+    }
+
+    it('is logged once per start', async function () {
+      const harness = await makeHarness()
+      const { library } = harness
+      await harness.startWallet(light('light.example.com'))
+      library.requestOverNym('request-1', `${SERVER_A}/get_address_txs`)
+      await clock.passTime(120 * 1000)
+      assert.equal(countLines(harness), 1)
+    })
+  })
+
   describe('settings that change during the start', function () {
     const makeSettings = (
       light: string,

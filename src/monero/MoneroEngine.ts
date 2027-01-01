@@ -130,6 +130,34 @@ class EngineStoppedError extends Error {
   }
 }
 
+/**
+ * The forms of a server address that react-native-monero uses for requests over
+ * Nym, with the port as the first group. They have to match `bind_server`
+ * (scripts/libraries/lwsfPatches.ts) and `isUsableNodeAddress`
+ * (src/monero-wrapper/node-address.hpp) there.
+ *
+ * Both forms have a plain host. A light wallet server also needs its scheme, and
+ * nothing but a port between the host and the path.
+ */
+const NYM_ADDRESS_FORMS: { [backend in WalletBackend]: RegExp } = {
+  lws: /^\s*https?\s*:\/\/(?:\[[^\]/@#?\\\s]+\]|[^[/:@#?\\\s]+)(?::(\d+))?(?:\/|$)/i,
+  // The lookahead keeps the scheme from matching as the host:
+  monerod:
+    /^(?:[^:]*:\/\/|(?![^:]*:\/\/))(?:\[[^\]/@#?\\\s]+\]|[^[/:@#?\\\s]+)(?::(\d*)[^/@]*)?(?:\/|$)/
+}
+
+/**
+ * Says if the library uses this address for requests over Nym. Its URL parser
+ * also refuses a port above 65535.
+ */
+function hasNymAddressForm(
+  backend: WalletBackend,
+  daemonAddress: string
+): boolean {
+  const match = NYM_ADDRESS_FORMS[backend].exec(daemonAddress)
+  return match != null && Number(match[1] ?? 0) <= 65535
+}
+
 export class MoneroEngine extends CurrencyEngine<
   MoneroTools,
   SafeMoneroWalletInfo,
@@ -252,6 +280,10 @@ export class MoneroEngine extends CurrencyEngine<
         )
 
         const useNym = this.currentSettings.networkPrivacy === 'nym'
+        if (useNym && !hasNymAddressForm(backend, daemonAddress)) {
+          this.logInit('server address is not in an expected form for Nym')
+        }
+
         try {
           // Before the first request, since a wallet can have to wait here.
           // The flag stays set if the claim throws, for the poll delay and the
