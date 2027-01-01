@@ -37,8 +37,9 @@ import { getFixtureAddress } from '../plugin/fixtures'
 // one, with only the fields that the plugin or its library reads.
 //
 // Filecoin's `makeSpend` and `broadcastTx`, and Hedera's `broadcastTx`, use
-// clients of their own. No test needs a reply from those, so `refuseClients`
-// refuses all of their requests.
+// clients of their own. `refuseClients` refuses all of their requests, and
+// `answerFilecoinRpc` answers those of Filecoin's `makeSpend`. Its
+// `getMaxSpendable` sends the same requests as `makeSpend`.
 
 /** A transfer to or from the wallet, in the units of its asset. */
 export interface FakeFetchTransfer {
@@ -58,11 +59,22 @@ export interface FakeFetchTransfer {
   validStartNanos?: number
 }
 
+interface FakeFilecoinGas {
+  feeCap: string
+  limit: number
+  premium: string
+}
+
 /** The state of a chain, as every server of one engine answers it. */
 export interface FetchCaseServer {
   balance: string
   blockHeight: number
   fetch: EdgeFetchFunction
+  /**
+   * Filecoin only: the gas values that `answerFilecoinRpc` gives for a message.
+   * `limit` is for an empty one. `usualFilecoinGas` if missing.
+   */
+  filecoinGas?: FakeFilecoinGas
   /** The next history requests of Hedera or TON, this many, fail. */
   historyFailures: number
   /**
@@ -199,7 +211,8 @@ function replayCardano(transfers: FakeFetchTransfer[]): {
 
 const filecoin: FakeChain = {
   walletAddress: getFixtureAddress('filecoin'),
-  otherAddress: 'f1fakeotherwallet',
+  // The address of 20 bytes of 7, made for these tests:
+  otherAddress: 'f1a4dqobyha4dqobyha4dqobyha4dqobyhl65pnyi',
 
   answer(server, url, body) {
     const { balance, blockHeight, transfers } = server
@@ -1057,10 +1070,10 @@ export function refuseClients(
   }
 
   if (engine instanceof FilecoinEngine) {
-    // Every method of the client sends with this `axios` instance:
-    const { defaults } = Reflect.get(engine.filRpc, 'fetcher')
-    defaults.adapter = async ({ data }: { data: string }) =>
-      await refuse(`filRpc ${data}`)
+    setFilecoinAdapter(
+      engine,
+      async ({ data }) => await refuse(`filRpc ${data}`)
+    )
   }
 
   // Every request of Hedera's SDK is an `Executable`:
@@ -1071,6 +1084,74 @@ export function refuseClients(
   return () => {
     Executable.prototype.execute = execute
   }
+}
+
+const usualFilecoinGas: FakeFilecoinGas = {
+  feeCap: '200000',
+  limit: 1000000,
+  premium: '100000'
+}
+
+/**
+ * Answers what Filecoin's `makeSpend` and `getMaxSpendable` ask the engine's own
+ * client for: the wallet's nonce and the gas of a message. Any other request is
+ * refused.
+ */
+export function answerFilecoinRpc(
+  engine: FilecoinEngine,
+  server: FetchCaseServer
+): void {
+  const { walletAddress } = filecoin
+
+  function answer(method: string, params: any[]): unknown {
+    switch (method) {
+      case 'Filecoin.MpoolGetNonce':
+        return params[0] === walletAddress ? 7 : undefined
+      case 'Filecoin.GasEstimateMessageGas': {
+        const [message] = params
+        const { From, To, Value }: { [field: string]: string } = message
+        if (From !== walletAddress) return
+        // A longer message takes more gas, as on the network:
+        const length = To.length + Value.length
+        const { feeCap, limit, premium } =
+          server.filecoinGas ?? usualFilecoinGas
+        return {
+          ...message,
+          GasFeeCap: feeCap,
+          GasLimit: limit + 1000 * length,
+          GasPremium: premium
+        }
+      }
+    }
+  }
+
+  setFilecoinAdapter(engine, async config => {
+    const result = await answerRequest(
+      server.requests,
+      `filRpc ${config.data}`,
+      () => {
+        const { method, params } = JSON.parse(config.data)
+        return answer(method, params)
+      }
+    )
+    return {
+      config,
+      data: { id: 1, jsonrpc: '2.0', result },
+      headers: {},
+      status: 200,
+      statusText: 'OK'
+    }
+  })
+}
+
+/** Replaces what sends the requests of the engine's own Filecoin client. */
+function setFilecoinAdapter(
+  engine: FilecoinEngine,
+  adapter: (config: { data: string }) => Promise<unknown>
+): void {
+  // Every method of the client sends with this `axios` instance:
+  const { defaults } = Reflect.get(engine.filRpc, 'fetcher')
+  defaults.adapter = adapter
 }
 
 function readBody(body: unknown): string {

@@ -32,8 +32,27 @@ import { FakeFetchTransfer } from './fetchCaseServers'
 // runs in these tests. Its replacement here keeps the same record of the client
 // and its subscribers, and has to change when the plugin's does.
 
+/** What a send on Algorand depends on. */
+export interface FakeAlgorandState {
+  /** The wallet's assets. None if missing. */
+  assets?: FakeAlgorandAsset[]
+  /** The network's fee for each byte. Zero, its usual fee, if missing. */
+  feePerByte?: number
+  /** What the wallet has to keep. 100000 if missing. */
+  minBalance?: number
+  /** The other wallet. The server does not know it if missing. */
+  recipient?: { amount: number; assets: FakeAlgorandAsset[] }
+}
+
+interface FakeAlgorandAsset {
+  amount: number
+  'asset-id': number
+}
+
 /** The state of a chain, as every server of one engine answers it. */
 export interface ClientCaseServer {
+  /** Algorand only. */
+  algorand?: FakeAlgorandState
   balance: string
   blockHeight: number
   /** Answers what the engine does request through `io.fetch`. */
@@ -62,7 +81,8 @@ interface FakeChain {
 
 const algorand: FakeChain = {
   walletAddress: getFixtureAddress('algorand'),
-  otherAddress: 'FAKEOTHERWALLET',
+  // The address of 32 bytes of 7, made for these tests:
+  otherAddress: 'A4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DVZ36IB4',
 
   connect(server) {
     // Every request of the library's clients goes through this one class, which
@@ -105,15 +125,23 @@ function answerAlgorand(
   path: string,
   query: AlgorandQuery = {}
 ): unknown {
-  const { balance, blockHeight, transfers } = server
+  const { algorand: state = {}, balance, blockHeight, transfers } = server
+  const { assets = [], feePerByte = 0, minBalance = 100000, recipient } = state
   const { otherAddress, walletAddress } = algorand
 
   switch (path) {
+    case `/v2/accounts/${otherAddress}`:
+      if (recipient == null) return
+      return {
+        ...recipient,
+        'min-balance': 100000 * (1 + recipient.assets.length),
+        round: blockHeight
+      }
     case `/v2/accounts/${walletAddress}`:
       return {
         amount: Number(balance),
-        assets: [],
-        'min-balance': 100000,
+        assets,
+        'min-balance': minBalance,
         round: blockHeight
       }
     case `/v2/accounts/${walletAddress}/transactions`:
@@ -139,12 +167,11 @@ function answerAlgorand(
       }
     case '/v2/transactions/params':
       return {
-        fee: 0,
-        firstRound: blockHeight,
-        flatFee: false,
-        genesisHash: 'wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=',
-        genesisID: 'mainnet-v1.0',
-        lastRound: blockHeight + 1000
+        fee: feePerByte,
+        'genesis-hash': 'wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=',
+        'genesis-id': 'mainnet-v1.0',
+        'last-round': blockHeight,
+        'min-fee': 1000
       }
   }
 }
@@ -732,7 +759,10 @@ export function getClientCaseAddresses(
 
 export function makeClientCaseServer(
   pluginId: ClientCasePluginId,
-  state: Pick<ClientCaseServer, 'balance' | 'blockHeight' | 'transfers'>
+  state: Pick<
+    ClientCaseServer,
+    'algorand' | 'balance' | 'blockHeight' | 'transfers'
+  >
 ): ClientCaseServer {
   const server: ClientCaseServer = {
     ...state,

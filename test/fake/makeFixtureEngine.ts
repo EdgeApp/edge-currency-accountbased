@@ -58,13 +58,16 @@ export async function makeFixtureEngine(
      * Replies to the plugin's requests through `io`, which otherwise all fail.
      * Some requests bypass `io` and still go online:
      *
-     * - Filecoin's `makeSpend` and `broadcastTx`, and Hedera's `broadcastTx`.
-     *   `refuseClients` in `fetchCaseServers.ts` refuses their requests.
+     * - Filecoin's `makeSpend`, `getMaxSpendable` and `broadcastTx`, and
+     *   Hedera's `broadcastTx`. `refuseClients` in `fetchCaseServers.ts` refuses
+     *   their requests, and `answerFilecoinRpc` there answers those of Filecoin's
+     *   `makeSpend` and `getMaxSpendable`.
+     * - Algorand's queries, `signTx` and `broadcastTx`. `connectClient` in
+     *   `clientCaseServers.ts` replaces their client.
      * - Once started, EVM engines, through `ethers`. `interceptEthers` in
      *   `fakeEvmServer.ts` replaces that.
-     * - Once started, the engines of Algorand, FIO, Liberland, Polkadot and the
-     *   XRP Ledger. `connectClient` in `clientCaseServers.ts` replaces their
-     *   clients.
+     * - Once started, the engines of FIO, Liberland, Polkadot and the XRP Ledger.
+     *   `connectClient` replaces their clients too.
      * - Once started, Cosmos engines, unless the test replaces
      *   `CosmosTools.connectClient`, as `cosmosCases.test.ts` does.
      */
