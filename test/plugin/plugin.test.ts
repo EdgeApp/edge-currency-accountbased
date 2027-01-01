@@ -1,7 +1,6 @@
 import { mul, sub } from 'biggystring'
 import { assert } from 'chai'
 import {
-  asMaybeInsufficientFundsError,
   EdgeCorePluginOptions,
   EdgeCurrencyEngine,
   EdgeCurrencyPlugin,
@@ -21,6 +20,7 @@ import edgeCorePlugins from '../../src/index'
 import { PiratechainEngine } from '../../src/piratechain/PiratechainEngine'
 import { ZanoEngine } from '../../src/zano/ZanoEngine'
 import { ZcashEngine } from '../../src/zcash/ZcashEngine'
+import { expectInsufficientFunds } from '../expectInsufficientFunds'
 import { expectRejection } from '../expectRejection'
 import { fakeLog } from '../fake/fakeLog'
 import { FixtureEngine, makeFixtureEngine } from '../fake/makeFixtureEngine'
@@ -631,20 +631,6 @@ async function getReceiveAddresses(
   )
 }
 
-/** Asserts that the wallet lacks the funds, in its own coin, for a spend. */
-async function expectInsufficientFunds(
-  engine: EdgeCurrencyEngine,
-  spendInfo: EdgeSpendInfo
-): Promise<void> {
-  const error: unknown = await engine.makeSpend(spendInfo).then(
-    () => assert.fail('Expecting makeSpend to reject'),
-    error => error
-  )
-  const fundsError = asMaybeInsufficientFundsError(error)
-  if (fundsError == null) throw error
-  assert.isNull(fundsError.tokenId)
-}
-
 /**
  * Asserts that a balance covers a spend. `fundedSpend` says how much of that an
  * offline engine can show.
@@ -732,12 +718,15 @@ describe('Insufficient funds', function () {
         spendTargets: [{ nativeAmount: mul(oneCoin, '10'), publicAddress }]
       })
       const tenCoins = makeTenCoinSpend(recipientAddress)
-      await expectInsufficientFunds(engine, tenCoins)
+      await expectInsufficientFunds(engine.makeSpend(tenCoins), null)
 
       if (sendsToOwnAddress) {
         // The app spends to what `parseUri` returns, not to the typed text:
         const { publicAddress } = await tools.parseUri(address)
-        await expectInsufficientFunds(engine, makeTenCoinSpend(publicAddress))
+        await expectInsufficientFunds(
+          engine.makeSpend(makeTenCoinSpend(publicAddress)),
+          null
+        )
       }
 
       if (pluginId === 'ethereum') {
@@ -750,7 +739,10 @@ describe('Insufficient funds', function () {
         const networkFee = mul('21000', '10000000000')
 
         // The balance covers this amount, but not the gas fee on top:
-        await expectInsufficientFunds(engine, makeCustomFeeSpend(oneCoin))
+        await expectInsufficientFunds(
+          engine.makeSpend(makeCustomFeeSpend(oneCoin)),
+          null
+        )
         // It covers this amount and the fee exactly:
         await engine.makeSpend(makeCustomFeeSpend(sub(oneCoin, networkFee)))
       }

@@ -83,7 +83,7 @@ const SUI_PUBLIC_KEY = 'aDs/GnjvqfAk/1dCFVb8ic5j1yyAh7zxG/3oqXcCKrw='
 const TON_PUBLIC_KEY =
   '66992384a1963131434bd7ba1e1c58e1af4a42d781a284510aa9b4f56a1c89f3'
 
-function toHex(bytes: Uint8Array): string {
+export function toHex(bytes: Uint8Array): string {
   return base16.stringify(bytes).toLowerCase()
 }
 
@@ -244,7 +244,7 @@ const tezosSend: SendCase = {
   spendInfo: makeSpendInfo('tezos')
 }
 
-const tonSend: SendCase = {
+export const tonSend: SendCase = {
   decode({ signedTx }) {
     // The body of a v5r1 wallet's message, which ends with the signature:
     const slice = Cell.fromBoc(
