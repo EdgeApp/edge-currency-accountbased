@@ -63,7 +63,7 @@ import {
 // Poll intervals (ms) returned by syncNetwork:
 const SYNC_POLL_MS = 1000 // actively syncing / backfilling
 const SYNCED_POLL_MS = 20000 // caught up to chain tip
-const ERROR_POLL_MS = 5000 // back off after a sync error
+const ERROR_POLL_MS = 5000 // after a sync error, or with a wallet waiting
 
 // Everything the engine reports about starting up and syncing goes through
 // log.warn, never plain log(): the core filters by EdgeLogSettings and a
@@ -82,9 +82,11 @@ const SYNC_LOG_THROTTLE_MS = 30 * 1000
 const SYNCED_LOG_THROTTLE_MS = 5 * 60 * 1000
 
 // An init step that throws leaves the lifecycle manager 'stopped', so the next
-// syncNetwork poll retries the whole sequence a second later. Trace the steps
-// on the first attempt and then only once per this interval, so a wallet that
-// cannot open keeps reporting why without burying it under its own retries:
+// syncNetwork poll retries the whole sequence a second later, or after
+// ERROR_POLL_MS while it waits for another wallet to close or another wallet
+// waits for it. Trace the steps on the first attempt and then only once per this
+// interval, so a wallet that cannot open keeps reporting why without burying it
+// under its own retries:
 const INIT_LOG_REPEAT_MS = 60 * 1000
 
 // How long a formerly-pending tx must stay missing (from both the pending set
@@ -149,6 +151,9 @@ export class MoneroEngine extends CurrencyEngine<
   private txSecretsMirrored = false
   private unsubscribeWalletEvent?: () => void
   private unsubscribeNymFetch?: () => Promise<void>
+  private releaseServer?: () => boolean
+  private waitingForServer = false
+  private otherWalletWaits = false
   private stopCount = 0
   private requestStopCount = 0
   private abortKeysWait?: () => void
@@ -211,6 +216,7 @@ export class MoneroEngine extends CurrencyEngine<
         }
         checkNotStopped()
 
+        this.otherWalletWaits = false
         const attemptMs = Date.now()
         this.initAttempt += 1
         this.initTraceOn =
@@ -245,7 +251,19 @@ export class MoneroEngine extends CurrencyEngine<
             `keyBirthdayHeight=${String(keys.birthdayHeight)}`
         )
 
+        const useNym = this.currentSettings.networkPrivacy === 'nym'
         try {
+          // Before the first request, since a wallet can have to wait here.
+          // The flag stays set if the claim throws, for the poll delay and the
+          // log limit:
+          this.waitingForServer = true
+          this.releaseServer = this.tools.claimServer({
+            backend,
+            daemonAddress,
+            useNym
+          })
+          this.waitingForServer = false
+
           // LWS-specific setup: API key and login
           let loginResult: LoginResponse | undefined
           if (backend === 'lws') {
@@ -286,7 +304,6 @@ export class MoneroEngine extends CurrencyEngine<
 
           // Hook up the Nym mixnet proxy (before openWallet so the
           // very first LWSF request is already routed through it).
-          const useNym = this.currentSettings.networkPrivacy === 'nym'
           this.logInit(`nym proxy ${useNym ? 'enabled' : 'disabled'}`)
           this.unsubscribeNymFetch = await this.tools.setupNymFetch(
             useNym,
@@ -358,6 +375,8 @@ export class MoneroEngine extends CurrencyEngine<
             }
             this.unsubscribeNymFetch = undefined
           }
+          this.otherWalletWaits = this.releaseServer?.() ?? false
+          this.releaseServer = undefined
           throw error
         }
       },
@@ -382,6 +401,9 @@ export class MoneroEngine extends CurrencyEngine<
         } catch (error: unknown) {
           this.warn(`init: FAILURE closing wallet: ${String(error)}`)
         }
+        // A wallet that is still closing counts as open, so this comes last:
+        this.releaseServer?.()
+        this.releaseServer = undefined
       },
 
       onError: error => {
@@ -389,6 +411,9 @@ export class MoneroEngine extends CurrencyEngine<
           this.warn('init: start ended, the engine stopped')
           return
         }
+        // A waiting wallet tries again until the other one closes, so its
+        // error has the same limit as the trace:
+        if (this.waitingForServer && !this.initTraceOn) return
         this.warn(`init: FAILURE lifecycle error: ${String(error)}`)
       }
     })
@@ -594,7 +619,13 @@ export class MoneroEngine extends CurrencyEngine<
       // Either the open is still in flight or it failed and the lifecycle
       // manager reset to 'stopped', in which case the next poll retries it:
       this.logSyncPhase('waiting for the native wallet to open', '')
-      return SYNC_POLL_MS
+      // While wallets wait for each other, the one whose start just failed lets
+      // the other one try first. That holds for one failing wallet. With more,
+      // the waiting wallet can find the claim of another one each time, and
+      // wait longer:
+      return this.waitingForServer || this.otherWalletWaits
+        ? ERROR_POLL_MS
+        : SYNC_POLL_MS
     }
 
     try {

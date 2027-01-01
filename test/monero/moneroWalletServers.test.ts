@@ -210,8 +210,13 @@ interface Harness {
 /** Stops each wallet of a test, also when the test fails. */
 const cleanups: Array<() => Promise<void>> = []
 
-/** One `MoneroTools` for several wallets, over a fake native library. */
-async function makeHarness(methodNames: string[] = []): Promise<Harness> {
+/**
+ * One `MoneroTools` for several wallets, over a fake native library. By
+ * default this library keeps a server for each wallet.
+ */
+async function makeHarness(
+  methodNames: string[] = ['hasWalletServers']
+): Promise<Harness> {
   const { log, warnings: lines } = makeRecordingLog()
   const library = makeFakeLibrary(methodNames)
   const requests: Harness['requests'] = []
@@ -332,12 +337,22 @@ async function makeHarness(methodNames: string[] = []): Promise<Harness> {
 const NYM = { networkPrivacy: 'nym' }
 const SERVER_A = 'https://light-a.example.com'
 const SERVER_B = 'https://light-b.example.com'
+const NODE_A = 'https://node-a.example.com'
+const NODE_B = 'https://node-b.example.com'
 const POLL_MS = 1000
 
 const light = (server: string, networkPrivacy = 'nym'): WalletOptions => ({
   userSettings: {
     enableCustomServers: true,
     moneroLightwalletServer: server,
+    networkPrivacy
+  }
+})
+const full = (server: string, networkPrivacy = 'nym'): WalletOptions => ({
+  backend: 'monerod',
+  userSettings: {
+    enableCustomMonerod: true,
+    monerodServer: server,
     networkPrivacy
   }
 })
@@ -631,7 +646,7 @@ describe('Monero wallet servers', function () {
 
       /** Stops the engine again, which frees all that the call took. */
       const assertFreed = async (
-        { library }: Harness,
+        { library, tools }: Harness,
         engine: EdgeCurrencyEngine
       ): Promise<void> => {
         assert.equal(library.callsOf('openWallet').length, 1)
@@ -643,6 +658,11 @@ describe('Monero wallet servers', function () {
         assert.equal(library.callsOf('closeWallet').length, 1)
         assert.equal(library.countListeners(), 0)
         assert.deepEqual(library.callsOf('setNymEnabled').pop(), ['false', ''])
+        tools.claimServer({
+          backend: 'lws',
+          daemonAddress: SERVER_B,
+          useNym: true
+        })()
       }
 
       it(`opens the wallet for a whole send, ${title}`, async function () {
@@ -685,6 +705,355 @@ describe('Monero wallet servers', function () {
         assert.equal(await max, '990')
         assert.equal(library.callsOf('openWallet').length, 2)
         assert.equal(library.callsOf('closeWallet').length, 1)
+      })
+    }
+  })
+
+  describe('one server at a time with Nym', function () {
+    const WAITING =
+      'Error: Waiting for another Monero wallet to close: this version of the Monero library uses one server at a time with Nym'
+
+    /** Lists the log lines of a waiting wallet, without what precedes them. */
+    const listWaits = ({ lines }: Harness): string[] =>
+      lines
+        .filter(line => line.includes(WAITING))
+        .map(line => line.slice(line.indexOf('init: ')))
+
+    it('waits before the first request of a wallet', async function () {
+      const harness = await makeHarness([])
+      const { library, requests, startWallet } = harness
+      await startWallet(light(SERVER_A))
+      const callCount = library.calls.length
+
+      // With this server, a start begins with a login:
+      await startWallet({ userSettings: NYM })
+      assert.equal(library.calls.length, callCount)
+      assert.deepEqual(requests, [])
+      assert.deepEqual(listWaits(harness), [
+        `init: FAILURE opening wallet (attempt 1): ${WAITING}`,
+        `init: FAILURE lifecycle error: ${WAITING}`
+      ])
+
+      // The open wallet still gets its answers:
+      const url = `${SERVER_A}/get_address_txs`
+      library.requestOverNym('request-1', url)
+      await settle()
+      assert.deepEqual(requests, [{ url, useNym: true }])
+      assert.deepEqual(library.callsOf('resolveFetch'), [
+        ['request-1', '200', '']
+      ])
+    })
+
+    it('limits the attempts and log lines of a waiting wallet', async function () {
+      const harness = await makeHarness([])
+      const { requests, startWallet } = harness
+      await startWallet(light(SERVER_A))
+      await startWallet({ userSettings: NYM })
+
+      await clock.passTime(120 * 1000)
+      const expected: string[] = []
+      for (const attempt of [1, 13, 25]) {
+        expected.push(
+          `init: FAILURE opening wallet (attempt ${attempt}): ${WAITING}`,
+          `init: FAILURE lifecycle error: ${WAITING}`
+        )
+      }
+      assert.deepEqual(listWaits(harness), expected)
+      assert.deepEqual(requests, [])
+      assert.deepEqual(listOpened(harness), [SERVER_A])
+    })
+
+    it('opens the waiting wallet once the other one has closed', async function () {
+      const harness = await makeHarness([])
+      const { library, requests, startWallet } = harness
+      const first = await startWallet(light(SERVER_A, 'none'))
+      await startWallet({ userSettings: NYM })
+
+      const release = library.hold()
+      await first.stop()
+      await clock.passTime(2 * RETRY_MS)
+      assert.equal(library.callsOf('closeWallet').length, 1)
+      assert.deepEqual(listOpened(harness), [SERVER_A])
+      assert.deepEqual(requests, [])
+
+      release()
+      await clock.passTime(RETRY_MS)
+      assert.deepEqual(listOpened(harness), [SERVER_A, EDGE_MONERO_LWS_SERVER])
+      assert.deepEqual(requests, [
+        { url: `${EDGE_MONERO_LWS_SERVER}/login`, useNym: true }
+      ])
+    })
+
+    it('opens the waiting wallet after a failed close', async function () {
+      const harness = await makeHarness([])
+      const { library, startWallet } = harness
+      const first = await startWallet(light(SERVER_A))
+      await startWallet(light(SERVER_B))
+      library.getError = ({ name }) =>
+        name === 'closeWallet' ? new Error('No close') : undefined
+
+      await first.stop()
+      await clock.passTime(RETRY_MS)
+      assert.deepEqual(listOpened(harness), [SERVER_A, SERVER_B])
+    })
+
+    const failures = [
+      { title: 'setting', failing: 'setLwsApiKey' },
+      { title: 'start of Nym', failing: 'setNymEnabled' },
+      { title: 'open', failing: 'openWallet' }
+    ]
+    for (const { title, failing } of failures) {
+      it(`accepts a different server after a failed ${title}`, async function () {
+        const harness = await makeHarness([])
+        const { library, lines, startWallet } = harness
+        library.getError = ({ name }) =>
+          name === failing ? new Error('No start') : undefined
+        await startWallet(light(SERVER_A))
+
+        // This failure has no limit, and its next attempt is a second later:
+        await clock.passTime(3 * POLL_MS)
+        assert.equal(library.callsOf(failing).length >= 4, true)
+        assert.equal(
+          lines.filter(line => line.includes('lifecycle error: ')).length,
+          4
+        )
+
+        library.getError = () => undefined
+        library.calls.length = 0
+        await startWallet(light(SERVER_B))
+        assert.deepEqual(listOpened(harness), [SERVER_B])
+        assert.deepEqual(listWaits(harness), [])
+      })
+    }
+
+    it('accepts a different server after a stop during the start', async function () {
+      const harness = await makeHarness([])
+      const { library, startWallet } = harness
+      const release = library.hold()
+      const first = await startWallet(light(SERVER_A))
+      await first.stop()
+      release()
+      await settle()
+      assert.deepEqual(listOpened(harness), [])
+
+      await startWallet(light(SERVER_B))
+      assert.deepEqual(listOpened(harness), [SERVER_B])
+      assert.deepEqual(listWaits(harness), [])
+    })
+
+    it('restarts a wallet with a changed server', async function () {
+      const harness = await makeHarness([])
+      const { library, startWallet } = harness
+      const { engine } = await startWallet(light(SERVER_A))
+
+      // The next poll comes while the wallet still closes:
+      const release = library.hold()
+      await engine.changeUserSettings(light(SERVER_B).userSettings ?? {})
+      await clock.passTime(POLL_MS)
+      assert.deepEqual(listOpened(harness), [SERVER_A])
+
+      release()
+      await clock.passTime(POLL_MS)
+      assert.deepEqual(listOpened(harness), [SERVER_A, SERVER_B])
+      assert.deepEqual(listWaits(harness), [])
+    })
+
+    it('claims again when Nym is switched on during the start', async function () {
+      const harness = await makeHarness([])
+      const { library, startWallet } = harness
+      await startWallet(full(NODE_A, 'none'))
+      const release = library.hold()
+      const { engine } = await startWallet(light(SERVER_A, 'none'))
+      await engine.changeUserSettings(light(SERVER_A).userSettings ?? {})
+      release()
+      await clock.passTime(2 * POLL_MS)
+
+      // The wallet opens once, with Nym:
+      assert.deepEqual(listOpened(harness), [NODE_A, SERVER_A])
+      assert.deepEqual(library.callsOf('setNymEnabled').pop(), [
+        'true',
+        SERVER_A
+      ])
+      await startWallet(light(SERVER_B, 'none'))
+      assert.deepEqual(listOpened(harness), [NODE_A, SERVER_A])
+      assert.equal(listWaits(harness).length, 2)
+    })
+
+    it('claims again when Nym is switched off during the start', async function () {
+      const harness = await makeHarness([])
+      const { library, startWallet } = harness
+      const release = library.hold()
+      const { engine } = await startWallet(light(SERVER_A))
+      await engine.changeUserSettings(
+        light(SERVER_A, 'none').userSettings ?? {}
+      )
+      release()
+      await clock.passTime(2 * POLL_MS)
+
+      // The wallet opens once, without Nym:
+      assert.deepEqual(listOpened(harness), [SERVER_A])
+      assert.deepEqual(library.callsOf('setNymEnabled').pop(), ['false', ''])
+      await startWallet(light(SERVER_B, 'none'))
+      assert.deepEqual(listOpened(harness), [SERVER_A, SERVER_B])
+    })
+
+    it('polls and logs as usual after a wait', async function () {
+      const harness = await makeHarness([])
+      const { library, lines, startWallet } = harness
+      const first = await startWallet(light(SERVER_A))
+      await startWallet(light(SERVER_B))
+      await first.stop()
+      library.getError = ({ name }) =>
+        name === 'openWallet' ? new Error('No open') : undefined
+      await clock.passTime(RETRY_MS)
+
+      lines.length = 0
+      await clock.passTime(3 * POLL_MS)
+      assert.equal(
+        lines.filter(line => line.includes('lifecycle error: Error: No open'))
+          .length,
+        3
+      )
+    })
+
+    for (const loginMs of [2300, 10300, 30300, 60700]) {
+      it(`goes before a wallet whose login fails after ${loginMs} ms`, async function () {
+        const harness = await makeHarness([])
+        const { startWallet } = harness
+        harness.beforeAnswer = async () => {
+          await new Promise(resolve => setTimeout(resolve, loginMs))
+          throw new Error('No login')
+        }
+        await startWallet({ userSettings: NYM })
+        await startWallet(full(NODE_A))
+
+        await clock.passTime(loginMs)
+        assert.deepEqual(listOpened(harness), [])
+        await clock.passTime(RETRY_MS)
+        assert.deepEqual(listOpened(harness), [NODE_A])
+      })
+    }
+
+    it('goes before two wallets that start together and fail', async function () {
+      const loginMs = 10300
+      const harness = await makeHarness([])
+      const { startWallet } = harness
+      harness.beforeAnswer = async () => {
+        await new Promise(resolve => setTimeout(resolve, loginMs))
+        throw new Error('No login')
+      }
+      await startWallet({ userSettings: NYM })
+      await startWallet({ userSettings: NYM })
+      await startWallet(full(NODE_A))
+
+      await clock.passTime(loginMs + RETRY_MS)
+      assert.deepEqual(listOpened(harness), [NODE_A])
+    })
+
+    it('ends a claim only once', async function () {
+      const { tools } = await makeHarness([])
+      const claim = {
+        backend: 'lws' as const,
+        daemonAddress: SERVER_A,
+        useNym: true
+      }
+      const other = { ...claim, daemonAddress: SERVER_B }
+
+      const releaseFirst = tools.claimServer(claim)
+      const releaseSecond = tools.claimServer(claim)
+      assert.isFalse(releaseFirst())
+      assert.isFalse(releaseFirst())
+      assert.throws(
+        () => tools.claimServer(other),
+        WAITING.replace('Error: ', '')
+      )
+      assert.isTrue(releaseSecond())
+      assert.isFalse(tools.claimServer(other)())
+    })
+
+    const pairs: Array<{
+      title: string
+      wallets: [WalletOptions, WalletOptions]
+      fits: boolean
+    }> = [
+      {
+        title: 'two light wallets with Nym and different servers',
+        wallets: [light(SERVER_A), light(SERVER_B)],
+        fits: false
+      },
+      {
+        title: 'a light wallet without Nym after one with Nym',
+        wallets: [light(SERVER_A), light(SERVER_B, 'none')],
+        fits: false
+      },
+      {
+        title: 'a light wallet with Nym after one without Nym',
+        wallets: [light(SERVER_A, 'none'), light(SERVER_B)],
+        fits: false
+      },
+      {
+        title: 'a full node wallet with Nym after a light wallet',
+        wallets: [light(SERVER_A), full(NODE_A)],
+        fits: false
+      },
+      {
+        title: 'a light wallet after a full node wallet with Nym',
+        wallets: [full(NODE_A), light(SERVER_A, 'none')],
+        fits: false
+      },
+      {
+        title: 'the same server, then with a final slash',
+        wallets: [light(SERVER_A), light(`${SERVER_A}/`)],
+        fits: true
+      },
+      {
+        title: 'the same server with a final slash, then without',
+        wallets: [light(`${SERVER_A}/`), light(SERVER_A)],
+        fits: true
+      },
+      {
+        title: 'two full node wallets with Nym',
+        wallets: [full(NODE_A), full(NODE_B)],
+        fits: true
+      },
+      {
+        title: 'a full node wallet without Nym after a wallet with Nym',
+        wallets: [light(SERVER_A), full(NODE_A, 'none')],
+        fits: true
+      },
+      {
+        title: 'a wallet with Nym after a full node wallet without Nym',
+        wallets: [full(NODE_A, 'none'), light(SERVER_A)],
+        fits: true
+      },
+      {
+        title: 'two light wallets without Nym',
+        wallets: [light(SERVER_A, 'none'), light(SERVER_B, 'none')],
+        fits: true
+      }
+    ]
+    for (const { title, wallets, fits } of pairs) {
+      const servers = wallets.map(({ backend, userSettings }) =>
+        backend === 'monerod'
+          ? userSettings?.monerodServer
+          : userSettings?.moneroLightwalletServer
+      )
+
+      it(`${fits ? 'opens' : 'does not yet open'} ${title}`, async function () {
+        const harness = await makeHarness([])
+        for (const wallet of wallets) await harness.startWallet(wallet)
+        assert.deepEqual(
+          listOpened(harness),
+          fits ? servers : servers.slice(0, 1)
+        )
+        assert.equal(listWaits(harness).length, fits ? 0 : 2)
+      })
+
+      it(`with hasWalletServers, opens ${title}`, async function () {
+        const harness = await makeHarness()
+        for (const wallet of wallets) await harness.startWallet(wallet)
+        assert.deepEqual(listOpened(harness), servers)
+        assert.deepEqual(listWaits(harness), [])
       })
     }
   })

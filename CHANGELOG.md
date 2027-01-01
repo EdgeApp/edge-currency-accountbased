@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- changed: (Monero) With a `react-native-monero` that lacks `hasWalletServers`, a light wallet and a wallet that uses Nym are open together only if they have the same server. Otherwise the later one waits for the other to close.
 - fixed: (Monero) Keep the Nym listener while a wallet uses it, so a wallet that starts while another one stops gets its answers
 - fixed: (Monero) End the start of a wallet when its engine stops, so the wallet opens with its current settings
 
