@@ -264,14 +264,10 @@ export class MoneroEngine extends CurrencyEngine<
           })
           this.waitingForServer = false
 
-          // LWS-specific setup: API key and login
+          // LWS-specific setup: login
           let loginResult: LoginResponse | undefined
           if (backend === 'lws') {
-            const isEdgeLws = daemonAddress === this.networkInfo.edgeLwsServer
-            await this.tools.cppBridge.setLwsApiKey(
-              isEdgeLws ? this.initOptions.edgeApiKey : ''
-            )
-            if (isEdgeLws) {
+            if (daemonAddress === this.networkInfo.edgeLwsServer) {
               this.logInit('logging in to Edge LWS')
               loginResult = await this.loginToLwsServer(
                 daemonAddress,
@@ -315,14 +311,13 @@ export class MoneroEngine extends CurrencyEngine<
             `opening native wallet ${base64UrlWalletId} at height ${birthdayHeight}`
           )
           const openStartMs = Date.now()
-          await this.tools.cppBridge.openWallet(
+          await this.openNativeWallet(
             base64UrlWalletId,
             backend,
-            keys.moneroKey,
-            base64url.stringify(base64.parse(keys.dataKey)),
-            this.networkInfo.networkType,
+            keys,
             birthdayHeight,
-            daemonAddress
+            daemonAddress,
+            checkNotStopped
           )
           this.logInit(`native wallet opened in ${Date.now() - openStartMs}ms`)
 
@@ -431,6 +426,48 @@ export class MoneroEngine extends CurrencyEngine<
   private async getNativeWallet(): Promise<string | undefined> {
     this.requestStopCount = this.stopCount
     return await this.nativeWalletId.get()
+  }
+
+  /**
+   * Opens the native wallet with its own settings. They are the ones that
+   * `onStart` read at the start, so they always belong together. A light wallet
+   * can wait for its turn, so `checkNotStopped` runs again after each wait.
+   */
+  private async openNativeWallet(
+    nativeWalletId: string,
+    backend: WalletBackend,
+    keys: MoneroPrivateKeys,
+    birthdayHeight: number,
+    daemonAddress: string,
+    checkNotStopped: () => void
+  ): Promise<void> {
+    const { edgeLwsServer, networkType } = this.networkInfo
+    const password = base64url.stringify(base64.parse(keys.dataKey))
+
+    const openWallet = async (): Promise<void> => {
+      await this.tools.cppBridge.openWallet(
+        nativeWalletId,
+        backend,
+        keys.moneroKey,
+        password,
+        networkType,
+        birthdayHeight,
+        daemonAddress
+      )
+    }
+
+    if (backend === 'lws') {
+      await this.tools.openLightWallet(async () => {
+        checkNotStopped()
+        await this.tools.cppBridge.setLwsApiKey(
+          daemonAddress === edgeLwsServer ? this.initOptions.edgeApiKey : ''
+        )
+        checkNotStopped()
+        await openWallet()
+      })
+    } else {
+      await openWallet()
+    }
   }
 
   /**

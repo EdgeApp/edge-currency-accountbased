@@ -92,6 +92,7 @@ export class MoneroTools implements EdgeCurrencyTools {
   currencyInfo: EdgeCurrencyInfo
   networkInfo: MoneroNetworkInfo
   private readonly serverClaims = new Set<ServerClaim>()
+  private lightWalletQueue: Promise<void> = Promise.resolve()
   private nymFetchUsers = 0
   private unsubscribeNymFetch?: () => void
 
@@ -144,6 +145,21 @@ export class MoneroTools implements EdgeCurrencyTools {
       this.serverClaims.delete(entry)
       return entry.hasWaiter === true
     }
+  }
+
+  /**
+   * Runs `open` when it is this light wallet's turn. The library holds one
+   * setting at a time, so each light wallet sends its own right before it
+   * opens, one wallet at a time, in the order of the calls.
+   *
+   * This is a queue and not `makeMutex`, which can run a call that arrives
+   * during a release beside the next one that waits.
+   */
+  async openLightWallet(open: () => Promise<void>): Promise<void> {
+    const opening = this.lightWalletQueue.then(open)
+    // The next wallet gets its turn after a failure too:
+    this.lightWalletQueue = opening.catch(() => {})
+    await opening
   }
 
   async setupNymFetch(

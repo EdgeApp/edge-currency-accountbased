@@ -10,7 +10,7 @@ import {
 } from 'edge-core-js'
 import { afterEach, beforeEach, describe, it } from 'mocha'
 import type { WalletEventData } from 'react-native-monero'
-import { base64 } from 'rfc4648'
+import { base64, base64url } from 'rfc4648'
 
 import { PluginEnvironment } from '../../src/common/innerPlugin'
 import { currencyInfo } from '../../src/monero/moneroInfo'
@@ -185,6 +185,7 @@ function makeFakeLibrary(methodNames: string[]): FakeLibrary {
 interface WalletOptions {
   backend?: 'lws' | 'monerod'
   birthdayHeight?: number
+  dataKey?: string
   userSettings?: JsonObject
 }
 
@@ -269,6 +270,7 @@ async function makeHarness(
     async startWallet({
       backend = 'lws',
       birthdayHeight = BIRTHDAY_HEIGHT,
+      dataKey,
       userSettings = {}
     } = {}) {
       const number = ++walletCount
@@ -299,7 +301,8 @@ async function makeHarness(
         }
       )
       const privateKeys = {
-        dataKey: base64.stringify(new Uint8Array(32).fill(100 + number)),
+        dataKey:
+          dataKey ?? base64.stringify(new Uint8Array(32).fill(100 + number)),
         moneroBirthdayHeight: birthdayHeight,
         moneroKey: `seed-${number}`,
         moneroSpendKeyPrivate: `spend-${number}`,
@@ -1054,6 +1057,348 @@ describe('Monero wallet servers', function () {
         for (const wallet of wallets) await harness.startWallet(wallet)
         assert.deepEqual(listOpened(harness), servers)
         assert.deepEqual(listWaits(harness), [])
+      })
+    }
+  })
+
+  describe('light wallet settings', function () {
+    /** Lists the settings, and the opened wallets by server, in call order. */
+    const listOpening = ({ library }: Harness): string[][] =>
+      library.calls
+        .filter(({ name }) => name === 'setLwsApiKey' || name === 'openWallet')
+        .map(({ name, args }) => [
+          name === 'openWallet' ? 'open' : 'setting',
+          args[args.length - 1]
+        ])
+
+    /** Makes only the setting fail. */
+    const failSetting = (library: FakeLibrary): void => {
+      library.getError = ({ name }) =>
+        name === 'setLwsApiKey' ? new Error('No setting') : undefined
+    }
+
+    it('go with the wallet when several start together', async function () {
+      const harness = await makeHarness()
+      const release = harness.library.hold()
+      await Promise.all([
+        harness.startWallet(light(SERVER_A)),
+        harness.startWallet(light(SERVER_B)),
+        harness.startWallet({ userSettings: NYM })
+      ])
+      release()
+      await settle()
+
+      const calls = listOpening(harness)
+      assert.equal(calls.length, 6)
+      const pairs = [0, 2, 4].map(i => calls.slice(i, i + 2))
+      assert.sameDeepMembers(pairs, [
+        [
+          ['setting', ''],
+          ['open', SERVER_A]
+        ],
+        [
+          ['setting', ''],
+          ['open', SERVER_B]
+        ],
+        [
+          ['setting', EDGE_SETTING],
+          ['open', EDGE_MONERO_LWS_SERVER]
+        ]
+      ])
+    })
+
+    it('are not sent for a full node wallet', async function () {
+      const harness = await makeHarness()
+      await harness.startWallet({ backend: 'monerod' })
+      assert.deepEqual(listOpening(harness), [['open', EDGE_MONERO_SERVER]])
+    })
+
+    it('are not sent when the wallet cannot open', async function () {
+      const harness = await makeHarness()
+      await harness.startWallet({ dataKey: 'not base64!' })
+      assert.deepEqual(listOpening(harness), [])
+      assert.equal(harness.library.countListeners(), 0)
+    })
+
+    it('open nothing when they fail', async function () {
+      const { library, lines, startWallet } = await makeHarness()
+      failSetting(library)
+      await startWallet()
+      assert.deepEqual(library.callsOf('openWallet'), [])
+      assert.deepEqual(library.callsOf('closeWallet'), [])
+      assert.deepEqual(
+        lines
+          .filter(line => line.includes('FAILURE'))
+          .map(line => line.slice(line.indexOf('init: '))),
+        [
+          'init: FAILURE opening wallet (attempt 1): Error: No setting',
+          'init: FAILURE lifecycle error: Error: No setting'
+        ]
+      )
+
+      // The wallet opens at the next poll, and stays open:
+      library.getError = () => undefined
+      await clock.passTime(2 * POLL_MS)
+      assert.equal(library.callsOf('openWallet').length, 1)
+      assert.deepEqual(library.callsOf('closeWallet'), [])
+    })
+
+    for (const failing of ['setLwsApiKey', 'openWallet']) {
+      it(`go with the next wallet after a failed ${failing}`, async function () {
+        const harness = await makeHarness()
+        const { library, startWallet } = harness
+        let failures = 1
+        library.getError = ({ name }) =>
+          name === failing && failures-- > 0 ? new Error('No start') : undefined
+
+        const release = library.hold()
+        await startWallet(light(SERVER_A))
+        await startWallet({ userSettings: NYM })
+        release()
+        await settle()
+
+        // The second wallet does not wait for the next poll of the first one:
+        assert.deepEqual(listOpening(harness).slice(-2), [
+          ['setting', EDGE_SETTING],
+          ['open', EDGE_MONERO_LWS_SERVER]
+        ])
+        await clock.passTime(POLL_MS)
+        assert.deepEqual(listOpening(harness).slice(-2), [
+          ['setting', ''],
+          ['open', SERVER_A]
+        ])
+      })
+    }
+
+    it('go with the next wallet after a stop during the start', async function () {
+      const harness = await makeHarness()
+      const { library, startWallet } = harness
+      await startWallet(full(NODE_A))
+      const release = library.hold()
+      const first = await startWallet(light(SERVER_A))
+      await startWallet({ userSettings: NYM })
+      await first.stop()
+      release()
+      await settle()
+
+      assert.deepEqual(listOpening(harness), [
+        ['open', NODE_A],
+        ['setting', EDGE_SETTING],
+        ['open', EDGE_MONERO_LWS_SERVER]
+      ])
+      assert.deepEqual(library.callsOf('closeWallet'), [])
+    })
+
+    /** Takes the turn of a light wallet, until the returned function runs. */
+    const holdTurn = (tools: MoneroTools): (() => void) => {
+      let finish = (): void => {}
+      const held = new Promise<void>(resolve => {
+        finish = resolve
+      })
+      tools.openLightWallet(async () => await held).catch(() => {})
+      return finish
+    }
+
+    for (const [before, after] of [
+      ['none', 'nym'],
+      ['nym', 'none']
+    ]) {
+      const title = after === 'nym' ? 'on' : 'off'
+      const lastCall = after === 'nym' ? ['true', SERVER_A] : ['false', '']
+
+      it(`open once when Nym is switched ${title} before the turn`, async function () {
+        const harness = await makeHarness()
+        const { library, startWallet, tools } = harness
+        const finish = holdTurn(tools)
+        const { engine } = await startWallet(light(SERVER_A, before))
+        await engine.changeUserSettings(
+          light(SERVER_A, after).userSettings ?? {}
+        )
+        finish()
+        await clock.passTime(2 * POLL_MS)
+
+        assert.deepEqual(listOpening(harness), [
+          ['setting', ''],
+          ['open', SERVER_A]
+        ])
+        assert.deepEqual(library.callsOf('setNymEnabled').pop(), lastCall)
+        assert.deepEqual(library.callsOf('closeWallet'), [])
+      })
+
+      it(`open once when Nym is switched ${title} during the turn`, async function () {
+        const harness = await makeHarness()
+        const { library, startWallet, tools } = harness
+        const finish = holdTurn(tools)
+        const { engine } = await startWallet(light(SERVER_A, before))
+        const release = library.hold()
+        finish()
+        await settle()
+        assert.deepEqual(listOpening(harness), [['setting', '']])
+        await engine.changeUserSettings(
+          light(SERVER_A, after).userSettings ?? {}
+        )
+        release()
+        await clock.passTime(2 * POLL_MS)
+
+        assert.deepEqual(listOpening(harness).slice(1), [
+          ['setting', ''],
+          ['open', SERVER_A]
+        ])
+        assert.deepEqual(library.callsOf('setNymEnabled').pop(), lastCall)
+        assert.deepEqual(library.callsOf('closeWallet'), [])
+      })
+    }
+
+    it('do not hold up a full node wallet', async function () {
+      const harness = await makeHarness()
+      const { startWallet, tools } = harness
+      const finish = holdTurn(tools)
+      await startWallet(light(SERVER_A))
+      await startWallet(full(NODE_A))
+      assert.deepEqual(listOpening(harness), [['open', NODE_A]])
+
+      finish()
+      await settle()
+      assert.deepEqual(listOpening(harness), [
+        ['open', NODE_A],
+        ['setting', ''],
+        ['open', SERVER_A]
+      ])
+    })
+
+    it('leave the other arguments of each open as they are', async function () {
+      const { library, startWallet } = await makeHarness()
+      const end = `${'A'.repeat(39)}=`
+      await startWallet({ dataKey: `+/+/${end}` })
+      await startWallet({ backend: 'monerod', dataKey: `+/+/${end}` })
+      const list = (
+        number: number,
+        backend: string,
+        server: string
+      ): string[] => [
+        '/documents',
+        base64url.stringify(new Uint8Array(32).fill(number), { pad: false }),
+        backend,
+        `seed-${number}`,
+        `-_-_${end}`,
+        '0',
+        String(BIRTHDAY_HEIGHT),
+        server
+      ]
+      assert.deepEqual(library.callsOf('openWallet'), [
+        list(1, 'lws', EDGE_MONERO_LWS_SERVER),
+        list(2, 'monerod', EDGE_MONERO_SERVER)
+      ])
+    })
+  })
+
+  describe('settings that change during the start', function () {
+    const makeSettings = (
+      light: string,
+      node: string,
+      networkPrivacy: string
+    ): JsonObject => ({
+      enableCustomMonerod: true,
+      enableCustomServers: true,
+      moneroLightwalletServer: light,
+      monerodServer: node,
+      networkPrivacy
+    })
+
+    /** Starts a wallet, and makes the change before the library answers. */
+    async function changeDuringStart(
+      harness: Harness,
+      wallet: WalletOptions,
+      change: (engine: EdgeCurrencyEngine) => Promise<unknown>
+    ): Promise<void> {
+      const release = harness.library.hold()
+      const { engine } = await harness.startWallet(wallet)
+      assert.deepEqual(listCalls(harness), [])
+      await change(engine)
+      release()
+      await clock.passTime(2 * POLL_MS)
+    }
+
+    const listCalls = ({ library }: Harness): string[][] =>
+      library.calls.flatMap(({ name, args }) => {
+        if (name === 'setLwsApiKey') return [['setting', ...args]]
+        if (name === 'closeWallet') return [['close']]
+        if (name !== 'openWallet') return []
+        return [['open', args[2], args[args.length - 1]]]
+      })
+
+    /** The calls that open a wallet of this kind. */
+    const opening = (backend: 'lws' | 'monerod', server: string): string[][] =>
+      backend === 'lws'
+        ? [
+            ['setting', ''],
+            ['open', backend, server]
+          ]
+        : [['open', backend, server]]
+
+    for (const networkPrivacy of ['none', 'nym']) {
+      const title = networkPrivacy === 'nym' ? 'with Nym' : 'without Nym'
+      const userSettings = makeSettings(SERVER_A, NODE_A, networkPrivacy)
+      const lightCalls = opening('lws', SERVER_A)
+      const fullCalls = opening('monerod', NODE_A)
+
+      it(`open only the full node wallet that a light wallet became, ${title}`, async function () {
+        const harness = await makeHarness()
+        await changeDuringStart(
+          harness,
+          { backend: 'lws', userSettings },
+          async engine =>
+            await engine.changeWalletSettings?.({ backend: 'monerod' })
+        )
+        assert.deepEqual(listCalls(harness), fullCalls)
+      })
+
+      it(`open only the light wallet that a full node wallet became, ${title}`, async function () {
+        const harness = await makeHarness()
+        await changeDuringStart(
+          harness,
+          { backend: 'monerod', userSettings },
+          async engine =>
+            await engine.changeWalletSettings?.({ backend: 'lws' })
+        )
+        assert.deepEqual(listCalls(harness), lightCalls)
+      })
+    }
+
+    for (const backend of ['lws', 'monerod'] as const) {
+      const other = backend === 'lws' ? 'monerod' : 'lws'
+      const title = backend === 'lws' ? 'light' : 'full node'
+      const servers = {
+        lws: [SERVER_A, SERVER_B],
+        monerod: [NODE_A, NODE_B]
+      }
+      const userSettings = makeSettings(SERVER_A, NODE_A, 'nym')
+      const newSettings = makeSettings(SERVER_B, NODE_B, 'nym')
+
+      it(`open a ${title} wallet only with its new server`, async function () {
+        const harness = await makeHarness()
+        await changeDuringStart(
+          harness,
+          { backend, userSettings },
+          async engine => await engine.changeUserSettings(newSettings)
+        )
+        assert.deepEqual(
+          listCalls(harness),
+          opening(backend, servers[backend][1])
+        )
+      })
+
+      it(`open only the new kind of a ${title} wallet, with the new server`, async function () {
+        const harness = await makeHarness()
+        await changeDuringStart(
+          harness,
+          { backend, userSettings },
+          async engine => {
+            await engine.changeUserSettings(newSettings)
+            await engine.changeWalletSettings?.({ backend: other })
+          }
+        )
+        assert.deepEqual(listCalls(harness), opening(other, servers[other][1]))
       })
     }
   })
