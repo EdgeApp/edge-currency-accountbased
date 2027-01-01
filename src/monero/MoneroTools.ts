@@ -12,6 +12,7 @@ import {
   EdgeWalletInfo,
   JsonObject
 } from 'edge-core-js/types'
+import type { WalletBackend } from 'react-native-monero'
 import { CppBridge } from 'react-native-monero/lib/src/CppBridge'
 import { base64 } from 'rfc4648'
 
@@ -43,6 +44,27 @@ interface NymCppBridge {
   rejectFetch: (requestId: string, errorMessage: string) => Promise<void>
 }
 
+/** The server that an open wallet uses, and how. */
+interface ServerClaim {
+  backend: WalletBackend
+  daemonAddress: string
+  useNym: boolean
+  /** True once another wallet had to wait for this one. */
+  hasWaiter?: boolean
+}
+
+/**
+ * Says if two wallets can be open together with a library that lacks
+ * `hasWalletServers`: beside a wallet that uses Nym, a light wallet needs to
+ * have the same server.
+ */
+function canShareLibrary(a: ServerClaim, b: ServerClaim): boolean {
+  return (
+    a.daemonAddress.replace(/\/$/, '') === b.daemonAddress.replace(/\/$/, '') ||
+    !((a.useNym && b.backend === 'lws') || (b.useNym && a.backend === 'lws'))
+  )
+}
+
 /**
  * Thrown when a Monero payment is requested with a standalone payment id (a
  * `tx_payment_id` URI parameter). Monero only delivers a payment id to the
@@ -69,6 +91,8 @@ export class MoneroTools implements EdgeCurrencyTools {
   builtinTokens: EdgeTokenMap
   currencyInfo: EdgeCurrencyInfo
   networkInfo: MoneroNetworkInfo
+  private readonly serverClaims = new Set<ServerClaim>()
+  private lightWalletQueue: Promise<void> = Promise.resolve()
   private nymFetchUsers = 0
   private unsubscribeNymFetch?: () => void
 
@@ -93,6 +117,49 @@ export class MoneroTools implements EdgeCurrencyTools {
 
   private get nymCppBridge(): NymCppBridge {
     return this.cppBridge as unknown as NymCppBridge
+  }
+
+  /**
+   * Registers the server of a wallet before the wallet's first request.
+   * Returns a function that ends the claim, to call once the wallet is closed.
+   * It says if another wallet had to wait for this one.
+   * Throws if the wallet has to wait for one that is open.
+   */
+  claimServer(claim: ServerClaim): () => boolean {
+    if (!this.moneroIo.methodNames.includes('hasWalletServers')) {
+      const blockers = [...this.serverClaims].filter(
+        other => !canShareLibrary(claim, other)
+      )
+      for (const blocker of blockers) blocker.hasWaiter = true
+      if (blockers.length > 0) {
+        throw new Error(
+          'Waiting for another Monero wallet to close: this version of the Monero library uses one server at a time with Nym'
+        )
+      }
+    }
+
+    // A copy, so each claim is its own entry:
+    const entry: ServerClaim = { ...claim }
+    this.serverClaims.add(entry)
+    return () => {
+      this.serverClaims.delete(entry)
+      return entry.hasWaiter === true
+    }
+  }
+
+  /**
+   * Runs `open` when it is this light wallet's turn. The library holds one
+   * setting at a time, so each light wallet sends its own right before it
+   * opens, one wallet at a time, in the order of the calls.
+   *
+   * This is a queue and not `makeMutex`, which can run a call that arrives
+   * during a release beside the next one that waits.
+   */
+  async openLightWallet(open: () => Promise<void>): Promise<void> {
+    const opening = this.lightWalletQueue.then(open)
+    // The next wallet gets its turn after a failure too:
+    this.lightWalletQueue = opening.catch(() => {})
+    await opening
   }
 
   async setupNymFetch(
@@ -150,7 +217,8 @@ export class MoneroTools implements EdgeCurrencyTools {
         try {
           await this.nymCppBridge.setNymEnabled(false, '')
         } finally {
-          if (this.unsubscribeNymFetch != null) {
+          // A wallet that starts during the call uses the same listener:
+          if (this.nymFetchUsers === 0 && this.unsubscribeNymFetch != null) {
             this.unsubscribeNymFetch()
             this.unsubscribeNymFetch = undefined
           }
