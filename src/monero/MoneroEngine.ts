@@ -119,6 +119,15 @@ const LAST_SEEN_REFRESH_S = 60 * 60
 const asNativeWalletId = (walletId: string): string =>
   base64url.stringify(base64.parse(walletId), { pad: false })
 
+/** Ends a start whose engine has stopped. Not a failure. */
+class EngineStoppedError extends Error {
+  constructor() {
+    super('Engine stopped')
+    this.name = 'EngineStoppedError'
+    Object.setPrototypeOf(this, EngineStoppedError.prototype)
+  }
+}
+
 export class MoneroEngine extends CurrencyEngine<
   MoneroTools,
   SafeMoneroWalletInfo,
@@ -140,6 +149,8 @@ export class MoneroEngine extends CurrencyEngine<
   private txSecretsMirrored = false
   private unsubscribeWalletEvent?: () => void
   private unsubscribeNymFetch?: () => Promise<void>
+  private stopCount = 0
+  private requestStopCount = 0
   private abortKeysWait?: () => void
   private settingsChangeQueue: Promise<void> = Promise.resolve()
   private lastSyncLogPhase: string | undefined
@@ -189,6 +200,17 @@ export class MoneroEngine extends CurrencyEngine<
 
     this.nativeWalletId = makeLifecycleManager({
       onStart: async () => {
+        // Each change of the settings stops the engine and starts it again, so
+        // a start that outlives a stop has old settings, and must not go on to
+        // open the wallet. This counts from the latest request, since a start can
+        // wait for the close before it. So after two changes during one close the
+        // wallet can open twice, both times with the current settings:
+        const stopCount = this.requestStopCount
+        const checkNotStopped = (): void => {
+          if (stopCount !== this.stopCount) throw new EngineStoppedError()
+        }
+        checkNotStopped()
+
         const attemptMs = Date.now()
         this.initAttempt += 1
         this.initTraceOn =
@@ -199,7 +221,7 @@ export class MoneroEngine extends CurrencyEngine<
         this.logInit('waiting for private keys')
         let abortKeysWait: (() => void) | undefined
         const abortPromise = new Promise<never>((resolve, reject) => {
-          abortKeysWait = () => reject(new Error('Engine stopped'))
+          abortKeysWait = () => reject(new EngineStoppedError())
         })
         this.abortKeysWait = abortKeysWait
         const keys = await Promise.race([keysPromise, abortPromise])
@@ -249,6 +271,8 @@ export class MoneroEngine extends CurrencyEngine<
             }
           }
 
+          checkNotStopped()
+
           // Resolve birthday height (never open a wallet with height 0)
           const birthdayHeight = await this.resolveBirthdayHeight(
             keys.birthdayHeight,
@@ -257,6 +281,8 @@ export class MoneroEngine extends CurrencyEngine<
             defaults.moneroLightwalletServer,
             loginResult
           )
+
+          checkNotStopped()
 
           // Hook up the Nym mixnet proxy (before openWallet so the
           // very first LWSF request is already routed through it).
@@ -267,6 +293,7 @@ export class MoneroEngine extends CurrencyEngine<
             daemonAddress
           )
 
+          checkNotStopped()
           this.logInit(
             `opening native wallet ${base64UrlWalletId} at height ${birthdayHeight}`
           )
@@ -314,12 +341,15 @@ export class MoneroEngine extends CurrencyEngine<
           // Logged before the nym teardown below so the original failure is the
           // first thing in the log, and for any thrown value (the old code only
           // logged `Error` instances, so a native string throw vanished). The
-          // attempt count carries the retry rate that the trace gate elides:
-          this.logInit(
-            `FAILURE opening wallet (attempt ${this.initAttempt}): ${String(
-              error
-            )}`
-          )
+          // attempt count carries the retry rate that the trace gate elides. An
+          // `EngineStoppedError` is not a failure, and `onError` logs its line:
+          if (!(error instanceof EngineStoppedError)) {
+            this.logInit(
+              `FAILURE opening wallet (attempt ${this.initAttempt}): ${String(
+                error
+              )}`
+            )
+          }
           if (this.unsubscribeNymFetch != null) {
             try {
               await this.unsubscribeNymFetch()
@@ -355,6 +385,10 @@ export class MoneroEngine extends CurrencyEngine<
       },
 
       onError: error => {
+        if (error instanceof EngineStoppedError) {
+          this.warn('init: start ended, the engine stopped')
+          return
+        }
         this.warn(`init: FAILURE lifecycle error: ${String(error)}`)
       }
     })
@@ -362,6 +396,16 @@ export class MoneroEngine extends CurrencyEngine<
 
   setOtherData(raw: unknown): void {
     this.otherData = asMoneroWalletOtherData(raw)
+  }
+
+  /**
+   * Gets the open native wallet, and opens it if needed. The core can ask for a
+   * spend while the engine is stopped, as for a paused wallet, so this does not
+   * look at `engineOn`. Only a stop after the latest request ends the start.
+   */
+  private async getNativeWallet(): Promise<string | undefined> {
+    this.requestStopCount = this.stopCount
+    return await this.nativeWalletId.get()
   }
 
   /**
@@ -545,7 +589,7 @@ export class MoneroEngine extends CurrencyEngine<
       this.warn('sync: handed private keys to the native layer')
     }
 
-    const nativeWalletId = await this.nativeWalletId.get()
+    const nativeWalletId = await this.getNativeWallet()
     if (nativeWalletId == null) {
       // Either the open is still in flight or it failed and the lifecycle
       // manager reset to 'stopped', in which case the next poll retries it:
@@ -1227,6 +1271,7 @@ export class MoneroEngine extends CurrencyEngine<
 
   async killEngine(): Promise<void> {
     this.warn('init: killEngine')
+    this.stopCount += 1
     this.abortKeysWait?.()
     await this.nativeWalletId.stop()
     await super.killEngine()
@@ -1310,7 +1355,7 @@ export class MoneroEngine extends CurrencyEngine<
       throw new Error('Monero does not support tokens')
     }
 
-    const nativeWalletId = await this.nativeWalletId.get()
+    const nativeWalletId = await this.getNativeWallet()
     if (nativeWalletId == null) {
       throw new Error('Wallet not ready')
     }
@@ -1356,7 +1401,7 @@ export class MoneroEngine extends CurrencyEngine<
       throw new Error('Monero does not support tokens')
     }
 
-    const nativeWalletId = await this.nativeWalletId.get()
+    const nativeWalletId = await this.getNativeWallet()
     if (nativeWalletId == null) {
       throw new Error('Wallet not ready')
     }
@@ -1487,7 +1532,7 @@ export class MoneroEngine extends CurrencyEngine<
   async broadcastTx(
     edgeTransaction: EdgeTransaction
   ): Promise<EdgeTransaction> {
-    const nativeWalletId = await this.nativeWalletId.get()
+    const nativeWalletId = await this.getNativeWallet()
     if (nativeWalletId == null) {
       throw new Error('Wallet not ready')
     }

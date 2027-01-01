@@ -3,6 +3,7 @@
 ## Unreleased
 
 - fixed: (Monero) Keep the Nym listener while a wallet uses it, so a wallet that starts while another one stops gets its answers
+- fixed: (Monero) End the start of a wallet when its engine stops, so the wallet opens with its current settings
 
 ## 4.111.1 (2026-12-26)
 

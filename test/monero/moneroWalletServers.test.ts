@@ -3,6 +3,8 @@ import {
   EdgeCurrencyEngine,
   EdgeFetchOptions,
   EdgeFetchResponse,
+  EdgeSpendInfo,
+  EdgeTransaction,
   JsonObject,
   makeFakeIo
 } from 'edge-core-js'
@@ -105,9 +107,23 @@ interface FakeLibrary {
   requestOverNym: (requestId: string, url: string) => void
 }
 
+/** What the library answers, where the engine reads it. */
+const ANSWERS: { [name: string]: object } = {
+  broadcastTransaction: { txKey: 'tx-key-1' },
+  createTransaction: { fee: '10', signedTxHex: 'signed-1', txid: 'txid-1' },
+  getWalletStatus: {
+    balance: '1000',
+    networkHeight: 0,
+    syncedHeight: 0,
+    unlockedBalance: '1000'
+  }
+}
+
 /** Runs its calls one at a time, in the order they are sent. */
 function makeFakeLibrary(methodNames: string[]): FakeLibrary {
   const listeners = new Set<(event: WalletEventData) => void>()
+  // The open wallets that have a signed transaction. A close forgets it:
+  const signedWallets = new Set<string>()
   let queue: Promise<unknown> = Promise.resolve()
 
   const out: FakeLibrary = {
@@ -131,9 +147,13 @@ function makeFakeLibrary(methodNames: string[]): FakeLibrary {
         const result = queue.then(() => {
           const error = out.getError(call)
           if (error != null) throw error
-          return name === 'getWalletStatus'
-            ? JSON.stringify({ networkHeight: 0, syncedHeight: 0 })
-            : '{}'
+          const [walletId] = args
+          if (name === 'createTransaction') signedWallets.add(walletId)
+          if (name === 'closeWallet') signedWallets.delete(walletId)
+          if (name === 'broadcastTransaction' && !signedWallets.has(walletId)) {
+            throw new Error('No pending transaction to broadcast')
+          }
+          return JSON.stringify(ANSWERS[name] ?? {})
         })
         queue = result.catch(() => {})
         return await result
@@ -164,6 +184,7 @@ function makeFakeLibrary(methodNames: string[]): FakeLibrary {
 
 interface WalletOptions {
   backend?: 'lws' | 'monerod'
+  birthdayHeight?: number
   userSettings?: JsonObject
 }
 
@@ -173,10 +194,14 @@ interface TestWallet {
 }
 
 interface Harness {
+  /** Runs before each answer of `io.fetch`. Tests can replace it. */
+  beforeAnswer: () => Promise<void>
   library: FakeLibrary
   lines: string[]
   /** Each request that left over `io.fetch`. */
   requests: Array<{ url: string; useNym: boolean }>
+  /** The height in each answer of `io.fetch`. Tests can replace it. */
+  startHeight: number
   /** Starts another wallet and polls it like the core does. */
   startWallet: (opts?: WalletOptions) => Promise<TestWallet>
   tools: MoneroTools
@@ -201,11 +226,19 @@ async function makeHarness(methodNames: string[] = []): Promise<Harness> {
         opts: EdgeFetchOptions = {}
       ): Promise<EdgeFetchResponse> {
         requests.push({ url, useNym: opts.privacy === 'nym' })
+        await out.beforeAnswer()
         return {
           arrayBuffer: async () => new ArrayBuffer(0),
           json: async () => ({
             new_address: false,
-            start_height: BIRTHDAY_HEIGHT
+            start_height: out.startHeight,
+            blockchain_height: 0,
+            locked_funds: '0',
+            scanned_block_height: 0,
+            scanned_height: 0,
+            total_received: '0',
+            total_sent: '0',
+            transaction_height: 0
           }),
           ok: true,
           status: 200
@@ -222,11 +255,17 @@ async function makeHarness(methodNames: string[] = []): Promise<Harness> {
   const tools = await makeCurrencyTools(env)
   let walletCount = 0
 
-  return {
+  const out: Harness = {
+    beforeAnswer: async () => {},
     library,
     lines,
     requests,
-    async startWallet({ backend = 'lws', userSettings = {} } = {}) {
+    startHeight: BIRTHDAY_HEIGHT,
+    async startWallet({
+      backend = 'lws',
+      birthdayHeight = BIRTHDAY_HEIGHT,
+      userSettings = {}
+    } = {}) {
       const number = ++walletCount
       const { disklet } = makeFakeIo()
       const engine = await makeCurrencyEngine(
@@ -256,7 +295,7 @@ async function makeHarness(methodNames: string[] = []): Promise<Harness> {
       )
       const privateKeys = {
         dataKey: base64.stringify(new Uint8Array(32).fill(100 + number)),
-        moneroBirthdayHeight: BIRTHDAY_HEIGHT,
+        moneroBirthdayHeight: birthdayHeight,
         moneroKey: `seed-${number}`,
         moneroSpendKeyPrivate: `spend-${number}`,
         moneroSpendKeyPublic: `spend-public-${number}`
@@ -287,9 +326,25 @@ async function makeHarness(methodNames: string[] = []): Promise<Harness> {
     },
     tools
   }
+  return out
 }
 
 const NYM = { networkPrivacy: 'nym' }
+const SERVER_A = 'https://light-a.example.com'
+const SERVER_B = 'https://light-b.example.com'
+const POLL_MS = 1000
+
+const light = (server: string, networkPrivacy = 'nym'): WalletOptions => ({
+  userSettings: {
+    enableCustomServers: true,
+    moneroLightwalletServer: server,
+    networkPrivacy
+  }
+})
+
+/** Lists the server of each `openWallet` call. */
+const listOpened = ({ library }: Harness): string[] =>
+  library.callsOf('openWallet').map(args => args[args.length - 1])
 
 describe('Monero wallet servers', function () {
   let clock: FakeClock
@@ -420,5 +475,217 @@ describe('Monero wallet servers', function () {
       assert.equal(library.countListeners(), 1 + NYM_LISTENER)
       await assertAnswered(harness)
     })
+  })
+
+  describe('engine that stops during a start', function () {
+    const OFF = { networkPrivacy: 'none' }
+
+    /** Makes each answer of `io.fetch` wait, until the returned function runs. */
+    const holdAnswers = (harness: Harness): (() => void) => {
+      let release = (): void => {}
+      const held = new Promise<void>(resolve => {
+        release = resolve
+      })
+      harness.beforeAnswer = async () => await held
+      return release
+    }
+
+    it('ends it after the login', async function () {
+      const harness = await makeHarness()
+      const { library, requests, startWallet } = harness
+      const release = holdAnswers(harness)
+      harness.startHeight = 0
+      const { engine } = await startWallet({
+        birthdayHeight: 0,
+        userSettings: NYM
+      })
+      await engine.changeUserSettings(OFF)
+      release()
+      await settle()
+      harness.startHeight = BIRTHDAY_HEIGHT
+      await clock.passTime(2 * POLL_MS)
+
+      // The first start asks for no height, and does not switch Nym on:
+      const url = `${EDGE_MONERO_LWS_SERVER}/login`
+      assert.deepEqual(requests, [
+        { url, useNym: true },
+        { url, useNym: false }
+      ])
+      assert.deepEqual(library.callsOf('setNymEnabled'), [['false', '']])
+      assert.deepEqual(listOpened(harness), [EDGE_MONERO_LWS_SERVER])
+    })
+
+    it('ends it after the request for the height', async function () {
+      const harness = await makeHarness()
+      const { library, startWallet } = harness
+      const release = holdAnswers(harness)
+      const { engine } = await startWallet({
+        backend: 'monerod',
+        birthdayHeight: 0,
+        userSettings: NYM
+      })
+      await engine.changeUserSettings(OFF)
+      release()
+      await clock.passTime(2 * POLL_MS)
+      assert.deepEqual(library.callsOf('setNymEnabled'), [['false', '']])
+      assert.deepEqual(listOpened(harness), [EDGE_MONERO_SERVER])
+    })
+
+    it('ends a start that waits for a close', async function () {
+      const harness = await makeHarness()
+      const { library, startWallet } = harness
+      const { engine, stop } = await startWallet(light(SERVER_A))
+      const release = library.hold()
+      await engine.changeUserSettings(light(SERVER_B).userSettings ?? {})
+      await clock.passTime(POLL_MS)
+      await stop()
+      release()
+      await clock.passTime(2 * POLL_MS)
+      assert.deepEqual(listOpened(harness), [SERVER_A])
+      assert.equal(library.callsOf('closeWallet').length, 1)
+    })
+
+    it('sends no login for a start that waits for a close', async function () {
+      const { library, requests, startWallet } = await makeHarness()
+      const { engine, stop } = await startWallet({ userSettings: NYM })
+      const release = library.hold()
+      await engine.changeUserSettings(OFF)
+      await clock.passTime(POLL_MS)
+      await stop()
+      requests.length = 0
+      release()
+      await clock.passTime(2 * POLL_MS)
+      assert.deepEqual(requests, [])
+    })
+
+    it('leaves the last settings after two changes during a close', async function () {
+      const harness = await makeHarness()
+      const { library, startWallet } = harness
+      const { engine } = await startWallet(light(SERVER_A))
+      const release = library.hold()
+      await engine.changeUserSettings(light(SERVER_B).userSettings ?? {})
+      await clock.passTime(POLL_MS)
+      await engine.changeUserSettings(
+        light(SERVER_B, 'none').userSettings ?? {}
+      )
+      await clock.passTime(POLL_MS)
+      release()
+      await clock.passTime(3 * POLL_MS)
+
+      const opened = listOpened(harness)
+      assert.deepEqual([...new Set(opened)], [SERVER_A, SERVER_B])
+      // The last one stays open:
+      assert.equal(library.callsOf('closeWallet').length, opened.length - 1)
+      assert.equal(
+        library.calls[library.calls.length - 1].name,
+        'getWalletStatus'
+      )
+      assert.deepEqual(library.callsOf('setNymEnabled').pop(), ['false', ''])
+    })
+
+    it('logs one line and no failure', async function () {
+      const { library, lines, startWallet } = await makeHarness()
+      const release = library.hold()
+      const wallet = await startWallet()
+      await wallet.stop()
+      release()
+      await settle()
+      assert.deepEqual(
+        lines.filter(line => line.includes('FAILURE')),
+        []
+      )
+      assert.equal(
+        lines.filter(line =>
+          line.endsWith('init: start ended, the engine stopped')
+        ).length,
+        1
+      )
+    })
+  })
+
+  describe('call on a stopped engine', function () {
+    const spendInfo: EdgeSpendInfo = {
+      spendTargets: [{ nativeAmount: '100', publicAddress: 'address-9' }],
+      tokenId: null
+    }
+
+    for (const methodNames of [['hasWalletServers'], []]) {
+      const title = `${
+        methodNames.length > 0 ? 'with' : 'without'
+      } hasWalletServers`
+
+      /** Starts a wallet with Nym, signs a transaction and stops it again. */
+      const makeStopped = async (): Promise<
+        Harness & { engine: EdgeCurrencyEngine; transaction: EdgeTransaction }
+      > => {
+        const harness = await makeHarness(methodNames)
+        const { engine, stop } = await harness.startWallet(light(SERVER_A))
+        // This loads the balance, which makeSpend needs:
+        await engine.getMaxSpendable?.(spendInfo)
+        const transaction = await engine.makeSpend(spendInfo)
+        await stop()
+        assert.equal(harness.library.countListeners(), 0)
+        harness.library.calls.length = 0
+        return { ...harness, engine, transaction }
+      }
+
+      /** Stops the engine again, which frees all that the call took. */
+      const assertFreed = async (
+        { library }: Harness,
+        engine: EdgeCurrencyEngine
+      ): Promise<void> => {
+        assert.equal(library.callsOf('openWallet').length, 1)
+        assert.deepEqual(library.callsOf('closeWallet'), [])
+        assert.equal(library.countListeners(), 2)
+
+        await engine.killEngine()
+        await settle()
+        assert.equal(library.callsOf('closeWallet').length, 1)
+        assert.equal(library.countListeners(), 0)
+        assert.deepEqual(library.callsOf('setNymEnabled').pop(), ['false', ''])
+      }
+
+      it(`opens the wallet for a whole send, ${title}`, async function () {
+        const { engine, ...harness } = await makeStopped()
+        assert.equal(await engine.getMaxSpendable?.(spendInfo), '990')
+        const tx = await engine.makeSpend(spendInfo)
+        assert.equal(tx.signedTx, 'signed-1')
+        const sent = await engine.broadcastTx(tx)
+        assert.equal(sent.txSecret, 'tx-key-1')
+        await assertFreed(harness, engine)
+      })
+
+      it(`opens the wallet for makeSpend, ${title}`, async function () {
+        const { engine, ...harness } = await makeStopped()
+        // A stop clears the unlocked balance, and only a status brings it back:
+        const error = await engine.makeSpend(spendInfo).catch(error => error)
+        assert.equal(error.name, 'PendingFundsError')
+        await assertFreed(harness, engine)
+      })
+
+      it(`opens the wallet for broadcastTx, ${title}`, async function () {
+        const { engine, transaction, ...harness } = await makeStopped()
+        // The wallet opens, but the stop has closed it in between, so the
+        // library no longer has the transaction:
+        const error = await engine
+          .broadcastTx(transaction)
+          .catch(error => error)
+        assert.include(error.message, 'No pending transaction to broadcast')
+        await assertFreed(harness, engine)
+      })
+
+      it(`opens the wallet while it still closes, ${title}`, async function () {
+        const harness = await makeHarness(methodNames)
+        const { library, startWallet } = harness
+        const { engine, stop } = await startWallet(light(SERVER_A))
+        const release = library.hold()
+        await stop()
+        const max = engine.getMaxSpendable?.(spendInfo)
+        release()
+        assert.equal(await max, '990')
+        assert.equal(library.callsOf('openWallet').length, 2)
+        assert.equal(library.callsOf('closeWallet').length, 1)
+      })
+    }
   })
 })
