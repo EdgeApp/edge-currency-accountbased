@@ -150,7 +150,8 @@ export class MoneroTools implements EdgeCurrencyTools {
         try {
           await this.nymCppBridge.setNymEnabled(false, '')
         } finally {
-          if (this.unsubscribeNymFetch != null) {
+          // A wallet that starts during the call uses the same listener:
+          if (this.nymFetchUsers === 0 && this.unsubscribeNymFetch != null) {
             this.unsubscribeNymFetch()
             this.unsubscribeNymFetch = undefined
           }
