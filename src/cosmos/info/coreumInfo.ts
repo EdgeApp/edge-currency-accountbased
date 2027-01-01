@@ -20,6 +20,14 @@ const builtinTokens: EdgeTokenMap = {
         'usara-core1r9gc0rnxnzpq33u82f44aufgdwvyxv4wyepyck98m9v2pxua6naqr8h03z'
     }
   },
+  'uustx-core1rfxrg75fzuq5hgnnymjgsxj70d9w9cs8xuza7x': {
+    currencyCode: 'USTX',
+    displayName: 'USTX',
+    denominations: [{ name: 'USTX', multiplier: '1000000' }],
+    networkLocation: {
+      contractAddress: 'uustx-core1rfxrg75fzuq5hgnnymjgsxj70d9w9cs8xuza7x'
+    }
+  },
   ibce1e3674a0e4e1ef9c69646f9af8d9497173821826074622d831bab73ccb99a2d: {
     currencyCode: 'USDC',
     displayName: 'USDC from Noble',
