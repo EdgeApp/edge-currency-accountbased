@@ -1,3 +1,4 @@
+import { Address } from '@ton/core'
 import { assert } from 'chai'
 import {
   EdgeMemo,
@@ -10,6 +11,8 @@ import { afterEach, describe, it } from 'mocha'
 import { AlgorandEngine } from '../../src/algorand/AlgorandEngine'
 import { CurrencyEngine } from '../../src/common/CurrencyEngine'
 import { FilecoinEngine } from '../../src/filecoin/FilecoinEngine'
+import { HederaEngine } from '../../src/hedera/HederaEngine'
+import { TonEngine } from '../../src/ton/TonEngine'
 import { expectInsufficientFunds } from '../expectInsufficientFunds'
 import { expectRejection } from '../expectRejection'
 import { makeFixtureEngine } from '../fake/makeFixtureEngine'
@@ -19,6 +22,7 @@ import {
   getClientCaseAddresses,
   makeClientCaseServer
 } from '../fixtures/clientCaseServers'
+import { hederaSend, toHex, tonSend } from '../fixtures/fetchCaseFixtures'
 import {
   answerFilecoinRpc,
   FetchCaseServer,
@@ -31,8 +35,12 @@ import {
   ALGORAND_USDC,
   decodeAlgorand,
   decodeFilecoin,
+  decodeTonMessage,
   FILECOIN_ETH_RECIPIENT,
-  FILECOIN_F4_RECIPIENT
+  FILECOIN_F4_RECIPIENT,
+  hashTonCell,
+  hashTonInitCells,
+  readTonBody
 } from '../fixtures/spendCaseFixtures'
 import {
   checkRequests,
@@ -554,6 +562,308 @@ describe('Filecoin sends', function () {
       assert.equal(
         await engine.getMaxSpendable(makeSpendInfo(otherAddress)),
         '0'
+      )
+    })
+  })
+})
+
+describe('TON sends', function () {
+  this.timeout(30000)
+
+  const { otherAddress, walletAddress } = getFetchCaseAddresses('ton')
+  const wallet = Address.parse(walletAddress)
+  const signedSend = tonSend.expected.signed as JsonObject
+
+  interface TonSession extends SpendSession<TonEngine> {
+    /** The body of each request for a fee. */
+    feeRequests: JsonObject[]
+    server: FetchCaseServer
+  }
+
+  /**
+   * Runs a test on a wallet that has 2 TON and has sent once, unless told
+   * otherwise. The fee is always 4400200.
+   */
+  async function withTon(
+    state: Partial<
+      Pick<FetchCaseServer, 'balance' | 'contractState' | 'transfers'>
+    >,
+    run: (session: TonSession) => Promise<void>
+  ): Promise<void> {
+    const server = makeFetchCaseServer('ton', {
+      balance: '2000000000',
+      blockHeight: 3500000,
+      tokenBalance: '0',
+      transfers: [
+        {
+          amount: '1000000000',
+          blockHeight: 3400000,
+          date: 1700000000,
+          fee: '10000',
+          isSend: true,
+          txid: ''
+        }
+      ],
+      ...state
+    })
+    const feeRequests: JsonObject[] = []
+    const { engine, privateKeys } = await makeFixtureEngine('ton', {
+      async fetch(uri, opts) {
+        if (uri.endsWith('/estimateFee')) {
+          feeRequests.push(JSON.parse(String(opts?.body)))
+        }
+        return await server.fetch(uri, opts)
+      }
+    })
+    const tonEngine = engine as TonEngine
+    await checkRequests(server, async () => {
+      await tonEngine.queryBalance()
+      await run({ engine: tonEngine, feeRequests, privateKeys, server })
+    })
+  }
+
+  it('signs a send with a memo', async function () {
+    await withTon({}, async ({ engine, privateKeys }) => {
+      // The second one takes 254 bytes, which is more than a cell holds:
+      for (const memo of ['héllo', 'é'.repeat(127)]) {
+        const signed = await signSpend(
+          engine,
+          makeSpendInfo(otherAddress, '500000000', { memo }),
+          privateKeys
+        )
+        assert.equal(readTonBody(signed.signedTx).comment, memo)
+        assert.deepEqual(tonSend.decode(signed, engine), signedSend)
+      }
+    })
+  })
+
+  it('refuses a memo over 127 characters', async function () {
+    await withTon({}, async ({ engine }) => {
+      const memo = 'x'.repeat(128)
+      await expectRejection(
+        engine.makeSpend(makeSpendInfo(otherAddress, '500000000', { memo })),
+        'Error: Toncoin memo: cannot be longer than 127 characters'
+      )
+    })
+  })
+
+  it('creates the wallet contract with its first send', async function () {
+    const contractState = 'uninitialized'
+    await withTon({ contractState, transfers: [] }, async session => {
+      const { engine, feeRequests, privateKeys, server } = session
+      const signed = await signSpend(
+        engine,
+        makeSpendInfo(otherAddress, '500000000'),
+        privateKeys
+      )
+      assert.equal(signed.nativeAmount, '-504400200')
+      assert.equal(signed.networkFee, '4400200')
+
+      // The network needs the contract to know the fee. A contract's address is
+      // the hash of its code and data:
+      const stateInitHash = toHex(wallet.hash)
+      assert.equal(feeRequests.length, 1)
+      const [{ init_code: code, init_data: data }] = feeRequests
+      assert.equal(hashTonInitCells(code, data), stateInitHash)
+
+      assert.deepEqual(tonSend.decode(signed, engine), {
+        ...signedSend,
+        expiresInAMinute: false,
+        seqno: 0
+      })
+      assert.deepEqual(readTonBody(signed.signedTx), {
+        comment: undefined,
+        expiry: 'ffffffff' // A first message does not expire
+      })
+
+      // The server refuses the message, so that the engine does not wait for
+      // the contract:
+      const error = await getError(engine.broadcastTx(signed))
+      assert.include(error.message, 'Refused by the test')
+      assert.deepEqual(server.sentMessages.map(decodeTonMessage), [
+        {
+          body: hashTonCell(signed.signedTx),
+          recipient: wallet.toString(),
+          stateInitHash,
+          type: 'external-in'
+        }
+      ])
+    })
+  })
+
+  it('does not create the wallet contract again', async function () {
+    await withTon({}, async session => {
+      const { engine, feeRequests, privateKeys, server } = session
+      const signed = await signSpend(
+        engine,
+        makeSpendInfo(otherAddress, '500000000'),
+        privateKeys
+      )
+      assert.equal(feeRequests.length, 1)
+      assert.include(feeRequests[0], { init_code: '', init_data: '' })
+
+      const { txid } = await engine.broadcastTx(signed)
+      assert.deepEqual(server.sentMessages.map(decodeTonMessage), [
+        {
+          body: hashTonCell(signed.signedTx),
+          recipient: wallet.toString(),
+          stateInitHash: undefined,
+          type: 'external-in'
+        }
+      ])
+      // The history names the send by the whole message, not by its body. With
+      // another txid here, the wallet would list the send twice:
+      assert.equal(txid, hashTonCell(server.sentMessages[0]))
+    })
+  })
+
+  // 2000000000 less the 50000000 to keep and the fee of 4400200:
+  const max = '1945599800'
+  const overMax = String(BigInt(max) + BigInt(1))
+
+  it('keeps the minimum balance', async function () {
+    await withTon({}, async ({ engine }) => {
+      const { nativeAmount } = await engine.makeSpend(
+        makeSpendInfo(otherAddress, max)
+      )
+      assert.equal(nativeAmount, '-1950000000')
+      await expectInsufficientFunds(
+        engine.makeSpend(makeSpendInfo(otherAddress, overMax)),
+        null
+      )
+    })
+  })
+
+  for (const { memo, name } of [
+    { memo: undefined, name: 'without a memo' },
+    { memo: 'héllo', name: 'with a memo' }
+  ]) {
+    it(`gives the MAX ${name}`, async function () {
+      await withTon({}, async ({ engine, feeRequests, privateKeys }) => {
+        assert.equal(
+          await engine.getMaxSpendable(
+            makeSpendInfo(otherAddress, undefined, { memo })
+          ),
+          max
+        )
+        // The server's fee does not depend on the memo, but the network's does:
+        assert.deepEqual(
+          feeRequests.map(({ body }) => readTonBody(body).comment),
+          [memo]
+        )
+
+        const signed = await signSpend(
+          engine,
+          makeSpendInfo(otherAddress, max, { memo }),
+          privateKeys
+        )
+        assert.include(tonSend.decode(signed, engine), {
+          amount: max,
+          isSigned: true
+        })
+        assert.equal(readTonBody(signed.signedTx).comment, memo)
+        await expectInsufficientFunds(
+          engine.makeSpend(makeSpendInfo(otherAddress, overMax, { memo })),
+          null
+        )
+      })
+    })
+  }
+
+  // https://github.com/EdgeApp/edge-currency-accountbased/issues/1224
+  it.skip('gives a MAX of 0 when the balance does not cover the minimum and the fee', async function () {
+    await withTon({ balance: '30000000' }, async ({ engine }) => {
+      assert.equal(
+        await engine.getMaxSpendable(makeSpendInfo(otherAddress)),
+        '0'
+      )
+    })
+  })
+})
+
+describe('Hedera sends', function () {
+  this.timeout(30000)
+
+  const { otherAddress, walletAddress } = getFetchCaseAddresses('hedera')
+  const signedSend = hederaSend.expected.signed as JsonObject
+
+  /** Runs a test on a wallet that has 20 HBAR. */
+  async function withHedera(
+    run: (session: SpendSession<HederaEngine>) => Promise<void>
+  ): Promise<void> {
+    const server = makeFetchCaseServer('hedera', {
+      balance: '2000000000',
+      blockHeight: 3500000,
+      tokenBalance: '0',
+      transfers: []
+    })
+    const { engine, privateKeys } = await makeFixtureEngine('hedera', {
+      fetch: server.fetch
+    })
+    const hederaEngine = engine as HederaEngine
+    await checkRequests(server, async () => {
+      await hederaEngine.checkAccountCreationStatus()
+      await hederaEngine.queryBalance()
+      await run({ engine: hederaEngine, privateKeys })
+    })
+  }
+
+  it('signs a send with a memo', async function () {
+    await withHedera(async ({ engine, privateKeys }) => {
+      const memo = '0123456789'.repeat(10)
+      const signed = await signSpend(
+        engine,
+        makeSpendInfo(otherAddress, '500000000', { memo }),
+        privateKeys
+      )
+      assert.deepEqual(hederaSend.decode(signed, engine), {
+        ...signedSend,
+        memo
+      })
+    })
+  })
+
+  it('refuses a memo over 100 characters', async function () {
+    await withHedera(async ({ engine }) => {
+      const memo = 'x'.repeat(101)
+      await expectRejection(
+        engine.makeSpend(makeSpendInfo(otherAddress, '500000000', { memo })),
+        'Error: Hedera memo: cannot be longer than 100 characters'
+      )
+    })
+  })
+
+  // https://github.com/EdgeApp/edge-currency-accountbased/issues/1219
+  it.skip('refuses a memo over 100 bytes', async function () {
+    await withHedera(async ({ engine }) => {
+      // 100 letters of 2 bytes each:
+      const memo = 'é'.repeat(100)
+      const error = await getError(
+        engine.makeSpend(makeSpendInfo(otherAddress, '500000000', { memo }))
+      )
+      assert.include(error.message, 'Hedera memo')
+    })
+  })
+
+  it('signs a send of the whole balance less the fee', async function () {
+    await withHedera(async ({ engine, privateKeys }) => {
+      // Hedera has no minimum balance. The engine keeps 100000000 for the fee:
+      const signed = await signSpend(
+        engine,
+        makeSpendInfo(otherAddress, '1900000000'),
+        privateKeys
+      )
+      assert.equal(signed.nativeAmount, '-2000000000')
+      assert.deepEqual(hederaSend.decode(signed, engine), {
+        ...signedSend,
+        transfers: [
+          [walletAddress, '-1900000000'],
+          [otherAddress, '1900000000']
+        ]
+      })
+      await expectInsufficientFunds(
+        engine.makeSpend(makeSpendInfo(otherAddress, '1900000001')),
+        null
       )
     })
   })

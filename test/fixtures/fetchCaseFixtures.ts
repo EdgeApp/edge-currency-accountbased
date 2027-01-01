@@ -244,7 +244,7 @@ const tezosSend: SendCase = {
   spendInfo: makeSpendInfo('tezos')
 }
 
-const tonSend: SendCase = {
+export const tonSend: SendCase = {
   decode({ signedTx }) {
     // The body of a v5r1 wallet's message, which ends with the signature:
     const slice = Cell.fromBoc(

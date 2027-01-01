@@ -69,6 +69,12 @@ interface FakeFilecoinGas {
 export interface FetchCaseServer {
   balance: string
   blockHeight: number
+  /**
+   * TON only: the state that the server always reports for the wallet's
+   * contract. `active` if missing. It refuses every send while this is
+   * `uninitialized`, and a send does not change it.
+   */
+  contractState?: 'active' | 'uninitialized'
   fetch: EdgeFetchFunction
   /**
    * Filecoin only: the gas values that `answerFilecoinRpc` gives for a message.
@@ -83,6 +89,8 @@ export interface FetchCaseServer {
    */
   isResyncing: boolean
   requests: FakeRequests
+  /** TON only: every message that the engine sent, as base64. */
+  sentMessages: string[]
   tokenBalance: string
   /** Oldest first. */
   transfers: FakeFetchTransfer[]
@@ -786,7 +794,7 @@ const ton: FakeChain = {
   lastPage: { ok: true, result: [] },
 
   async answer(server, url, body) {
-    const { balance, transfers } = server
+    const { balance, contractState = 'active', transfers } = server
     const wallet = Address.parse(ton.walletAddress)
 
     switch (url.pathname) {
@@ -805,14 +813,23 @@ const ton: FakeChain = {
         }
       case '/api/v2/getAddressInformation':
         if (url.searchParams.get('address') !== wallet.toRawString()) return
-        return { ok: true, result: { balance, state: 'active' } }
+        return { ok: true, result: { balance, state: contractState } }
       case '/api/v2/runGetMethod': {
         if (body.address !== wallet.toRawString()) return
         if (body.method !== 'seqno') return
+        if (contractState === 'uninitialized') {
+          return { ok: true, result: { exit_code: -13, stack: [] } }
+        }
         const seqno = transfers.filter(({ isSend }) => isSend).length
         const stack = [['num', `0x${seqno.toString(16)}`]]
         return { ok: true, result: { exit_code: 0, stack } }
       }
+      case '/api/v2/sendBoc':
+        server.sentMessages.push(body.boc)
+        // After a first send, the engine would wait for the new contract:
+        return contractState === 'uninitialized'
+          ? { ok: false, error: 'Refused by the test' }
+          : { ok: true, result: { '@type': 'ok' } }
       case '/api/v2/jsonRPC': {
         if (body.method !== 'getTransactions') return
         const { address, lt } = body.params
@@ -1026,7 +1043,7 @@ export function makeFetchCaseServer(
   pluginId: FetchCasePluginId,
   state: Pick<
     FetchCaseServer,
-    'balance' | 'blockHeight' | 'tokenBalance' | 'transfers'
+    'balance' | 'blockHeight' | 'contractState' | 'tokenBalance' | 'transfers'
   >
 ): FetchCaseServer {
   const { answer, lastPage } = chains[pluginId]
@@ -1035,6 +1052,7 @@ export function makeFetchCaseServer(
     historyFailures: 0,
     isResyncing: false,
     requests: makeFakeRequests(),
+    sentMessages: [],
 
     async fetch(uri, opts) {
       const bodyText = readBody(opts?.body)

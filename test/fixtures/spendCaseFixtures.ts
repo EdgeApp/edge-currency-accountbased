@@ -1,7 +1,8 @@
 import { recover } from '@bitcoinerlab/secp256k1'
 import { blake2AsU8a } from '@polkadot/util-crypto'
+import { Cell, loadMessage, loadMessageRelaxed } from '@ton/core'
 import { decodeObj } from 'algosdk'
-import { createPublicKey, verify as verifySignature } from 'crypto'
+import { createHash, createPublicKey, verify as verifySignature } from 'crypto'
 import { EdgeTransaction } from 'edge-core-js/types'
 import { base16, base32, base64 } from 'rfc4648'
 
@@ -10,8 +11,8 @@ import { toHex } from './fetchCaseFixtures'
 import { getFetchCaseAddresses } from './fetchCaseServers'
 
 // Readers of signed sends that use neither the engines nor the code that
-// signed, and the addresses that the sends go to. Only Algorand's msgpack is
-// read with the library that wrote it.
+// signed, and the addresses that the sends go to. Only Algorand's msgpack and
+// TON's cells are read with the library that wrote them.
 
 /** Throws for an odd digit and for anything that is not hex. */
 function fromHex(text: string): Uint8Array {
@@ -215,4 +216,79 @@ export function decodeFilecoin({ otherParams }: EdgeTransaction): unknown {
     recipient: readFilecoinAddress(To),
     signatureType: sigJson.Type
   }
+}
+
+// ---------------------------------------------------------------------
+// TON
+// ---------------------------------------------------------------------
+
+function readTonCell(boc: string): Cell {
+  return Cell.fromBoc(Buffer.from(base64.parse(boc)))[0]
+}
+
+/**
+ * Reads what `tonSend` leaves out of a v5r1 wallet's message: the raw expiry
+ * and the comment on the transfer.
+ */
+export function readTonBody(boc: string): { comment?: string; expiry: string } {
+  const slice = readTonCell(boc).beginParse()
+  slice.skip(64) // The opcode and the wallet id
+  const expiry = slice.loadUint(32).toString(16).padStart(8, '0')
+
+  const actions = slice.loadRef().beginParse()
+  actions.loadRef() // The actions before this one
+  const { body } = loadMessageRelaxed(actions.loadRef().beginParse())
+  const comment = body.beginParse()
+  if (comment.remainingBits === 0) return { comment: undefined, expiry }
+  if (comment.loadUint(32) !== 0) throw new Error('Not a comment')
+  return { comment: comment.loadStringTail(), expiry }
+}
+
+/**
+ * The hash of the cell that holds a new contract's code and data, which is also
+ * the contract's address.
+ */
+function hashTonStateInit(code: Cell, data: Cell): string {
+  const getDepth = (cell: Cell): Buffer => {
+    const out = Buffer.alloc(2)
+    out.writeUInt16BE(cell.depth())
+    return out
+  }
+  return createHash('sha256')
+    .update(
+      Buffer.concat([
+        // Two references, less than a byte of data, and the bits 00110, which
+        // say that there is code and data, with a 1 and zeros to fill the byte:
+        Buffer.from([2, 1, 0b00110100]),
+        getDepth(code),
+        getDepth(data),
+        code.hash(),
+        data.hash()
+      ])
+    )
+    .digest('hex')
+}
+
+/** As `hashTonStateInit`, for the two cells of a fee request. */
+export function hashTonInitCells(code: string, data: string): string {
+  return hashTonStateInit(readTonCell(code), readTonCell(data))
+}
+
+/** Reads a message to the network, which has a signed body inside. */
+export function decodeTonMessage(boc: string): unknown {
+  const { body, info, init } = loadMessage(readTonCell(boc).beginParse())
+  return {
+    body: toHex(body.hash()),
+    recipient: info.dest?.toString(),
+    stateInitHash:
+      init?.code == null || init.data == null
+        ? undefined
+        : hashTonStateInit(init.code, init.data),
+    type: info.type
+  }
+}
+
+/** The hash of a message, or of a signed body as `decodeTonMessage` gives it. */
+export function hashTonCell(boc: string): string {
+  return toHex(readTonCell(boc).hash())
 }
