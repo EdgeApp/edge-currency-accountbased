@@ -246,6 +246,8 @@ export class CurrencyEngine<
 
   /** The delays of the tasks a resync waits for only briefly, by name. */
   private readonly statusTasks = new Map<string, number>()
+  // How to make each task again, by name:
+  private readonly taskMakers = new Map<string, () => PeriodicTask>()
 
   walletId: string
   log: EdgeLog
@@ -1454,7 +1456,10 @@ export class CurrencyEngine<
     const onError = (error: unknown): void => {
       this.log(name + ': ' + String(error))
     }
-    const task = makePeriodicTask(callback, msGap, { onError })
+    const makeTask = (): PeriodicTask =>
+      makePeriodicTask(callback, msGap, { onError })
+    const task = makeTask()
+    this.taskMakers.set(name, makeTask)
     this.tasks.set(name, task)
     if (this.engineOn) task.start()
   }
@@ -1462,7 +1467,16 @@ export class CurrencyEngine<
   protected removeFromLoop(name: string): void {
     this.tasks.get(name)?.stop()
     this.tasks.delete(name)
+    this.taskMakers.delete(name)
     this.statusTasks.delete(name)
+  }
+
+  /** Leaves a run that hangs behind, so the task can start again without it. */
+  private replaceTask(name: string): void {
+    const makeTask = this.taskMakers.get(name)
+    if (makeTask == null) return
+    this.tasks.get(name)?.stop()
+    this.tasks.set(name, makeTask())
   }
 
   // Called by EthereumNetwork
@@ -1732,23 +1746,26 @@ export class CurrencyEngine<
           ...running
         ].join(', ')}`
       )
-      for (const [name, msGap] of this.statusTasks) {
-        this.tasks.get(name)?.stop()
-        this.setTask(name, msGap)
-      }
+      for (const name of this.statusTasks.keys()) this.replaceTask(name)
     }
 
     const stillRunning = new Error(
       'A sync pass is still running. Try the resync again.'
     )
+    const passes = new Set(this.tasks.keys())
     const settled = Promise.all(
-      [...this.tasks.values()].map(async task => await task.settled())
+      [...this.tasks].map(async ([name, task]) => {
+        await task.settled()
+        passes.delete(name)
+      })
     )
     try {
       await timeout(settled, this.settleTimeout, stillRunning)
     } catch (error: unknown) {
       if (error !== stillRunning || !this.dropsStalePasses) throw error
       this.log.warn('A sync pass is still running, so the resync goes on')
+      // It would keep its task from reading the history again:
+      for (const name of passes) this.replaceTask(name)
     }
   }
 

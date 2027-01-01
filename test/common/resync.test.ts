@@ -203,15 +203,21 @@ describe('resyncBlockchain', function () {
     const raw = engine as any
     raw.dropsStalePasses = true
     raw.settleTimeout = 5
-    raw.syncLoop = async () => await new Promise(() => {})
+    let passes = 0
+    raw.syncLoop = async () => {
+      ++passes
+      await new Promise(() => {})
+    }
     raw.addToLoop('syncLoop', 60000)
     await engine.startEngine()
     engine.addTransaction(null, makeTx({ tokenId: null }))
     engine.walletLocalData.lastAddressQueryHeight = 19000000
     await engine.save()
+    expect(passes).equals(1)
 
     await engine.resyncBlockchain()
     expect(warnings.join()).includes('still running')
+    expect(passes, 'the history is read again').equals(2)
     expect(await db(fixture).getTxs()).deep.equals([])
     expect(engine.transactionList).deep.equals({})
     expect(engine.walletLocalData.lastAddressQueryHeight).equals(0)
