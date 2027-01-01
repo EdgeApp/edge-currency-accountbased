@@ -163,6 +163,8 @@ export class CosmosEngine extends CurrencyEngine<
 > {
   networkInfo: CosmosNetworkInfo
   engineFetch: EdgeFetchFunction
+  /** True while this engine counts as a user of the tools' clients. */
+  private hasClient = false
   accountNumber: number
   sequence: number
   unconfirmedTransactionCache: {
@@ -173,6 +175,7 @@ export class CosmosEngine extends CurrencyEngine<
   /** Cached by `getArchiveClients`. */
   archiveClients: CosmosClients[] | undefined
 
+  protected readonly dropsStalePasses: boolean = true
   otherData!: CosmosWalletOtherData
   otherMethods: CosmosOtherMethods
   feeCache: Map<string, CosmosFee>
@@ -714,6 +717,7 @@ export class CosmosEngine extends CurrencyEngine<
   }
 
   async queryTransactions(): Promise<void> {
+    const { killCount } = this
     let progress = 0
     const clientsList: CosmosClients[] = []
     if (
@@ -751,6 +755,11 @@ export class CosmosEngine extends CurrencyEngine<
           query,
           clients
         )
+        // A resync may have cleared the state this pass continues from:
+        if (killCount !== this.killCount) {
+          this.sendTransactionEvents()
+          return
+        }
         if (
           newestTxid != null &&
           this.otherData[query]?.newestTxid !== newestTxid
@@ -780,6 +789,7 @@ export class CosmosEngine extends CurrencyEngine<
     queryString: (typeof txQueryStrings)[number],
     clients: CosmosClients
   ): Promise<{ newestTxid: string | undefined; lastTimestamp: number }> {
+    const { killCount } = this
     const txSearchParams = {
       query: `${queryString}='${this.walletInfo.keys.bech32Address}'`,
       per_page: TXS_PER_PAGE, // sdk default 50
@@ -804,12 +814,18 @@ export class CosmosEngine extends CurrencyEngine<
           ...txSearchParams,
           page
         })
+        if (killCount !== this.killCount) return { newestTxid, lastTimestamp }
 
         const newestTxidIndex = txs.findIndex(
           tx =>
             toHex(tx.hash).toUpperCase() ===
             this.otherData[queryString]?.newestTxid
         )
+
+        const saved = await this.readSavedTransactions(
+          txs.slice(newestTxidIndex + 1).map(tx => toHex(tx.hash).toUpperCase())
+        )
+        if (killCount !== this.killCount) return { newestTxid, lastTimestamp }
 
         for (let i = newestTxidIndex + 1; i < txs.length; i++) {
           const tx = txs[i]
@@ -829,9 +845,10 @@ export class CosmosEngine extends CurrencyEngine<
           }
           if (netBalanceChanges.length === 0) continue
           // Nothing to date or add for a transaction we already recorded:
-          if (this.hasConfirmedTx(txidHex, netBalanceChanges)) continue
+          if (this.hasConfirmedTx(txidHex, netBalanceChanges, saved)) continue
 
           const date = await this.queryBlockDate(clients, tx.height)
+          if (killCount !== this.killCount) return { newestTxid, lastTimestamp }
           if (date == null) {
             this.log.warn(
               `No node has block ${tx.height}, skipping tx ${txidHex}`
@@ -941,9 +958,14 @@ export class CosmosEngine extends CurrencyEngine<
 
   /**
    * True when every coin in the transaction is already recorded at a block
-   * height, which leaves nothing to date or add.
+   * height, which leaves nothing to date or add. `saved` has the stored
+   * copies, for a transaction that memory does not hold.
    */
-  hasConfirmedTx(txid: string, coins: CosmosCoin[]): boolean {
+  hasConfirmedTx(
+    txid: string,
+    coins: CosmosCoin[],
+    saved: EdgeTransaction[]
+  ): boolean {
     for (const coin of coins) {
       let tokenId: EdgeTokenId
       try {
@@ -954,8 +976,10 @@ export class CosmosEngine extends CurrencyEngine<
       // `addTransaction` keys the transaction map through `normalizeAddress`,
       // so an uppercase Cosmos txid only matches once normalized:
       const index = this.findTransaction(tokenId, normalizeAddress(txid))
-      if (index < 0) return false
-      const tx = this.transactionList[tokenId ?? '']?.[index]
+      const tx =
+        index < 0
+          ? saved.find(tx => tx.txid === txid && tx.tokenId === tokenId)
+          : this.transactionList[tokenId ?? '']?.[index]
       if (tx == null || tx.blockHeight <= 0) return false
     }
     return true
@@ -1154,22 +1178,29 @@ export class CosmosEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
+    const { killCount } = this
+    this.startRequested = true
     await this.tools.connectClient(this.engineFetch)
-    this.addToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
-    this.addToLoop('queryBlockheight', ACCOUNT_POLL_MILLISECONDS)
+    // The core stopped the engine during the connect, so it stays off:
+    if (killCount !== this.killCount) {
+      await this.tools.disconnectClient()
+      return
+    }
+    // The tools count the engines that use their clients, so hold only one:
+    if (this.hasClient) await this.tools.disconnectClient()
+    this.hasClient = true
+    this.addStatusToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBlockheight', ACCOUNT_POLL_MILLISECONDS)
     this.addToLoop('queryTransactions', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
   }
 
   async killEngine(): Promise<void> {
-    await this.tools.disconnectClient()
+    if (this.hasClient) {
+      this.hasClient = false
+      await this.tools.disconnectClient()
+    }
     await super.killEngine()
-  }
-
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
   }
 
   /**

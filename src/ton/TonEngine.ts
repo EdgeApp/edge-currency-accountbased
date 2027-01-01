@@ -118,6 +118,7 @@ export class TonEngine extends CurrencyEngine<
   }
 
   async queryTransactions(): Promise<void> {
+    const { killCount } = this
     // Transactions can only be queried newest to oldest.
     const clients = this.tools.getTonCenterClients()
 
@@ -141,6 +142,8 @@ export class TonEngine extends CurrencyEngine<
       try {
         const transactions: Awaited<ReturnType<TonClient['getTransactions']>> =
           await asyncWaterfall(funcs)
+        // A resync may have cleared the state this pass continues from:
+        if (killCount !== this.killCount) return
 
         let breakWhileLoop = false
         for (const tx of transactions) {
@@ -174,6 +177,9 @@ export class TonEngine extends CurrencyEngine<
       } catch (e) {
         this.log.warn('queryTransactions error:', e)
       }
+
+      // While the server fails, only this ends the pass of a stopped engine:
+      if (killCount !== this.killCount) return
     }
 
     this.archiveTransactions = false
@@ -269,15 +275,9 @@ export class TonEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
-    this.addToLoop('queryBalance', ADDRESS_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBalance', ADDRESS_POLL_MILLISECONDS)
     this.addToLoop('queryTransactions', ADDRESS_POLL_MILLISECONDS)
     await super.startEngine()
-  }
-
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
   }
 
   async getMaxSpendable(spendInfo: EdgeSpendInfo): Promise<string> {

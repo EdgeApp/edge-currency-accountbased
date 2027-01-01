@@ -339,6 +339,12 @@ export class ZanoEngine extends CurrencyEngine<
     this.otherData = asZanoWalletOtherData(raw)
   }
 
+  protected keepImportedOtherData(otherData: unknown): JsonObject | undefined {
+    // Without its epoch, a wallet already on this chain would be rebuilt:
+    const clean = asMaybe(asZanoWalletOtherData)(otherData)
+    if (clean != null) return { chainEpoch: clean.chainEpoch }
+  }
+
   async loadEngine(): Promise<void> {
     await super.loadEngine()
 
@@ -350,10 +356,6 @@ export class ZanoEngine extends CurrencyEngine<
         `Resyncing wallet from chain epoch ${this.otherData.chainEpoch} to ${ZANO_CHAIN_EPOCH}`
       )
       this.needsNativeStorageClear = true
-      // A wallet with a seen-tx checkpoint has not read its transaction
-      // files yet, and the save inside the clear would read them back in,
-      // so load them first for the clear to drop:
-      await this.loadTransactions()
       await this.clearBlockchainCache()
       // The base load already reported the cached balance, which belongs to
       // the abandoned chain, so report the cleared one in its place:
@@ -440,7 +442,9 @@ export class ZanoEngine extends CurrencyEngine<
       const page = await this.tools.zano.getTransactions(nativeId, offset)
       if (generation !== this.storeGeneration) return
       const transfers = page.transfers ?? []
-      transfers.forEach(this.processTransaction)
+      const saved = await this.readMissingTransactions(transfers)
+      if (generation !== this.storeGeneration) return
+      for (const tx of transfers) this.processTransaction(tx, saved)
 
       const lastItemIndex = page.last_item_index
       const totalTransfers = page.total_transfers
@@ -484,14 +488,51 @@ export class ZanoEngine extends CurrencyEngine<
       const pendingPage = await this.tools.zano.getTransactions(nativeId, 0)
       if (generation !== this.storeGeneration) return
       const pendingTransfers = pendingPage.transfers ?? []
-      pendingTransfers.forEach(this.processTransaction)
+      const saved = await this.readMissingTransactions(pendingTransfers)
+      if (generation !== this.storeGeneration) return
+      for (const tx of pendingTransfers) this.processTransaction(tx, saved)
     }
 
     this.sendTransactionEvents()
     this.syncTracker.updateHistoryRatio(1)
   }
 
-  processTransaction = (tx: RecentTransaction): void => {
+  /**
+   * The stored copies of the transfers that memory lacks for any asset they
+   * move. A synced wallet reads the same page on every pass, and after the
+   * first one memory has them all, so there is nothing to read.
+   */
+  private async readMissingTransactions(
+    transfers: RecentTransaction[]
+  ): Promise<EdgeTransaction[]> {
+    const missing = transfers.filter(tx => {
+      const groups = tx.subtransfers_by_pid ?? []
+      let assetIds = groups.flatMap(group =>
+        group.subtransfers.map(transfer => transfer.asset_id)
+      )
+      if (assetIds.length === 0) {
+        // The same fallback as `processTransaction`:
+        const { receive = [], spent = [] } = tx.employed_entries
+        assetIds = [...receive, ...spent].map(entry => entry.asset_id)
+      }
+      return assetIds.some(assetId => {
+        const tokenId =
+          assetId === this.networkInfo.nativeAssetId ? null : assetId
+        return (
+          // One with no name here never gets into memory:
+          this.getCurrencyCode(tokenId) != null &&
+          this.findTransaction(tokenId, tx.tx_hash.toLowerCase()) < 0
+        )
+      })
+    })
+    return await this.readSavedTransactions(missing.map(tx => tx.tx_hash))
+  }
+
+  /** `saved` has the stored copies, for one that memory does not hold. */
+  processTransaction = (
+    tx: RecentTransaction,
+    saved: EdgeTransaction[]
+  ): void => {
     const { comment, fee } = tx
 
     const memos: EdgeMemo[] = []
@@ -581,8 +622,7 @@ export class ZanoEngine extends CurrencyEngine<
       // memos forward rather than letting the rebuild erase them:
       let txMemos = memos
       if (isSend && paymentIds.size === 0) {
-        const saved = this.findSavedMemos(tokenId, tx.tx_hash)
-        if (saved != null) txMemos = saved
+        txMemos = this.findSavedMemos(tokenId, tx.tx_hash, saved) ?? memos
       }
 
       const edgeTransaction: EdgeTransaction = {
@@ -613,11 +653,15 @@ export class ZanoEngine extends CurrencyEngine<
    */
   private findSavedMemos(
     tokenId: EdgeTokenId,
-    txid: string
+    txid: string,
+    saved: EdgeTransaction[]
   ): EdgeMemo[] | undefined {
     const index = this.findTransaction(tokenId, txid.toLowerCase())
-    if (index < 0) return undefined
-    const memos = this.transactionList[tokenId ?? ''][index]?.memos
+    const known =
+      index < 0
+        ? saved.find(tx => tx.txid === txid && tx.tokenId === tokenId)
+        : this.transactionList[tokenId ?? ''][index]
+    const memos = known?.memos
     if (memos == null || memos.length === 0) return undefined
     return memos
   }
@@ -843,20 +887,22 @@ export class ZanoEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async resyncBlockchain(): Promise<void> {
-    this.needsNativeStorageClear = true
-    // The rebuilt wallet re-earns every height, so the store gates must not
-    // carry over: left in place they would skip the first store at the
-    // re-reached tip, and a kill in that window re-pays the full rescan.
-    this.lastStoreTime = 0
-    this.lastStoreHeight = 0
-    this.resetCatchupState()
-    this.storeGeneration += 1
-    this.nativeId.stop()
-    this.unlockedBalanceMap.clear()
-    await this.killEngine()
-    this.syncTracker.resetSync()
-    await this.clearBlockchainCache()
-    await this.startEngine()
+    await this.runRestartQueued(async () => {
+      this.needsNativeStorageClear = true
+      // The rebuilt wallet re-earns every height, so the store gates must not
+      // carry over: left in place they would skip the first store at the
+      // re-reached tip, and a kill in that window re-pays the full rescan.
+      this.lastStoreTime = 0
+      this.lastStoreHeight = 0
+      this.resetCatchupState()
+      this.storeGeneration += 1
+      this.nativeId.stop()
+      this.unlockedBalanceMap.clear()
+      await this.restartAround(async () => {
+        this.syncTracker.resetSync()
+        await this.clearBlockchainCache()
+      })
+    })
   }
 
   async killEngine(): Promise<void> {

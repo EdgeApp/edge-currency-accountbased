@@ -31,6 +31,7 @@ import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
 import {
   RetryCancelledError,
+  RetryResult,
   retryWithBackoff
 } from '../common/retryWithBackoff'
 import { makeTokenSyncTracker, TokenSyncTracker } from '../common/SyncTracker'
@@ -141,6 +142,17 @@ export class EthereumEngine extends CurrencyEngine<
   externalFeeProviders: FeeProviderFunction[]
   optimismRollupParams?: OptimismRollupParams
   private syncNetworkAbortController?: AbortController
+  /** Ends the retries of the sync a subscription asked for. */
+  private subscribedSyncAbortController?: AbortController
+  /** Counts those syncs, so an older one can tell that a newer one runs. */
+  private subscribedSyncCount = 0
+  /**
+   * The highest block a subscription asked for that no sync has reached yet,
+   * or 0. It outlives a sync that a pause, a resync, a newer sync or a failed
+   * request ends, because what comes next can ask for an older block.
+   */
+  private owedBlockHeight = 0
+  protected readonly dropsStalePasses = true
 
   constructor(
     env: PluginEnvironment<EthereumNetworkInfo>,
@@ -805,9 +817,9 @@ export class EthereumEngine extends CurrencyEngine<
       })
       .catch(() => this.warn('Error fetching fees from Info Server'))
       .finally(() => {
-        this.addToLoop('updateNetworkFees', feeUpdateFrequencyMs)
+        this.addStatusToLoop('updateNetworkFees', feeUpdateFrequencyMs)
       })
-    this.addToLoop('updateOptimismRollupParams', ROLLUP_FEE_PARAMS)
+    this.addStatusToLoop('updateOptimismRollupParams', ROLLUP_FEE_PARAMS)
     this.ethNetwork.start()
 
     // Start decoy address generation background routine if needed
@@ -843,6 +855,7 @@ export class EthereumEngine extends CurrencyEngine<
       this.syncNetworkAbortController.abort()
       this.syncNetworkAbortController = undefined
     }
+    this.subscribedSyncAbortController?.abort()
 
     await super.killEngine()
     this.ethNetwork.stop()
@@ -869,12 +882,6 @@ export class EthereumEngine extends CurrencyEngine<
     // Validate the user settings with our cleaner
     asEthereumUserSettings(userSettings)
     await super.changeUserSettings(userSettings)
-  }
-
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
   }
 
   async syncNetwork(opts: EdgeEngineSyncNetworkOptions): Promise<number> {
@@ -929,13 +936,16 @@ export class EthereumEngine extends CurrencyEngine<
     }
 
     const { needsSync = true } = subscribeParam
+    // A block that an earlier sync did not reach is still fetched, even if
+    // this update asks for nothing:
+    const isOwed = this.owedBlockHeight > 0
 
-    // If no sync is needed, then set the sync ratio to 100% and return.
+    // If no sync is needed, then set the sync ratio to 100%.
     if (!needsSync) {
       if (!this.syncComplete) {
         this.setOneHundoSyncRatio()
       }
-      return SYNC_NETWORK_INTERVAL
+      if (!isOwed) return SYNC_NETWORK_INTERVAL
     }
 
     // The blockheight from the network (change server)
@@ -944,8 +954,8 @@ export class EthereumEngine extends CurrencyEngine<
         ? parseInt(subscribeParam.checkpoint)
         : undefined
 
-    // Ignore updates that are from the mempool:
-    if (theirBlockheight == null) {
+    // Updates that are from the mempool ask for nothing:
+    if (theirBlockheight == null && !isOwed) {
       // TODO: Upgrade the network adapters for EVMs that support fetching
       // mempool transactions. Then we can change this routine to query for
       // the mempool until a transaction is found.
@@ -954,23 +964,7 @@ export class EthereumEngine extends CurrencyEngine<
 
     // Sync the network with exponential backoff retry logic
     try {
-      const retryResult = await retryWithBackoff(
-        async () => {
-          await this.ethNetwork.acquireUpdates()
-
-          // Check if we've caught up to the expected block height
-          if (theirBlockheight > this.walletLocalData.highestTxBlockHeight) {
-            // We haven't caught up yet, this is a retriable condition
-            throw new RetriableError(
-              `Blockheight not synced yet. Expected: ${theirBlockheight}, Current: ${this.walletLocalData.highestTxBlockHeight}`
-            )
-          }
-        },
-        {
-          maxRetries: 10, // Allow more retries for sync operations
-          isRetriableError: isKnownRetriableError
-        }
-      )
+      const retryResult = await this.syncToHeight(theirBlockheight ?? 0)
 
       // Log successful sync with retry info
       if (retryResult.attempts > 1) {
@@ -985,6 +979,71 @@ export class EthereumEngine extends CurrencyEngine<
     }
 
     return SYNC_NETWORK_INTERVAL
+  }
+
+  /**
+   * Makes passes until a whole one has reached a block height, and any higher
+   * one that an earlier sync still owes.
+   *
+   * A kill ends a pass early. When the engine comes back on, a whole pass is
+   * still owed, even if the height asks for nothing newer, because the core
+   * takes the return of this sync for the end of the one the restart asked
+   * for. When it stays off, for a pause or a logout, this sync ends: the next
+   * start subscribes again, and that sync takes over the height.
+   */
+  private async syncToHeight(blockHeight: number): Promise<RetryResult<void>> {
+    const syncCount = ++this.subscribedSyncCount
+    this.subscribedSyncAbortController?.abort()
+    if (blockHeight > this.owedBlockHeight) this.owedBlockHeight = blockHeight
+
+    while (true) {
+      if (syncCount !== this.subscribedSyncCount) {
+        throw new RetryCancelledError()
+      }
+      // An engine that has not started yet is off too, but was not killed:
+      if (!this.engineOn && this.killCount > 0) {
+        // A resync or a settings change turns it on again before it is done:
+        const isOn = await this.runRestartQueued(async () => this.engineOn)
+        if (!isOn) throw new RetryCancelledError()
+        continue
+      }
+      const { killCount } = this
+      const abortController = new AbortController()
+      this.subscribedSyncAbortController = abortController
+      try {
+        const retryResult = await retryWithBackoff(
+          async () => {
+            await this.ethNetwork.acquireUpdates()
+
+            // Check if we've caught up to the expected block height
+            const { highestTxBlockHeight } = this.walletLocalData
+            if (this.owedBlockHeight > highestTxBlockHeight) {
+              // We haven't caught up yet, this is a retriable condition
+              throw new RetriableError(
+                `Blockheight not synced yet. Expected: ${this.owedBlockHeight}, Current: ${highestTxBlockHeight}`
+              )
+            }
+          },
+          {
+            maxRetries: 10, // Allow more retries for sync operations
+            signal: abortController.signal,
+            isRetriableError: isKnownRetriableError
+          }
+        )
+        if (killCount === this.killCount) {
+          this.owedBlockHeight = 0
+          return retryResult
+        }
+      } catch (error: unknown) {
+        if (killCount === this.killCount) {
+          // The retries ran out at a server that answers without the block. It
+          // may never have it, so later syncs must not wait for it again. Any
+          // other error says nothing about the block, which stays owed:
+          if (error instanceof RetriableError) this.owedBlockHeight = 0
+          throw error
+        }
+      }
+    }
   }
 
   async getFreshAddress(): Promise<EdgeFreshAddress> {

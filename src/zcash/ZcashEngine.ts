@@ -25,6 +25,7 @@ import type {
 
 import { CurrencyEngine } from '../common/CurrencyEngine'
 import { PluginEnvironment } from '../common/innerPlugin'
+import { DATA_STORE_FILE, TRANSACTION_STORE_FILE } from '../common/types'
 import { cleanTxLogs, getOtherParams, matchJson } from '../common/utils'
 import type { ZcashIo, ZcashSynchronizer } from './zcashIo'
 import { isIronwoodMigrationSpend, mapMigrationStatus } from './zcashMigration'
@@ -110,13 +111,6 @@ export class ZcashEngine extends CurrencyEngine<
    */
   private synchronizerStartFailures = 0
   /**
-   * Runs settings changes and resyncs one at a time. A resync stops the
-   * engine without stopping the synchronizer, so a settings change landing
-   * in that window would read the engine as off and skip the restart onto
-   * the new server.
-   */
-  private restartQueue: Promise<void> = Promise.resolve()
-  /**
    * True for the span of `resyncBlockchain`, from before it tears the engine
    * down until the rewind has happened. While set, progress reports describe
    * the wallet the resync is discarding and must not reach the sync tracker,
@@ -149,6 +143,9 @@ export class ZcashEngine extends CurrencyEngine<
     makeSynchronizer: ZcashIo['makeSynchronizer']
   ) {
     super(env, tools, walletInfo, opts, makeZcashSyncTracker)
+    // Not just tidying: what these hold must not stay on disk until a resync.
+    // See `deleteAfterImport` in `CurrencyEngine`:
+    this.deleteAfterImport = [DATA_STORE_FILE, TRANSACTION_STORE_FILE]
     const { networkInfo } = env
     this.currentSettings = asZcashUserSettings(opts.userSettings ?? {})
     this.pluginId = this.currencyInfo.pluginId
@@ -219,6 +216,16 @@ export class ZcashEngine extends CurrencyEngine<
 
   setOtherData(raw: any): void {
     this.otherData = asZcashWalletOtherData(raw)
+  }
+
+  /**
+   * Leaves out the receive addresses of the old files, which must not reach
+   * the rows. This engine records none of its own.
+   */
+  protected prepareImportedTransaction(
+    transaction: EdgeTransaction
+  ): EdgeTransaction {
+    return { ...transaction, ourReceiveAddresses: [] }
   }
 
   initData(): void {
@@ -615,16 +622,6 @@ export class ZcashEngine extends CurrencyEngine<
   }
 
   /**
-   * Runs `task` after every earlier settings change or resync has finished,
-   * surfacing its error to this caller only.
-   */
-  private async runRestartQueued(task: () => Promise<void>): Promise<void> {
-    const run = this.restartQueue.then(task)
-    this.restartQueue = run.catch(() => {})
-    await run
-  }
-
-  /**
    * Parks the sync task for `delay` ms, or until a restart releases it, so a
    * restart onto another server tries that server at once. The timer
    * resolves with 0 so the sync task retries right away, where a restart
@@ -706,6 +703,11 @@ export class ZcashEngine extends CurrencyEngine<
     })
   }
 
+  /** A data dump shows this in place of the public key. */
+  protected getDumpPublicKey(): string {
+    return '***'
+  }
+
   async clearBlockchainCache(): Promise<void> {
     await super.clearBlockchainCache()
   }
@@ -740,37 +742,39 @@ export class ZcashEngine extends CurrencyEngine<
       // early rescan progress - and a status transition cannot bound it either,
       // since iOS suppresses the synchronizer's post-rescan SYNCED entirely.
       this.rescanSettling = true
-      let synchronizer: ZcashSynchronizer | undefined
       try {
         // A start still in flight opened the wallet file this resync
         // discards. Have it stopped rather than installed, so the next start
         // reads the cleared cache and rebuilds from the seed:
         if (this.synchronizerStarting != null) this.bumpSynchronizerGeneration()
         // Don't bother stopping and restarting the synchronizer for a resync
-        await super.killEngine()
-        await this.clearBlockchainCache()
-        await this.startEngine()
-        synchronizer = this.synchronizer
+        await this.restartAround(
+          async () => await this.clearBlockchainCache(),
+          async () => await super.killEngine()
+        )
+      } finally {
+        // A clear that fails has emptied the memory by then, so the history
+        // has to be read again either way:
+        const { synchronizer } = this
         try {
           await synchronizer?.rescan()
         } catch (e: any) {
           this.warn('resyncBlockchain failed: ', e)
         }
-      } finally {
-        // Unconditionally, including the paths that never reach the rewind: a
-        // throw from the calls above, or no synchronizer to rescan. Leaving this
-        // armed would swallow every report for the rest of the session.
+        // Unconditionally, including with no synchronizer to rescan. Leaving
+        // this armed would swallow every report for the rest of the session.
         this.rescanSettling = false
+        // With no synchronizer to rescan (an invalid custom entry, a server
+        // that failed to start, or a start this resync discarded), the cleared
+        // cache leaves the SDK marked uninitialized, so the next synchronizer
+        // syncNetwork builds starts the wallet over from the seed. Marking it
+        // initialized here would have that synchronizer open the old wallet
+        // file without a rewind:
+        if (synchronizer != null) {
+          this.initData()
+          this.synchronizerStatus = 'SYNCING'
+        }
       }
-      // With no synchronizer to rescan (an invalid custom entry, a server
-      // that failed to start, or a start this resync discarded), the cleared
-      // cache leaves the SDK marked uninitialized, so the next synchronizer
-      // syncNetwork builds starts the wallet over from the seed. Marking it
-      // initialized here would have that synchronizer open the old wallet
-      // file without a rewind:
-      if (synchronizer == null) return
-      this.initData()
-      this.synchronizerStatus = 'SYNCING'
     })
   }
 

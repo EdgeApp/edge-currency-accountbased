@@ -264,8 +264,20 @@ export class XrpEngine extends CurrencyEngine<
     await this.checkAccountInnerLoop()
   }
 
+  /**
+   * Opens the connection again after a request failed. Every wallet shares it,
+   * and since a pause or a resync it can be a new one that works. So a pass
+   * from before one leaves it alone, and gets false.
+   */
+  private async reconnectApi(killCount: number): Promise<boolean> {
+    if (killCount !== this.killCount) return false
+    await this.tools.reconnectApi()
+    return true
+  }
+
   // Poll on the blockheight
   async checkServerInfoInnerLoop(): Promise<void> {
+    const { killCount } = this
     try {
       const response = await this.tools.rippleApi.request({ command: 'fee' })
       this.otherData.recommendedFee = response.result.drops.open_ledger_fee
@@ -276,7 +288,7 @@ export class XrpEngine extends CurrencyEngine<
           e
         )}. Using default fee.`
       )
-      await this.tools.reconnectApi()
+      if (!(await this.reconnectApi(killCount))) return
       if (this.otherData.recommendedFee !== this.networkInfo.defaultFee) {
         this.otherData.recommendedFee = this.networkInfo.defaultFee
         this.walletLocalDataDirty = true
@@ -294,7 +306,7 @@ export class XrpEngine extends CurrencyEngine<
       this.updateBlockHeight(blockHeight)
     } catch (e: any) {
       this.error(`Error fetching height: `, e)
-      await this.tools.reconnectApi()
+      await this.reconnectApi(killCount)
     }
   }
 
@@ -548,11 +560,11 @@ export class XrpEngine extends CurrencyEngine<
             log(`Unknown denom ${currency}`)
             continue
           }
-          const nativeAmount = mul(value, denom.multiplier)
+          const nativeAmount = toFixed(mul(value, denom.multiplier), 0, 0)
           let isSend = false
           let networkFee = '0'
           const ourReceiveAddresses: string[] = []
-          if (lt(nativeAmount, '0')) {
+          if (lt(value, '0')) {
             isSend = true
             networkFee = Fee ?? '0'
           } else {
@@ -592,11 +604,13 @@ export class XrpEngine extends CurrencyEngine<
           const denom = this.getDenomination(tokenId)
           if (denom == null) continue
 
-          const nativeAmount = mul(value, denom.multiplier)
+          // An issued currency can have more decimals than its denomination,
+          // and a native amount is whole:
+          const nativeAmount = toFixed(mul(value, denom.multiplier), 0, 0)
           let isSend = false
           const ourReceiveAddresses: string[] = []
 
-          if (lt(nativeAmount, '0')) {
+          if (lt(value, '0')) {
             isSend = true
           } else {
             ourReceiveAddresses.push(publicAddress)
@@ -625,6 +639,7 @@ export class XrpEngine extends CurrencyEngine<
   }
 
   async checkTransactionsInnerLoop(): Promise<void> {
+    const { killCount } = this
     const blockHeight = this.walletLocalData.blockHeight
     const address = this.walletLocalData.publicKey
     let startBlock: number = -1 // A value of -1 instructs the server to use the earliest validated ledger version available
@@ -667,12 +682,13 @@ export class XrpEngine extends CurrencyEngine<
       this.syncTracker.setHistoryRatios([null, ...this.enabledTokenIds], 1)
     } catch (e: any) {
       this.error(`Error fetching transactions: `, e)
-      await this.tools.reconnectApi()
+      await this.reconnectApi(killCount)
     }
   }
 
   // Check all account balance and other relevant info
   async checkAccountInnerLoop(): Promise<void> {
+    const { killCount } = this
     const address = this.walletLocalData.publicKey
     const newUnactivatedTokenIds: string[] = []
 
@@ -746,7 +762,7 @@ export class XrpEngine extends CurrencyEngine<
         })
       } else {
         this.error(`Error fetching address info: `, e)
-        await this.tools.reconnectApi()
+        await this.reconnectApi(killCount)
         return
       }
     }
@@ -770,19 +786,31 @@ export class XrpEngine extends CurrencyEngine<
   // ****************************************************************************
 
   async startEngine(): Promise<void> {
+    const { killCount } = this
+    this.startRequested = true
     try {
       await this.tools.connectApi(this.walletId)
     } catch (e: unknown) {
       this.log.error(`Error connecting to server `, String(e))
       setTimeout(() => {
-        if (this.engineOn) {
+        // A kill ends this start, and any later start has its own retry:
+        if (killCount === this.killCount) {
           this.startEngine().catch(e => console.log(e.message))
         }
       }, 10000)
       return
     }
-    this.addToLoop('checkServerInfoInnerLoop', BLOCKHEIGHT_POLL_MILLISECONDS)
-    this.addToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
+    // The core stopped the engine during the connect, so it stays off. A
+    // newer start shares this connection, and keeps it:
+    if (killCount !== this.killCount) {
+      if (!this.startRequested) await this.tools.disconnectApi(this.walletId)
+      return
+    }
+    this.addStatusToLoop(
+      'checkServerInfoInnerLoop',
+      BLOCKHEIGHT_POLL_MILLISECONDS
+    )
+    this.addStatusToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
     this.addToLoop('checkTransactionsInnerLoop', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
   }
@@ -790,12 +818,6 @@ export class XrpEngine extends CurrencyEngine<
   async killEngine(): Promise<void> {
     await super.killEngine()
     await this.tools.disconnectApi(this.walletId)
-  }
-
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
   }
 
   async getMaxSpendable(spendInfo: EdgeSpendInfo): Promise<string> {
@@ -1168,7 +1190,7 @@ export class XrpEngine extends CurrencyEngine<
             `SUCCESS activateWallet.approve()\n${cleanTxLogs(edgeTransaction)}`
           )
           transactions.push(edgeTransaction)
-          await this.saveTx(edgeTransaction)
+          await wallet.saveTx(edgeTransaction)
         }
         return { transactions }
       },

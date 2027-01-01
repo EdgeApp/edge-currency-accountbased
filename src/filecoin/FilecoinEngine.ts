@@ -110,8 +110,8 @@ export class FilecoinEngine extends CurrencyEngine<
 
   async startEngine(): Promise<void> {
     this.initData()
-    this.addToLoop('checkBalance', ACCOUNT_POLL_MILLISECONDS)
-    this.addToLoop('checkBlockHeight', BLOCKCHAIN_POLL_MILLISECONDS)
+    this.addStatusToLoop('checkBalance', ACCOUNT_POLL_MILLISECONDS)
+    this.addStatusToLoop('checkBlockHeight', BLOCKCHAIN_POLL_MILLISECONDS)
     this.addToLoop('checkTransactions', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
   }
@@ -132,12 +132,6 @@ export class FilecoinEngine extends CurrencyEngine<
 
   async clearBlockchainCache(): Promise<void> {
     await super.clearBlockchainCache()
-  }
-
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
   }
 
   async getFreshAddress(): Promise<EdgeFreshAddress> {

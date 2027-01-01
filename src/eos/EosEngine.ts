@@ -383,6 +383,7 @@ export class EosEngine extends CurrencyEngine<
     currencyCode: string
   ): Promise<void> {
     if (!CHECK_TXS_FULL_NODES) throw new Error('Dont use full node API')
+    const { killCount } = this
     const limit = 10
     let skip = 0
     let finish = false
@@ -403,6 +404,7 @@ export class EosEngine extends CurrencyEngine<
         'getOutgoingTransactions',
         params
       )
+      if (killCount !== this.killCount) return
       let actions = []
       // if the actions array is not empty, then set the actions variable
       if (actionsObject.actions != null && actionsObject.actions.length > 0) {
@@ -448,6 +450,7 @@ export class EosEngine extends CurrencyEngine<
 
     let newHighestTxHeight = this.otherData.highestTxHeight[currencyCode] ?? 0
 
+    const { killCount } = this
     const limit = 10
     let skip = 0
     let finish = false
@@ -469,6 +472,7 @@ export class EosEngine extends CurrencyEngine<
       }
       const actionsObject: HyperionGetTransactionResponse =
         await this.multicastServers('getIncomingTransactions', params)
+      if (killCount !== this.killCount) return
       let actions = []
       // sort transactions by block height (blockNum) since they can be out of order
       actionsObject.actions.sort((a, b) => b.block_num - a.block_num)
@@ -511,6 +515,8 @@ export class EosEngine extends CurrencyEngine<
     if (!this.accountNameChecked) {
       return
     }
+    // A long pass ends when the engine stops, since a resync waits for it:
+    const { killCount } = this
     const acct = this.otherData.accountName
 
     for (const tokenId of [null, ...this.enabledTokenIds]) {
@@ -520,6 +526,7 @@ export class EosEngine extends CurrencyEngine<
           : this.allTokensMap[tokenId].currencyCode
       try {
         await this.checkIncomingTransactions(acct, currencyCode)
+        if (killCount !== this.killCount) return
         await this.checkOutgoingTransactions(acct, currencyCode)
       } catch (e: any) {
         // Unactivated accounts can continue to update status
@@ -531,6 +538,7 @@ export class EosEngine extends CurrencyEngine<
           return
         }
       }
+      if (killCount !== this.killCount) return
 
       this.syncTracker.updateHistoryRatio(tokenId, 1)
       this.sendTransactionEvents()
@@ -759,6 +767,7 @@ export class EosEngine extends CurrencyEngine<
 
   // Check all account balance and other relevant info
   async checkAccountInnerLoop(): Promise<void> {
+    const { killCount } = this
     const publicKey = this.walletLocalData.publicKey
     try {
       if (bogusAccounts[this.otherData.accountName ?? '']) {
@@ -789,6 +798,9 @@ export class EosEngine extends CurrencyEngine<
     }
 
     try {
+      // A resync clears the name, which does not mean there is no account:
+      if (killCount !== this.killCount) return
+
       // If account name still doesn't exist, set new wallet default values and return
       if (this.otherData.accountName === '') {
         for (const tokenId of [null, ...this.enabledTokenIds]) {
@@ -803,6 +815,7 @@ export class EosEngine extends CurrencyEngine<
           'getCurrencyBalance',
           tokenId ?? 'eosio.token'
         )
+        if (killCount !== this.killCount) return
         const nativeAmount = results[0]?.units?.toString() ?? '0'
         this.updateBalance(tokenId, nativeAmount)
       }
@@ -928,16 +941,13 @@ export class EosEngine extends CurrencyEngine<
   // This routine is called once a wallet needs to start querying the network
   async startEngine(): Promise<void> {
     this.accountNameChecked = this.otherData.accountName !== ''
-    this.addToLoop('checkBlockchainInnerLoop', BLOCKCHAIN_POLL_MILLISECONDS)
-    this.addToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
+    this.addStatusToLoop(
+      'checkBlockchainInnerLoop',
+      BLOCKCHAIN_POLL_MILLISECONDS
+    )
+    this.addStatusToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
     this.addToLoop('checkTransactionsInnerLoop', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
-  }
-
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
   }
 
   async getFreshAddress(): Promise<

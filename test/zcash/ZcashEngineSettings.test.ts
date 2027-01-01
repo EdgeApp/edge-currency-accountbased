@@ -1,9 +1,19 @@
 import { expect } from 'chai'
-import { EdgeCurrencyEngineOptions, JsonObject, makeFakeIo } from 'edge-core-js'
+import { Disklet } from 'disklet'
+import {
+  EdgeCurrencyEngineOptions,
+  EdgeIo,
+  EdgeTxDatabase,
+  JsonObject,
+  makeFakeIo,
+  makeMemoryTxDatabase
+} from 'edge-core-js'
 import { describe, it } from 'mocha'
 import type { InitializerConfig } from 'zcash-native'
 
+import { IMPORT_KEY } from '../../src/common/importFromDisklet'
 import { PluginEnvironment } from '../../src/common/innerPlugin'
+import { DATA_STORE_FILE, TRANSACTION_STORE_FILE } from '../../src/common/types'
 import { ZcashEngine } from '../../src/zcash/ZcashEngine'
 import { currencyInfo, networkInfo } from '../../src/zcash/zcashInfo'
 import type { ZcashSynchronizer } from '../../src/zcash/zcashIo'
@@ -16,6 +26,8 @@ import {
 import { expectRejection } from '../expectRejection'
 import { fakeEngineCallbacks } from '../fake/fakeEngineCallbacks'
 import { makeRecordingLog } from '../fake/fakeLog'
+import { makeReadOnlyDisklet } from '../fake/fakeStorage'
+import { makeDeferred } from '../fake/makeDeferred'
 
 const MNEMONIC = 'fake mnemonic words'
 const BIRTHDAY = 2000000
@@ -23,21 +35,6 @@ const BIRTHDAY = 2000000
 const PRIVATE_KEYS = {
   zcashMnemonic: MNEMONIC,
   zcashBirthdayHeight: BIRTHDAY
-}
-
-interface Deferred<T> {
-  promise: Promise<T>
-  resolve: (value: T) => void
-  reject: (error: unknown) => void
-}
-
-function makeDeferred<T>(): Deferred<T> {
-  const deferred: Partial<Deferred<T>> = {}
-  deferred.promise = new Promise<T>((resolve, reject) => {
-    deferred.resolve = resolve
-    deferred.reject = reject
-  })
-  return deferred as Deferred<T>
 }
 
 async function waitUntil(check: () => boolean): Promise<void> {
@@ -104,11 +101,52 @@ interface TestEngine {
   errors: string[]
 }
 
+async function makeZcashDatabase(): Promise<EdgeTxDatabase> {
+  return await makeMemoryTxDatabase({
+    walletId: 'wallet-1',
+    pluginId: 'zcash'
+  })
+}
+
+/** The files an older version of the app left, with one transaction. */
+async function writeOldFiles(
+  disklet: Disklet,
+  ourReceiveAddresses: string[] = []
+): Promise<void> {
+  await disklet.setText(
+    DATA_STORE_FILE,
+    JSON.stringify({ blockHeight: 2000100 })
+  )
+  await disklet.setText(
+    TRANSACTION_STORE_FILE,
+    JSON.stringify({
+      '': [
+        {
+          blockHeight: 2000050,
+          currencyCode: 'ZEC',
+          date: 1690000000,
+          isSend: false,
+          memos: [],
+          nativeAmount: '1000',
+          networkFee: '1000',
+          networkFees: [],
+          ourReceiveAddresses,
+          signedTx: '',
+          tokenId: null,
+          txid: 'aa',
+          walletId: 'wallet-1'
+        }
+      ]
+    })
+  )
+}
+
 async function makeEngine(
   userSettings: JsonObject | undefined,
-  makeSynchronizer: (config: InitializerConfig) => Promise<ZcashSynchronizer>
+  makeSynchronizer: (config: InitializerConfig) => Promise<ZcashSynchronizer>,
+  fakeIo: EdgeIo & { disklet: Disklet } = makeFakeIo(),
+  txDatabase?: EdgeTxDatabase
 ): Promise<TestEngine> {
-  const fakeIo = makeFakeIo()
   const { log, warnings, errors } = makeRecordingLog()
   const configs: InitializerConfig[] = []
 
@@ -118,7 +156,8 @@ async function makeEngine(
     enabledTokenIds: [],
     log,
     userSettings,
-    walletLocalDisklet: fakeIo.disklet,
+    legacyDisklet: makeReadOnlyDisklet(fakeIo.disklet),
+    txDatabase: txDatabase ?? (await makeZcashDatabase()),
     walletLocalEncryptedDisklet: fakeIo.disklet,
     walletSettings: {}
   }
@@ -150,6 +189,7 @@ async function makeEngine(
   )
   await engine.loadEngine()
   engine.engineOn = true
+  engine.startRequested = true
   return { engine, configs, warnings, errors }
 }
 
@@ -160,6 +200,7 @@ async function makeEngine(
 function stubStartEngine(engine: ZcashEngine): void {
   engine.startEngine = async () => {
     engine.engineOn = true
+    engine.startRequested = true
   }
 }
 
@@ -487,6 +528,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
           await waitUntil(() => engine.stopSyncing != null)
           await engine.killEngine()
           engine.engineOn = true
+          engine.startRequested = true
           expect(await sync).equals(1000)
         }
 
@@ -515,6 +557,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
       await engine.killEngine()
       engine.currentSettings = customOff
       engine.engineOn = true
+      engine.startRequested = true
       pending.resolve(late.synchronizer)
 
       expect(await sync).equals(1000)
@@ -552,6 +595,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
       await waitUntil(() => configs.length === 1)
       await engine.killEngine()
       engine.engineOn = true
+      engine.startRequested = true
       pending.resolve(late.synchronizer)
 
       expect(await sync).equals(1000)
@@ -591,6 +635,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
       await waitUntil(() => configs.length === 1)
       await engine.killEngine()
       engine.engineOn = true
+      engine.startRequested = true
       const second = engine.syncNetwork({ privateKeys: PRIVATE_KEYS })
       await new Promise(resolve => setTimeout(resolve, 1))
       pending.resolve(late.synchronizer)
@@ -633,6 +678,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
       // A restart (a settings change, for one) starts the backoff over:
       await engine.killEngine()
       engine.engineOn = true
+      engine.startRequested = true
       const sync = engine.syncNetwork({ privateKeys: PRIVATE_KEYS })
       await waitUntil(() => engine.stopSyncing != null)
       expect(warnings.at(-1)).equals(
@@ -670,6 +716,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
       await waitUntil(() => configs.length === 1)
       await engine.killEngine()
       engine.engineOn = true
+      engine.startRequested = true
       pending.reject(new Error('connection refused'))
 
       expect(await sync).equals(1000)
@@ -691,6 +738,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
       await waitUntil(() => fake.shieldCalls === 1)
       await engine.killEngine()
       engine.engineOn = true
+      engine.startRequested = true
       shield.resolve('shield-txid')
 
       expect(await sync).equals(1000)
@@ -730,6 +778,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
       await waitUntil(() => fake.subscribeCalls === 1)
       await engine.killEngine()
       engine.engineOn = true
+      engine.startRequested = true
       subscribed.resolve(undefined)
 
       expect(await sync).equals(1000)
@@ -771,6 +820,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
         out.events.push('start start')
         await new Promise(resolve => setTimeout(resolve, 1))
         engine.engineOn = true
+        engine.startRequested = true
         ++out.restarts
         out.events.push(
           `start end ${engine.currentSettings.customServers.join()}`
@@ -885,6 +935,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
       let starts = 0
       engine.startEngine = async () => {
         engine.engineOn = true
+        engine.startRequested = true
         ++starts
       }
       const clearing = makeDeferred<undefined>()
@@ -922,6 +973,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
       let starts = 0
       engine.startEngine = async () => {
         engine.engineOn = true
+        engine.startRequested = true
         ++starts
       }
       let clears = 0
@@ -986,6 +1038,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
       const startEngine = engine.startEngine
       engine.startEngine = async () => {
         engine.engineOn = true
+        engine.startRequested = true
         throw new Error('start failed')
       }
       await expectRejection(
@@ -1000,7 +1053,164 @@ describe('ZcashEngine custom lightwalletd server', function () {
     })
   })
 
+  it('moves the old files into rows', async function () {
+    const fakeIo = makeFakeIo()
+    const { disklet } = fakeIo
+    const address = 'old-address'
+    await writeOldFiles(disklet, [address])
+    const { engine } = await makeEngine(
+      customOff,
+      async () => makeFakeSynchronizer().synchronizer,
+      fakeIo
+    )
+    expect(await disklet.list('txEngineFolder')).deep.equals({})
+    expect(engine.walletLocalData.blockHeight).equals(2000100)
+    const [tx] = await engine.getTransactions({ tokenId: null })
+    expect(tx.txid).equals('aa')
+    expect(tx.ourReceiveAddresses).deep.equals([])
+
+    const { txDatabase } = engine
+    if (txDatabase == null) throw new Error('Missing database')
+    const rows = [
+      await txDatabase.getTxs(),
+      await txDatabase.findRows('txDetail', {})
+    ]
+    expect(JSON.stringify(rows)).includes('"aa"').and.not.includes(address)
+  })
+
+  it('deletes the old files only once their rows are stored', async function () {
+    const fakeIo = makeFakeIo()
+    const { disklet } = fakeIo
+    await writeOldFiles(disklet)
+    const oldFiles = await disklet.list('txEngineFolder')
+    expect(Object.keys(oldFiles)).has.members([
+      DATA_STORE_FILE,
+      TRANSACTION_STORE_FILE
+    ])
+
+    // Looks at the disk right before and after each write, and at the delete:
+    const txDatabase = await makeZcashDatabase()
+    const { batchWrite } = txDatabase
+    let writes = 0
+    txDatabase.batchWrite = async ops => {
+      expect(await disklet.list('txEngineFolder')).deep.equals(oldFiles)
+      await batchWrite(ops)
+      expect(await disklet.list('txEngineFolder')).deep.equals(oldFiles)
+      ++writes
+    }
+    // An error thrown from the delete would only be logged, so note what it
+    // finds instead:
+    const deletes: Array<{ path: string; isStored: boolean }> = []
+    const checkStored = async (): Promise<boolean> => {
+      const [meta] = await txDatabase.getRows([
+        { table: 'meta', keys: [IMPORT_KEY] }
+      ])
+      const txs = await txDatabase.getTxs()
+      return meta.rows[0] != null && txs.length === 1 && txs[0].txid === 'aa'
+    }
+    const watched: Disklet = {
+      ...disklet,
+      async delete(path) {
+        const isStored = await checkStored().catch(() => false)
+        deletes.push({ path, isStored })
+        await disklet.delete(path)
+      }
+    }
+    await makeEngine(
+      customOff,
+      async () => makeFakeSynchronizer().synchronizer,
+      { ...fakeIo, disklet: watched },
+      txDatabase
+    )
+    expect(writes).greaterThan(0)
+    expect(deletes).has.deep.members([
+      { path: DATA_STORE_FILE, isStored: true },
+      { path: TRANSACTION_STORE_FILE, isStored: true }
+    ])
+    expect(await disklet.list('txEngineFolder')).deep.equals({})
+  })
+
+  it('keeps the old files when their import fails', async function () {
+    const fakeIo = makeFakeIo()
+    const { disklet } = fakeIo
+    await writeOldFiles(disklet)
+    const oldFiles = await disklet.list('txEngineFolder')
+    const oldText = await disklet.getText(DATA_STORE_FILE)
+
+    const txDatabase = await makeZcashDatabase()
+    const { batchWrite } = txDatabase
+    txDatabase.batchWrite = async () => {
+      throw new Error('disk I/O error')
+    }
+    const start = async (): Promise<TestEngine> =>
+      await makeEngine(
+        customOff,
+        async () => makeFakeSynchronizer().synchronizer,
+        fakeIo,
+        txDatabase
+      )
+    await expectRejection(start(), 'Error: disk I/O error')
+    expect(await disklet.list('txEngineFolder')).deep.equals(oldFiles)
+    expect(await disklet.getText(DATA_STORE_FILE)).equals(oldText)
+
+    // The next start imports them:
+    txDatabase.batchWrite = batchWrite
+    const { engine } = await start()
+    const [tx] = await engine.getTransactions({ tokenId: null })
+    expect(tx.txid).equals('aa')
+    expect(await disklet.list('txEngineFolder')).deep.equals({})
+  })
+
+  it('masks the public key in a data dump', async function () {
+    const { engine } = await makeEngine(
+      customOff,
+      async () => makeFakeSynchronizer().synchronizer
+    )
+    const dump = await engine.dumpData()
+    expect(JSON.stringify(dump)).not.includes('zcash-viewing-key')
+    expect(engine.walletLocalData.publicKey).equals('zcash-viewing-key')
+  })
+
   describe('resyncBlockchain', function () {
+    it('stays off when the core stops the engine during the clear', async function () {
+      const fake = makeFakeSynchronizer()
+      const { engine } = await makeEngine(
+        customOff,
+        async () => fake.synchronizer
+      )
+      engine.synchronizer = fake.synchronizer
+      let starts = 0
+      engine.startEngine = async () => {
+        ++starts
+      }
+      engine.clearBlockchainCache = async () => {
+        await engine.killEngine()
+      }
+      await engine.resyncBlockchain()
+      expect(starts).equals(0)
+      expect(engine.engineOn).equals(false)
+    })
+
+    it('reads the history again when the clear fails', async function () {
+      const fake = makeFakeSynchronizer()
+      const { engine } = await makeEngine(
+        customOff,
+        async () => fake.synchronizer
+      )
+      engine.synchronizer = fake.synchronizer
+      engine.synchronizerStatus = 'SYNCED'
+      stubStartEngine(engine)
+      engine.clearBlockchainCache = async () => {
+        throw new Error('disk full')
+      }
+      await expectRejection(engine.resyncBlockchain(), 'Error: disk full')
+      expect(fake.rescanCalls).equals(1)
+      expect(engine.synchronizerStatus).equals('SYNCING')
+      expect(engine.otherData.isSdkInitializedOnDisk).equals(true)
+      expect(engine.rescanSettling).equals(false)
+      expect(engine.engineOn).equals(true)
+    })
+
     it('clears the cache of a stopped engine without starting it', async function () {
       const { engine, configs, warnings } = await makeEngine(
         customOff,
@@ -1012,6 +1222,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
       let starts = 0
       engine.startEngine = async () => {
         engine.engineOn = true
+        engine.startRequested = true
         ++starts
       }
 
@@ -1025,6 +1236,7 @@ describe('ZcashEngine custom lightwalletd server', function () {
 
       // The next start rebuilds the wallet from the seed:
       engine.engineOn = true
+      engine.startRequested = true
       await syncUntilParked(engine)
       expect(configs.map(config => config.newWallet)).deep.equals([true])
     })

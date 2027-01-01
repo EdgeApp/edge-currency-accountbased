@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- changed: Store wallet transactions and engine state in the core's transaction database
+- changed: Import existing wallet files into the database on first start
+- changed: Require edge-core-js v2.57.0 or later
+- changed: (Pirate, Zcash) Data dumps mask the public key
+- fixed: (Ripple) Report whole native amounts for token transactions
+- fixed: (Sui) Report the network fee of a token transaction in SUI, not in the token
+
 ## 4.111.1 (2026-12-26)
 
 - added: Mason workflow that packs a commit of this package, so the app can be tested with it before a release. The published library behaves the same.

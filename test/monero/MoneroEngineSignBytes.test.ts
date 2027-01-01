@@ -2,7 +2,8 @@ import { assert } from 'chai'
 import {
   EdgeCurrencyEngineCallbacks,
   EdgeCurrencyEngineOptions,
-  makeFakeIo
+  makeFakeIo,
+  makeMemoryTxDatabase
 } from 'edge-core-js'
 import { describe, it } from 'mocha'
 
@@ -17,6 +18,7 @@ import {
 } from '../../src/monero/moneroTypes'
 import { expectRejection } from '../expectRejection'
 import { fakeLog } from '../fake/fakeLog'
+import { makeReadOnlyDisklet } from '../fake/fakeStorage'
 
 const MNEMONIC = 'fake mnemonic words'
 const SIGNATURE = 'SigV2fake'
@@ -63,7 +65,11 @@ async function makeEngine(calls: SignCall[]): Promise<MoneroEngine> {
     enabledTokenIds: [],
     log: fakeLog,
     userSettings: {},
-    walletLocalDisklet: fakeIo.disklet,
+    legacyDisklet: makeReadOnlyDisklet(fakeIo.disklet),
+    txDatabase: await makeMemoryTxDatabase({
+      walletId: 'wallet-1',
+      pluginId: 'monero'
+    }),
     walletLocalEncryptedDisklet: fakeIo.disklet,
     walletSettings: {}
   }

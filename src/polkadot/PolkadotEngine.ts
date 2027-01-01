@@ -33,6 +33,7 @@ import {
   getOtherParams,
   makeEngineFetch,
   makeMutex,
+  matchJson,
   snooze
 } from '../common/utils'
 import { PolkadotTools } from './PolkadotTools'
@@ -249,6 +250,13 @@ export class PolkadotEngine extends CurrencyEngine<
   }
 
   async queryLiberlandTransactions(): Promise<void> {
+    // A long pass ends when the engine stops, since a resync waits for it.
+    // These ids do not end a pass early yet. Each transaction read replaces
+    // the id the next one is compared with, so every pass reads the whole
+    // history. Only a pass that gets to the end stores them, so one that a
+    // resync overtakes cannot put them back into the cleared state:
+    const { killCount } = this
+    const newestTxid = { ...this.otherData.newestTxid }
     let hasNextPage = true
     let endCursor = null
     let processedCount = 0
@@ -318,6 +326,7 @@ export class PolkadotEngine extends CurrencyEngine<
             cursor: endCursor
           }
         )
+        if (killCount !== this.killCount) return
         const cleanTransfersResponse =
           asLiberlandTransfersResponse(transfersResponse)
 
@@ -338,14 +347,12 @@ export class PolkadotEngine extends CurrencyEngine<
           )
           if (edgeTransaction != null) {
             const safeLldTokenId = ''
-            if (
-              this.otherData.newestTxid[safeLldTokenId] === edgeTransaction.txid
-            ) {
+            if (newestTxid[safeLldTokenId] === edgeTransaction.txid) {
               hasNextPage = false
               break
             }
 
-            this.otherData.newestTxid[safeLldTokenId] = edgeTransaction.txid
+            newestTxid[safeLldTokenId] = edgeTransaction.txid
             this.addTransaction(null, edgeTransaction)
           }
         }
@@ -423,6 +430,7 @@ export class PolkadotEngine extends CurrencyEngine<
             cursor: endCursor
           }
         )
+        if (killCount !== this.killCount) return
         const cleanMeritsResponse = asLiberlandMeritsResponse(meritsResponses)
 
         const totalCount = cleanMeritsResponse.data.merits.totalCount
@@ -442,14 +450,12 @@ export class PolkadotEngine extends CurrencyEngine<
             tx
           )
           if (edgeTransaction != null) {
-            if (
-              this.otherData.newestTxid[llmTokenId] === edgeTransaction.txid
-            ) {
+            if (newestTxid[llmTokenId] === edgeTransaction.txid) {
               hasNextPage = false
               break
             }
 
-            this.otherData.newestTxid[llmTokenId] = edgeTransaction.txid
+            newestTxid[llmTokenId] = edgeTransaction.txid
             this.addTransaction(llmTokenId, edgeTransaction)
           }
         }
@@ -467,12 +473,17 @@ export class PolkadotEngine extends CurrencyEngine<
       }
     }
 
+    if (!matchJson(newestTxid, this.otherData.newestTxid)) {
+      this.otherData.newestTxid = newestTxid
+      this.walletLocalDataDirty = true
+    }
     this.syncTracker.updateHistoryRatio(llmTokenId, 1)
     this.sendTransactionEvents()
   }
 
   async queryTransactions(): Promise<void> {
     return await this.queryTxMutex(async () => {
+      const { killCount } = this
       // The last subscan url in the array will be the active one where the transactions can be appropriately compared to the network blockheight.
       // Legacy chains have different heights and their transactions will be marked confirmed
 
@@ -505,6 +516,7 @@ export class PolkadotEngine extends CurrencyEngine<
         }
 
         await this.queryTransactionsInner(subscanBaseUrl, isActiveChain)
+        if (killCount !== this.killCount) return
       }
 
       this.syncTracker.updateHistoryRatio(null, 1)
@@ -516,6 +528,7 @@ export class PolkadotEngine extends CurrencyEngine<
     subscanBaseUrl: string,
     isActiveChain: boolean
   ): Promise<void> {
+    const { killCount } = this
     // Skip pages we don't need
     let page = Math.floor(
       this.otherData.subscanUrlMap[subscanBaseUrl].txCount /
@@ -538,6 +551,7 @@ export class PolkadotEngine extends CurrencyEngine<
           '/v2/scan/transfers',
           payload
         )
+        if (killCount !== this.killCount) return
         const cleanResponse = asTransactions(response.data)
         count = cleanResponse.count
         transfers = cleanResponse.transfers
@@ -546,6 +560,7 @@ export class PolkadotEngine extends CurrencyEngine<
         if (retries >= SUBSCAN_RETRY_LIMIT) throw e
         ++retries
         await snooze(SUBSCAN_RETRY_MILLISECONDS)
+        if (killCount !== this.killCount) return
         continue
       }
       retries = 0
@@ -586,12 +601,20 @@ export class PolkadotEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
+    const { killCount } = this
+    this.startRequested = true
     await this.tools.connectApi(this.walletId)
+    // The core stopped the engine during the connect, so it stays off. A
+    // newer start shares this connection, and keeps it:
+    if (killCount !== this.killCount) {
+      if (!this.startRequested) await this.tools.disconnectApi(this.walletId)
+      return
+    }
     this.api = this.tools.polkadotApi
     this.minimumAddressBalance =
       this.api.consts.balances.existentialDeposit.toString()
-    this.addToLoop('queryBlockheight', BLOCKCHAIN_POLL_MILLISECONDS)
-    this.addToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBlockheight', BLOCKCHAIN_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
     // A light-mode wallet, such as the one a sweep creates, only needs a
     // balance and the ability to spend it, so it skips history:
     if (!this.lightMode && this.networkInfo.liberlandScanUrl != null) {
@@ -615,12 +638,6 @@ export class PolkadotEngine extends CurrencyEngine<
   async killEngine(): Promise<void> {
     await super.killEngine()
     await this.tools.disconnectApi(this.walletId)
-  }
-
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
   }
 
   async getMaxSpendable(spendInfo: EdgeSpendInfo): Promise<string> {

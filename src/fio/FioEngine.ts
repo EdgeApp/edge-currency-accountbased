@@ -529,9 +529,13 @@ export class FioEngine extends CurrencyEngine<
       return false
     }
 
+    // A long pass ends when the engine stops, since a resync waits for it:
+    const { killCount } = this
+
     historyNodesSeqNumbers =
       historyNodesSeqNumbers ??
       (await this.getSortedHistoryNodesLastActionSeqNumbers())
+    if (killCount !== this.killCount) return false
 
     if (
       historyNodesSeqNumbers.reduce((sum, node) => sum + node.seqNumber, 0) ===
@@ -561,6 +565,7 @@ export class FioEngine extends CurrencyEngine<
           },
           HISTORY_NODE_ACTIONS.getActions
         )
+        if (killCount !== this.killCount) return false
         if (actionsObject.error?.noNodeForIndex != null) {
           return false
         }
@@ -600,6 +605,7 @@ export class FioEngine extends CurrencyEngine<
           continue
         }
       } catch (e: any) {
+        if (killCount !== this.killCount) return false
         // Failing to page through all actions with the first node mean's we
         // should retry with the next node in the list.
         return await this.checkTransactions(historyNodesSeqNumbers.slice(1))
@@ -613,6 +619,7 @@ export class FioEngine extends CurrencyEngine<
   }
 
   async checkTransactionsInnerLoop(): Promise<void> {
+    const { killCount } = this
     let transactions
     try {
       transactions = await this.checkTransactions()
@@ -620,6 +627,7 @@ export class FioEngine extends CurrencyEngine<
       this.error('checkTransactionsInnerLoop fetches failed with error: ', e)
       return
     }
+    if (killCount !== this.killCount) return
 
     if (transactions) {
       this.syncTracker.updateHistoryRatio(null, 1)
@@ -1316,16 +1324,13 @@ export class FioEngine extends CurrencyEngine<
 
   // This routine is called once a wallet needs to start querying the network
   async startEngine(): Promise<void> {
-    this.addToLoop('checkBlockchainInnerLoop', BLOCKCHAIN_POLL_MILLISECONDS)
-    this.addToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
+    this.addStatusToLoop(
+      'checkBlockchainInnerLoop',
+      BLOCKCHAIN_POLL_MILLISECONDS
+    )
+    this.addStatusToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
     this.addToLoop('checkTransactionsInnerLoop', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
-  }
-
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
   }
 
   async getMaxSpendable(spendInfo: EdgeSpendInfo): Promise<string> {
@@ -1782,11 +1787,12 @@ export class FioEngine extends CurrencyEngine<
     // has no FIO balance or txs, until FIO fixes their chain
     // TODO: Remove once FIO fixes their chain
     const balance = await this.getBalance({ tokenId: null })
-    const tpid =
-      lte(balance, '0') &&
-      !this.transactionList[''].some(tx => gt(tx.nativeAmount, '0'))
-        ? undefined
-        : this.tpid
+    let { tpid }: { tpid?: string } = this
+    if (lte(balance, '0')) {
+      await this.loadTransactions()
+      const history = this.transactionList[''] ?? []
+      if (!history.some(tx => gt(tx.nativeAmount, '0'))) tpid = undefined
+    }
 
     const rawTx = await transactions.createRawTransaction({
       action: txParams.action as Action,

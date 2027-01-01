@@ -91,6 +91,7 @@ const {
   }
 } = TronWeb
 
+/** One for every wallet, since they share the servers' rate limit. */
 const queryTxMutex = makeMutex()
 
 const ACCOUNT_POLL_MILLISECONDS = getRandomDelayMs(20000)
@@ -380,13 +381,25 @@ export class TronEngine extends CurrencyEngine<
     }
   }
 
+  /** Settles a pass that still waits for `queryTxMutex`. */
+  private leaveQueue: () => void = () => {}
+
   async queryTransactions(): Promise<void> {
-    return await queryTxMutex(
-      async () => await this.queryTransactionsInnerLoop()
-    )
+    const { killCount } = this
+    await new Promise<void>((resolve, reject) => {
+      this.leaveQueue = resolve
+      queryTxMutex(async () => {
+        // This one left the queue, and a new pass may have joined it:
+        if (killCount !== this.killCount) return
+        // From here on a resync has to wait for what the pass writes:
+        this.leaveQueue = () => {}
+        await this.queryTransactionsInnerLoop()
+      }).then(resolve, reject)
+    })
   }
 
   async queryTransactionsInnerLoop(): Promise<void> {
+    const { killCount } = this
     try {
       // See if we need to add new data to the existing EdgeTransactions on disk
       if (this.otherData.txListReset) {
@@ -399,9 +412,11 @@ export class TronEngine extends CurrencyEngine<
         this.walletLocalDataDirty = true
       }
       await this.fetchTrxTransactions()
+      if (killCount !== this.killCount) return
       this.syncTracker.updateHistoryRatio(null, 1)
 
       await this.fetchTrc20Transactions()
+      if (killCount !== this.killCount) return
       this.syncTracker.setHistoryRatios(this.enabledTokenIds, 1)
 
       this.sendTransactionEvents()
@@ -412,9 +427,11 @@ export class TronEngine extends CurrencyEngine<
   }
 
   async fetchTrxTransactions(): Promise<void> {
+    // A long pass ends when the engine stops, since a resync waits for it:
+    const { killCount } = this
     let complete = false
 
-    while (!complete) {
+    while (!complete && killCount === this.killCount) {
       complete = await this.fetchTransactions(
         'mainnet',
         asTransaction,
@@ -424,9 +441,10 @@ export class TronEngine extends CurrencyEngine<
   }
 
   async fetchTrc20Transactions(): Promise<void> {
+    const { killCount } = this
     let complete = false
 
-    while (!complete) {
+    while (!complete && killCount === this.killCount) {
       complete = await this.fetchTransactions(
         'trc20',
         asTRC20Transaction,
@@ -440,6 +458,7 @@ export class TronEngine extends CurrencyEngine<
     cleaner: Cleaner<T>,
     processor: (tx: T) => Promise<TxQueryCache> | TxQueryCache
   ): Promise<boolean> {
+    const { killCount } = this
     const typePath = type === 'trc20' ? type : ''
     const timestamp = this.otherData.txQueryCache[type].timestamp
 
@@ -454,6 +473,7 @@ export class TronEngine extends CurrencyEngine<
     }
 
     for (const tx of data) {
+      if (killCount !== this.killCount) return false
       if (tx == null) continue
       const { timestamp: newTimestamp, txid } = await processor(tx)
       this.otherData.txQueryCache[type].txid = txid
@@ -1510,22 +1530,28 @@ export class TronEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
-    this.addToLoop('checkBlockchainInnerLoop', BLOCKCHAIN_POLL_MILLISECONDS)
-    this.addToLoop('checkAccountInnerLoop', ACCOUNT_POLL_MILLISECONDS)
-    this.addToLoop('checkTokenBalances', ACCOUNT_POLL_MILLISECONDS)
-    this.addToLoop('checkUpdateNetworkFees', NETWORKFEES_POLL_MILLISECONDS)
+    this.addStatusToLoop(
+      'checkBlockchainInnerLoop',
+      BLOCKCHAIN_POLL_MILLISECONDS
+    )
+    this.addStatusToLoop('checkAccountInnerLoop', ACCOUNT_POLL_MILLISECONDS)
+    this.addStatusToLoop('checkTokenBalances', ACCOUNT_POLL_MILLISECONDS)
+    this.addStatusToLoop(
+      'checkUpdateNetworkFees',
+      NETWORKFEES_POLL_MILLISECONDS
+    )
     this.addToLoop('queryTransactions', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
   }
 
-  async getStakingStatus(): Promise<EdgeStakingStatus> {
-    return { ...this.stakingStatus }
+  async killEngine(): Promise<void> {
+    await super.killEngine()
+    // Another wallet's long pass must not hold up this one's resync:
+    this.leaveQueue()
   }
 
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
+  async getStakingStatus(): Promise<EdgeStakingStatus> {
+    return { ...this.stakingStatus }
   }
 
   async getMaxSpendable(spendInfo: EdgeSpendInfo): Promise<string> {

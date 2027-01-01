@@ -380,6 +380,8 @@ export class StellarEngine extends CurrencyEngine<
   // Polling version
   // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
   async checkTransactionsInnerLoop() {
+    // A long pass ends when the engine stops, since a resync waits for it:
+    const { killCount } = this
     const blockHeight = this.walletLocalData.blockHeight
 
     const address = this.walletLocalData.publicKey
@@ -394,11 +396,13 @@ export class StellarEngine extends CurrencyEngine<
         } else {
           page = await page.next()
         }
+        if (killCount !== this.killCount) return
         if (page.records.length === 0) {
           break
         }
         for (const tx of page.records) {
           pagingToken = await this.processTransaction(tx)
+          if (killCount !== this.killCount) return
         }
       } catch (e: any) {
         // eslint-disable-next-line @typescript-eslint/strict-boolean-expressions
@@ -509,17 +513,14 @@ export class StellarEngine extends CurrencyEngine<
 
   // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
   async startEngine() {
-    this.addToLoop('queryFee', BLOCKCHAIN_POLL_MILLISECONDS)
-    this.addToLoop('checkBlockchainInnerLoop', BLOCKCHAIN_POLL_MILLISECONDS)
-    this.addToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryFee', BLOCKCHAIN_POLL_MILLISECONDS)
+    this.addStatusToLoop(
+      'checkBlockchainInnerLoop',
+      BLOCKCHAIN_POLL_MILLISECONDS
+    )
+    this.addStatusToLoop('checkAccountInnerLoop', ADDRESS_POLL_MILLISECONDS)
     this.addToLoop('checkTransactionsInnerLoop', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
-  }
-
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
   }
 
   async makeSpend(edgeSpendInfoIn: EdgeSpendInfo): Promise<EdgeTransaction> {

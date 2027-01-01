@@ -13,6 +13,9 @@ export interface PeriodicTask {
   start: (opts?: StartOptions) => void
   stop: () => void
 
+  // Resolves once no run is in progress. A stopped task never runs again:
+  settled: () => Promise<void>
+
   // True once start is called, false after stop is called:
   readonly started: boolean
 }
@@ -31,13 +34,14 @@ export function makePeriodicTask(
   // The `running` flag will be true in the running state,
   // and `timeout` will have a value in the waiting state.
   let running = false
+  let lastRun: Promise<void> = Promise.resolve()
   let timeout: ReturnType<typeof setTimeout> | undefined
 
   function startRunning(): void {
     timeout = undefined
     if (!out.started) return
     running = true
-    new Promise(resolve => resolve(task()))
+    lastRun = new Promise(resolve => resolve(task()))
       .catch(onError)
       .then(startWaiting, startWaiting)
   }
@@ -67,6 +71,10 @@ export function makePeriodicTask(
         clearTimeout(timeout)
         timeout = undefined
       }
+    },
+
+    async settled(): Promise<void> {
+      await lastRun
     }
   }
   return out

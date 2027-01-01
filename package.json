@@ -46,6 +46,7 @@
   "scripts": {
     "clean": "rimraf dist lib android/src/main/assets/edge-currency-accountbased",
     "cli": "node -r sucrase/register cli/cli.ts",
+    "coverage:rows": "nyc --check-coverage --lines 90 --include 'src/common/importFromDisklet.ts' --include 'src/common/txStore.ts' mocha",
     "fix": "eslint . --fix",
     "lint": "NODE_OPTIONS=--max-old-space-size=8192 eslint .",
     "make-checkpoints": "node -r sucrase/register scripts/makeCheckpoints.ts",
@@ -147,7 +148,7 @@
     "chai": "^4.2.0",
     "clipanion": "^4.0.0-rc.2",
     "crypto-browserify": "^3.12.0",
-    "edge-core-js": "2.46.0",
+    "edge-core-js": "^2.57.0",
     "esbuild-loader": "^2.20.0",
     "eslint": "^8.19.0",
     "eslint-config-standard-kit": "0.15.1",

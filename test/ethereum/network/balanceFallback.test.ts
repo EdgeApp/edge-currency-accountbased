@@ -27,6 +27,8 @@ function makeNetwork(
   const calls: Calls = { batch: 0, single: [], txs: [], warnings: [] }
   const engine = {
     enabledTokenIds: ['token1'],
+    engineOn: true,
+    killCount: 0,
     networkInfo: { networkAdapterConfigs: [] },
     walletInfo: { id: 'w' },
     warn(message: string) {

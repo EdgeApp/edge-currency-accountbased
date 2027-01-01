@@ -333,8 +333,9 @@ export class SuiEngine extends CurrencyEngine<
         confirmations: 'confirmed',
         blockHeight: parseInt(tx.checkpoint),
         nativeAmount,
-        networkFee,
+        networkFee: tokenId == null ? networkFee : '0',
         networkFees,
+        parentNetworkFee: tokenId == null ? undefined : networkFee,
         ourReceiveAddresses: isSend ? [] : [this.suiAddress],
         signedTx: tx.rawTransaction,
         isSend,
@@ -398,7 +399,7 @@ export class SuiEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
-    this.addToLoop('queryBalance', ADDRESS_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBalance', ADDRESS_POLL_MILLISECONDS)
     this.addToLoop('queryTransactions', ADDRESS_POLL_MILLISECONDS)
     await super.startEngine()
   }
@@ -413,12 +414,6 @@ export class SuiEngine extends CurrencyEngine<
     // so a pass queued behind the mutex exits immediately, and this empty pass
     // simply waits out the running one.
     await this.queryTxMutex(async () => {})
-  }
-
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
   }
 
   async getMaxSpendable(spendInfo: EdgeSpendInfo): Promise<string> {

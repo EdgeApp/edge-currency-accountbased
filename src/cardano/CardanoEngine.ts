@@ -234,6 +234,8 @@ export class CardanoEngine extends CurrencyEngine<
   }
 
   async queryTransactions(): Promise<void> {
+    // A long pass ends when the engine stops, since a resync waits for it:
+    const { killCount } = this
     let latestQueryTransactionsBlockHeight =
       this.otherData.latestQueryTransactionsBlockHeight
     let latestQueryTransactionsTxid = this.otherData.latestQueryTransactionsTxid
@@ -244,6 +246,7 @@ export class CardanoEngine extends CurrencyEngine<
         _addresses: [this.walletInfo.keys.bech32Address],
         _after_block_height: latestQueryTransactionsBlockHeight // return value includes block height
       })
+      if (killCount !== this.killCount) return
       const cleanTxidList = asKoiosAddressTransactions(rawTxidList)
 
       const newestTxInList = cleanTxidList[0]
@@ -276,6 +279,7 @@ export class CardanoEngine extends CurrencyEngine<
         _inputs: true,
         _tx_hashes: infoNeededTxids.splice(0, countPerPage)
       })
+      if (killCount !== this.killCount) return
       const txs = asKoiosTransactionsRes(rawTxInfos)
 
       for (let i = 0; i < txs.length; i++) {
@@ -306,16 +310,10 @@ export class CardanoEngine extends CurrencyEngine<
   // // ****************************************************************************
 
   async startEngine(): Promise<void> {
-    this.addToLoop('queryBlockheight', BLOCKCHAIN_POLL_MILLISECONDS)
-    this.addToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBlockheight', BLOCKCHAIN_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBalance', ACCOUNT_POLL_MILLISECONDS)
     this.addToLoop('queryTransactions', TRANSACTION_POLL_MILLISECONDS)
     await super.startEngine()
-  }
-
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
   }
 
   composeTransaction(

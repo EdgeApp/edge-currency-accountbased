@@ -128,6 +128,7 @@ export class HederaEngine extends CurrencyEngine<
   }
 
   async getNewTransactions(): Promise<void> {
+    const { killCount } = this
     let timestamp = this.otherData.latestTimestamp
     const startingTimestamp = Math.floor(Date.now() / 1000)
     const startingProgressDiff = startingTimestamp - parseInt(timestamp)
@@ -136,6 +137,9 @@ export class HederaEngine extends CurrencyEngine<
         const { txs, nextTimestamp } = await this.getTransactionsMirrorNode(
           timestamp
         )
+        // A failed request asks for the same page again, so only this ends
+        // the pass of a stopped engine while the server fails:
+        if (killCount !== this.killCount) return
         this.processTxs(txs)
 
         if (nextTimestamp != null) {
@@ -276,7 +280,7 @@ export class HederaEngine extends CurrencyEngine<
 
   startActiveAccountLoops(): void {
     this.removeFromLoop('checkAccountCreationStatus')
-    this.addToLoop('queryBalance', BALANCE_POLL_MILLISECONDS)
+    this.addStatusToLoop('queryBalance', BALANCE_POLL_MILLISECONDS)
     this.addToLoop('getNewTransactions', TRANSACTION_POLL_MILLISECONDS)
   }
 
@@ -286,18 +290,15 @@ export class HederaEngine extends CurrencyEngine<
 
   async startEngine(): Promise<void> {
     if (this.otherData.hederaAccount == null) {
-      this.addToLoop('checkAccountCreationStatus', ACCOUNT_POLL_MILLISECONDS)
+      this.addStatusToLoop(
+        'checkAccountCreationStatus',
+        ACCOUNT_POLL_MILLISECONDS
+      )
     } else {
       this.startActiveAccountLoops()
     }
 
     await super.startEngine()
-  }
-
-  async resyncBlockchain(): Promise<void> {
-    await this.killEngine()
-    await this.clearBlockchainCache()
-    await this.startEngine()
   }
 
   async makeSpend(edgeSpendInfoIn: EdgeSpendInfo): Promise<EdgeTransaction> {
