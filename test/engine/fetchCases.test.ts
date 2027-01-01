@@ -35,6 +35,7 @@ import {
   killAndWait,
   openSession,
   runPass,
+  signSpend,
   waitForRequests,
   waitUntil
 } from './engineCases'
@@ -410,8 +411,7 @@ describe('Fetch engines', function () {
     await engine.startEngine()
     await runPass(session)
 
-    const unsigned = await engine.makeSpend(hederaSend.spendInfo)
-    const signed = await engine.signTx(unsigned, privateKeys)
+    const signed = await signSpend(engine, hederaSend.spendInfo, privateKeys)
     const transaction = Transaction.fromBytes(base64.parse(signed.signedTx))
     const transactionHash = await transaction.getTransactionHash()
     const { transactionId } = transaction

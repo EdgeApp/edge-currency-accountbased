@@ -7,11 +7,14 @@ import {
   EdgeTransaction,
   JsonObject
 } from 'edge-core-js/types'
+import { ethers } from 'ethers'
 import { Context } from 'mocha'
 
 import { CurrencyEngine } from '../../src/common/CurrencyEngine'
+import { EthereumEngine } from '../../src/ethereum/EthereumEngine'
 import { fakeEngineCallbacks } from '../fake/fakeEngineCallbacks'
 import { FakeRequests } from '../fake/fakeRequests'
+import { getFetchCaseAddresses } from '../fixtures/fetchCaseServers'
 
 // Engine tests that are the same for every chain. Each chain's test file
 // supplies a `ChainDriver`, which scripts the chain's servers.
@@ -132,7 +135,7 @@ const FALSE_TXID = `0x${'f'.repeat(64)}`
 const IDLE_TURNS = 10
 const IDLE_MS = 5
 
-const openSessions: ChainSession[] = []
+const openSessions: Array<Pick<ChainSession, 'close'>> = []
 
 /**
  * Closes every session a test opened, newest first, so that each one restores
@@ -280,18 +283,10 @@ export async function checkSend(
   await syncAndCheck(session, driver, reports)
 
   session.sdkCalls?.splice(0)
-  const signed = await checkRequests(session, async () => {
-    const unsigned = await engine.makeSpend(spendInfo)
-    // The core adds the targets, and some engines read them in `broadcastTx`:
-    unsigned.spendTargets = spendInfo.spendTargets.map(target => ({
-      currencyCode: unsigned.currencyCode,
-      memo: undefined,
-      nativeAmount: target.nativeAmount ?? '0',
-      publicAddress: target.publicAddress ?? '',
-      uniqueIdentifier: undefined
-    }))
-    return await engine.signTx(unsigned, privateKeys)
-  })
+  const signed = await checkRequests(
+    session,
+    async () => await signSpend(engine, spendInfo, privateKeys)
+  )
   assert.equal(signed.nativeAmount, expected.nativeAmount)
   assert.equal(signed.networkFee, expected.networkFee)
   assert.equal(signed.parentNetworkFee, expected.parentNetworkFee)
@@ -300,6 +295,91 @@ export async function checkSend(
   )
   assert.deepEqual(decoded, expected.signed)
   assert.deepEqual(session.sdkCalls, expected.sdkCalls)
+}
+
+/** Reads the fee rate of a signed EVM transaction, in gwei. */
+function readEvmFeeRate(signedTx: string): JsonObject {
+  const { gasLimit, gasPrice, maxFeePerGas, maxPriorityFeePerGas } =
+    ethers.utils.parseTransaction(signedTx)
+  const toGwei = (wei: ethers.BigNumberish = 0): string =>
+    ethers.utils.formatUnits(wei, 'gwei').replace(/\.0$/, '')
+  return {
+    gasLimit: gasLimit.toString(),
+    gasPrice: toGwei(maxFeePerGas ?? gasPrice),
+    ...(maxPriorityFeePerGas == null
+      ? {}
+      : { minerTip: toGwei(maxPriorityFeePerGas) })
+  }
+}
+
+/**
+ * Checks what the core and the app take from any signed spend. It does not check
+ * `nativeAmount`, `networkFee`, or the `parentNetworkFee` of a token, so a test
+ * that depends on one of them must.
+ */
+function checkSigned(
+  engine: CurrencyEngine<any, any, any>,
+  spendInfo: EdgeSpendInfo,
+  signed: EdgeTransaction
+): void {
+  const { pluginId } = engine.currencyInfo
+  const { memos = [], tokenId } = spendInfo
+  assert.deepInclude(signed, {
+    blockHeight: 0,
+    isSend: true,
+    memos,
+    // Sui's change comes back to the wallet's only address:
+    ourReceiveAddresses:
+      pluginId === 'sui' ? [getFetchCaseAddresses('sui').walletAddress] : [],
+    tokenId
+  })
+
+  // The app shows this one instead of `networkFee`, so a coin must not have it:
+  const { networkFee, networkFees, parentNetworkFee } = signed
+  if (tokenId == null) assert.isUndefined(parentNetworkFee)
+  // The core fills in an empty list from the two older fields:
+  if (networkFees.length > 0) {
+    assert.deepEqual(networkFees, [
+      { nativeAmount: parentNetworkFee ?? networkFee, tokenId: null }
+    ])
+  }
+
+  // The other engines set the date when they broadcast:
+  const isEvm = engine instanceof EthereumEngine
+  const isDated = isEvm || ['filecoin', 'hedera', 'ripple'].includes(pluginId)
+  assert.approximately(signed.date, isDated ? Date.now() / 1000 : 0, 10)
+
+  if (isEvm) {
+    assert.deepEqual(signed.feeRateUsed, readEvmFeeRate(signed.signedTx))
+  }
+}
+
+/**
+ * Builds and signs a spend, as the core and the app do together, and runs
+ * `checkSigned` on the result.
+ */
+export async function signSpend(
+  engine: CurrencyEngine<any, any, any>,
+  spendInfo: EdgeSpendInfo,
+  privateKeys: JsonObject
+): Promise<EdgeTransaction> {
+  const unsigned = await engine.makeSpend(spendInfo)
+  // The core adds the targets, and some engines read them later:
+  unsigned.spendTargets = spendInfo.spendTargets.map(target => ({
+    currencyCode: unsigned.currencyCode,
+    memo: undefined,
+    nativeAmount: target.nativeAmount ?? '0',
+    publicAddress: target.publicAddress ?? '',
+    uniqueIdentifier: undefined
+  }))
+  const signed = await engine.signTx(unsigned, privateKeys)
+  checkSigned(engine, spendInfo, signed)
+  return signed
+}
+
+/** Leaves it to `closeSessions` to undo what a test did without a session. */
+export function closeAfterTest(close: () => void): void {
+  openSessions.push({ close: async () => close() })
 }
 
 /** Opens a session that `closeSessions` closes. */
@@ -476,8 +556,8 @@ function clearReports(reports: EngineReports): void {
  * The engine can swallow that error or turn it into another one, so the
  * server's record replaces any other failure.
  */
-async function checkRequests<T>(
-  session: ChainSession,
+export async function checkRequests<T>(
+  session: Pick<ChainSession, 'requests'>,
   run: () => Promise<T>
 ): Promise<T> {
   try {
