@@ -1,3 +1,4 @@
+import { assert } from 'chai'
 import { makeFakeIo } from 'edge-core-js'
 import { afterEach } from 'mocha'
 
@@ -16,6 +17,7 @@ interface RippleTestWallet {
 }
 
 interface RippleTestPlugin {
+  plugin: ReturnType<typeof ripple>
   tools: RippleTools
   warnings: string[]
   makeWallet: (id: string) => Promise<RippleTestWallet>
@@ -29,8 +31,9 @@ export async function makeRipplePlugin(servers: FakeRippled[]): Promise<{
 }> {
   const io = makeFakeIo()
   const { log, warnings } = makeRecordingLog()
+  const rippledServers = servers.map(server => server.url)
   const plugin = ripple({
-    infoPayload: {},
+    infoPayload: { rippledServers },
     initOptions: {},
     io,
     log,
@@ -38,10 +41,8 @@ export async function makeRipplePlugin(servers: FakeRippled[]): Promise<{
     pluginDisklet: io.disklet
   })
   const tools = (await plugin.makeCurrencyTools()) as RippleTools
-  tools.networkInfo = {
-    ...tools.networkInfo,
-    rippledServers: servers.map(server => server.url)
-  }
+  // Tests may never reach the built-in servers:
+  assert.deepEqual(tools.networkInfo.rippledServers, rippledServers)
   return { plugin, tools, warnings }
 }
 
@@ -60,6 +61,7 @@ export function useRippleEngines(): (
   return async server => {
     const { plugin, tools, warnings } = await makeRipplePlugin([server])
     return {
+      plugin,
       tools,
       warnings,
       async makeWallet(id) {

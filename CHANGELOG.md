@@ -2,12 +2,14 @@
 
 ## Unreleased
 
+- fixed: Keep the newest info server settings when they arrive before a plugin loads or another wallet starts
 - fixed: (EVM) Log the reason a gas price or base fee request failed
 - fixed: (XRP) A wallet started offline now connects and syncs once a server can be reached
 - fixed: (XRP) Keep the wallet's address out of the log when a balance or transaction request fails
 - fixed: (XRP) Spending from a wallet that has not connected yet fails with an error that says so
 - fixed: (XRP) Stopping a wallet that never connected no longer throws or leaves a connection open
 - fixed: (XRP) Use the default network fee while no server can be reached
+- fixed: (XRP) Use the server list from the info server
 
 ## 4.111.1 (2026-12-26)
 

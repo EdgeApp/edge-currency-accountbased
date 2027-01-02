@@ -43,7 +43,7 @@ describe('rippleConnection', function () {
     opts: Partial<Parameters<typeof openRippleConnection>[0]> = {}
   ): RippleConnection =>
     openRippleConnection({
-      servers: servers.map(server => server.url),
+      getServers: () => servers.map(server => server.url),
       makeClient,
       ...opts
     })
@@ -268,11 +268,35 @@ describe('rippleConnection', function () {
     await expectRejection(open([]).ready, 'Error: No XRP servers')
   })
 
+  it('continues with a server that joins the list', async function () {
+    const [a, b] = [await makeServer(), await makeServer()]
+    a.mode = 'silent'
+    const servers = [a]
+    const connection = open(servers)
+    await snooze(2000)
+    servers.push(b)
+    await checkWinner(connection, b, [a, b])
+  })
+
+  it('asks no server again when the list only gets shorter', async function () {
+    const [a, b] = [await makeServer(), await makeServer()]
+    a.mode = b.mode = 'silent'
+    const servers = [a, b]
+    const connection = open(servers)
+    await snooze(2000)
+    servers.pop()
+    await expectRejection(connection.ready)
+    assert.equal(a.handshakes, 1)
+    assert.equal(b.handshakes, 0)
+  })
+
   it('counts a malformed URL as a failed server', async function () {
     const a = await makeServer()
-    const connection = open([], { servers: ['nonsense', a.url] })
+    const connection = open([], {
+      getServers: () => ['nonsense', a.url]
+    })
     await checkWinner(connection, a, [a])
-    await expectRejection(open([], { servers: ['nonsense'] }).ready)
+    await expectRejection(open([], { getServers: () => ['nonsense'] }).ready)
   })
 
   it('makes no handshake when closed before it starts', async function () {

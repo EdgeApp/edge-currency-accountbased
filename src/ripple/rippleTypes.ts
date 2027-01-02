@@ -92,7 +92,24 @@ export const asFinalFieldsCanceledOffer = asObject({
 // Info Payload
 //
 
+const isServerAddress = (server: string): boolean => {
+  try {
+    return /^wss?:$/.test(new URL(server).protocol)
+  } catch (error: unknown) {
+    return false
+  }
+}
+
+/** Rejects a list without any usable address, so the last good one stays. */
+const asRippledServers = (raw: unknown): string[] => {
+  const servers = asArray(asString)(raw)
+  if (!servers.some(isServerAddress)) {
+    throw new TypeError('Expected at least one WebSocket address')
+  }
+  return servers
+}
+
 export const asXrpInfoPayload = asObject({
-  rippledServers: asOptional(asArray(asString))
+  rippledServers: asOptional(asRippledServers)
 })
 export type XrpInfoPayload = ReturnType<typeof asXrpInfoPayload>

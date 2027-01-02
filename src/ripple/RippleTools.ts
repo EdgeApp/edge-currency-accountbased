@@ -56,7 +56,6 @@ export class RippleTools implements EdgeCurrencyTools {
   currencyInfo: EdgeCurrencyInfo
   io: EdgeIo
   log: EdgeLog
-  networkInfo: XrpNetworkInfo
 
   /** The attempt or live connection that all wallets share. */
   connection?: RippleConnection
@@ -80,13 +79,15 @@ export class RippleTools implements EdgeCurrencyTools {
   makeClient: (server: string) => Client
   makeWallet: (keys: RipplePrivateKeys) => Wallet
 
+  private readonly env: PluginEnvironment<XrpNetworkInfo>
+
   constructor(env: PluginEnvironment<XrpNetworkInfo>) {
-    const { builtinTokens, currencyInfo, io, log, networkInfo } = env
+    const { builtinTokens, currencyInfo, io, log } = env
     this.builtinTokens = builtinTokens
     this.currencyInfo = currencyInfo
     this.io = io
     this.log = log
-    this.networkInfo = networkInfo
+    this.env = env
 
     this.rippleApiSubscribers = {}
     this.accountTrustLineCache = new Map()
@@ -102,6 +103,21 @@ export class RippleTools implements EdgeCurrencyTools {
           )}`
         )
       })
+      // xrpl reconnects to its own server, even after that leaves the list.
+      // It plans this right after `disconnected`, so wait before closing it.
+      // The list can also change before the new socket opens:
+      const leaveDroppedServer = (): void => {
+        Promise.resolve()
+          .then(async () => {
+            if (this.networkInfo.rippledServers.includes(server)) return
+            if (this.connection?.client !== client) return
+            await this.reconnectApi(client)
+          })
+          // `joinConnection` logs a failure, and the engines try again:
+          .catch(() => {})
+      }
+      client.on('disconnected', leaveDroppedServer)
+      client.on('connected', leaveDroppedServer)
       return client
     }
     this.makeWallet = (privateKeys: RipplePrivateKeys) => {
@@ -111,6 +127,15 @@ export class RippleTools implements EdgeCurrencyTools {
         return Wallet.fromSeed(privateKeys.rippleKey)
       }
     }
+  }
+
+  /**
+   * Read through `env` instead of copying in the constructor. The plugin
+   * builds its tools before `updateInfoPayload` runs, so a copy taken there
+   * would keep the built-in servers and ignore the info server.
+   */
+  get networkInfo(): XrpNetworkInfo {
+    return this.env.networkInfo
   }
 
   async getDisplayPrivateKey(
@@ -190,7 +215,7 @@ export class RippleTools implements EdgeCurrencyTools {
     }
 
     const connection = openRippleConnection({
-      servers: this.networkInfo.rippledServers,
+      getServers: () => this.networkInfo.rippledServers,
       makeClient: this.makeClient,
       onServerError: (server, error: any) => {
         this.logFailure(

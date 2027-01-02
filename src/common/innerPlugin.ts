@@ -130,6 +130,9 @@ export function makeOuterPlugin<
       networkInfo: defaultNetworkInfo
     }
 
+    // The newest valid payload, which can arrive before the plugin loads:
+    let latestPayload = cleanInfoPayload(env.infoPayload)
+
     // Logic to load the inner plugin:
     let pluginPromise:
       | Promise<InnerPlugin<NetworkInfo, Tools, InfoPayload>>
@@ -156,14 +159,27 @@ export function makeOuterPlugin<
       }
       const tools = await toolsPromise
 
-      // Attempt to update the plugin state given the initial infoPayload:
-      try {
-        await updateInfoPayload(env.infoPayload)
-      } catch (e) {
-        env.log.warn('infoPayload cleaner error:', e)
-      }
-
+      await applyLatestPayload(plugin)
       return { plugin, tools }
+    }
+
+    function cleanInfoPayload(payload: JsonObject): InfoPayload | undefined {
+      try {
+        return asInfoPayload(payload)
+      } catch (error: unknown) {
+        env.log.warn('infoPayload cleaner error:', error)
+      }
+    }
+
+    async function applyLatestPayload(
+      plugin: InnerPlugin<NetworkInfo, Tools, InfoPayload>
+    ): Promise<void> {
+      if (latestPayload == null) return
+      try {
+        await plugin.updateInfoPayload(innerEnv, latestPayload)
+      } catch (error: unknown) {
+        env.log.warn('infoPayload update error:', error)
+      }
     }
 
     function updateBuiltinTokens(payload: JsonObject = {}): void {
@@ -203,14 +219,21 @@ export function makeOuterPlugin<
 
     const otherMethods = makeOtherMethods(makeCurrencyTools, otherMethodNames)
 
+    /** Never rejects, since the core updates all its plugins in one loop. */
     async function updateInfoPayload(payload: JsonObject): Promise<void> {
-      const plugin = await pluginPromise
+      const infoPayload = cleanInfoPayload(payload)
+      if (infoPayload == null) return
+      latestPayload = infoPayload
 
-      // If the plugin hasn't been loaded yet, this is a noop.
+      // A failed load reports to its own caller, and the next one applies this:
+      const plugin = await pluginPromise?.catch(() => undefined)
+
+      // The core reads our tokens once, at login. Drop the ones in this update,
+      // now and at the load, or a wallet could report ones the account lacks:
       if (plugin == null) return
 
-      const infoPayload = asInfoPayload(payload)
-      await plugin.updateInfoPayload(innerEnv, infoPayload)
+      await applyLatestPayload(plugin)
+      // For the next login. An account that is logged in already misses these:
       updateBuiltinTokens(payload)
     }
 

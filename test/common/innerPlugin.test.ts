@@ -1,5 +1,5 @@
-import { expect } from 'chai'
-import { asObject } from 'cleaners'
+import { assert, expect } from 'chai'
+import { asNumber, asObject } from 'cleaners'
 import type {
   EdgeCorePluginOptions,
   EdgeCurrencyInfo,
@@ -14,7 +14,7 @@ import { describe, it } from 'mocha'
 import type { InnerPlugin } from '../../src/common/innerPlugin'
 import { makeOuterPlugin } from '../../src/common/innerPlugin'
 import { expectRejection } from '../expectRejection'
-import { fakeLog } from '../fake/fakeLog'
+import { fakeLog, makeRecordingLog } from '../fake/fakeLog'
 
 type FakeInnerPlugin = InnerPlugin<{}, EdgeCurrencyTools, {}>
 
@@ -158,5 +158,118 @@ describe('makeOuterPlugin', function () {
 
     await expectRejection(plugin.makeCurrencyTools(), 'Error: Broken module')
     expect(crashes.length).equals(0)
+  })
+
+  describe('info payload', function () {
+    const asPayload = asObject({ version: asNumber })
+    type Payload = ReturnType<typeof asPayload>
+
+    /** Makes a plugin that records each payload it applies. */
+    function makePayloadPlugin(
+      infoPayload: JsonObject,
+      hooks: { onLoad?: () => void; onUpdate?: () => void } = {}
+    ): {
+      applied: number[]
+      plugin: EdgeCurrencyPlugin
+      warnings: string[]
+    } {
+      const { onLoad = () => {}, onUpdate = () => {} } = hooks
+      const applied: number[] = []
+      const { log, warnings } = makeRecordingLog()
+      const plugin = makeOuterPlugin<{}, EdgeCurrencyTools, Payload>({
+        asInfoPayload: asPayload,
+        currencyInfo: fakeCurrencyInfo,
+        networkInfo: {},
+        async getInnerPlugin() {
+          onLoad()
+          return {
+            ...fakeInnerPlugin,
+            async updateInfoPayload(env, payload) {
+              onUpdate()
+              applied.push(payload.version)
+            }
+          }
+        }
+      })({ ...fakePluginOptions, infoPayload, log })
+      return { applied, plugin, warnings }
+    }
+
+    it('applies an update that came before the plugin loaded', async function () {
+      const { applied, plugin } = makePayloadPlugin({ version: 1 })
+      await plugin.updateInfoPayload?.({ version: 2 })
+      assert.deepEqual(applied, [])
+      await plugin.makeCurrencyTools()
+      assert.deepEqual(applied, [2])
+    })
+
+    it('keeps a later update when the plugin is used again', async function () {
+      const { applied, plugin } = makePayloadPlugin({ version: 1 })
+      await plugin.makeCurrencyTools()
+      await plugin.updateInfoPayload?.({ version: 2 })
+      await plugin.makeCurrencyTools()
+      assert.deepEqual(applied, [1, 2, 2])
+    })
+
+    it('ends with an update that comes while the plugin loads', async function () {
+      const { applied, plugin } = makePayloadPlugin({ version: 1 })
+      const loading = plugin.makeCurrencyTools()
+      await plugin.updateInfoPayload?.({ version: 2 })
+      await loading
+      assert.equal(applied[applied.length - 1], 2)
+    })
+
+    it('keeps an update that comes while the plugin fails to load', async function () {
+      let loads = 0
+      const { applied, plugin } = makePayloadPlugin(
+        { version: 1 },
+        {
+          onLoad() {
+            if (++loads < 2) throw new Error('Broken module')
+          }
+        }
+      )
+      const loading = expectRejection(
+        plugin.makeCurrencyTools(),
+        'Error: Broken module'
+      )
+      await plugin.updateInfoPayload?.({ version: 2 })
+      await loading
+      assert.deepEqual(applied, [])
+      await plugin.makeCurrencyTools()
+      assert.deepEqual(applied, [2])
+    })
+
+    it('ignores a malformed update', async function () {
+      const { applied, plugin, warnings } = makePayloadPlugin({ version: 1 })
+      await plugin.updateInfoPayload?.({ version: 'x' })
+      await plugin.makeCurrencyTools()
+      await plugin.updateInfoPayload?.({ version: 'x' })
+      await plugin.makeCurrencyTools()
+      assert.deepEqual(applied, [1, 1])
+      assert.lengthOf(warnings, 2)
+    })
+
+    it('ignores a malformed startup payload', async function () {
+      const { applied, plugin, warnings } = makePayloadPlugin({ version: 'x' })
+      await plugin.makeCurrencyTools()
+      await plugin.updateInfoPayload?.({ version: 2 })
+      assert.deepEqual(applied, [2])
+      assert.lengthOf(warnings, 1)
+    })
+
+    it('logs an update that the plugin cannot apply', async function () {
+      const { plugin, warnings } = makePayloadPlugin(
+        { version: 1 },
+        {
+          onUpdate() {
+            throw new Error('Broken update')
+          }
+        }
+      )
+      expect(await plugin.makeCurrencyTools()).equals(fakeTools)
+      await plugin.updateInfoPayload?.({ version: 2 })
+      assert.lengthOf(warnings, 2)
+      assert.match(warnings[0], /Broken update/)
+    })
   })
 })

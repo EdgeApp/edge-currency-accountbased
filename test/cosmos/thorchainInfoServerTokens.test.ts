@@ -219,7 +219,6 @@ describe('THORChain info server tokens', function () {
   it('accepts tokens from a payload update', async function () {
     this.timeout(30000)
     const plugin = makePlugin()
-    // Updates are ignored until the inner plugin loads:
     const tools = await plugin.makeCurrencyTools()
     await plugin.updateInfoPayload?.({
       infoServerTokens: [makeToken('LQDY', 'thor.lqdy')]
@@ -230,5 +229,17 @@ describe('THORChain info server tokens', function () {
       contractAddress: 'thor.lqdy'
     })
     assert.equal(await tools.getTokenId?.(tokens['thor.lqdy']), 'thor.lqdy')
+  })
+
+  it('leaves out tokens from an update before the plugin loads', async function () {
+    const plugin = makePlugin()
+    await plugin.updateInfoPayload?.({
+      infoServerTokens: [makeToken('LQDY', 'thor.lqdy')]
+    })
+    assert.notProperty(await plugin.getBuiltinTokens?.(), 'thor.lqdy')
+
+    // The account has read the tokens by now, so this must not add any:
+    await plugin.makeCurrencyTools()
+    assert.notProperty(await plugin.getBuiltinTokens?.(), 'thor.lqdy')
   })
 })

@@ -17,6 +17,7 @@ const CONNECT_TIMEOUT_MS = 5000
 export const HANDSHAKE_LIMIT_MS = 2147483647
 
 const LOST_RACE = 'Another XRP server was faster'
+const LEFT_LIST = 'The XRP server has left the list'
 
 /** One attempt to connect, and the client it produced. */
 export interface RippleConnection {
@@ -33,7 +34,8 @@ export interface RippleConnection {
 }
 
 interface RippleConnectionOptions {
-  servers: string[]
+  /** The current list, which can change at any time during the attempt. */
+  getServers: () => string[]
   makeClient: (server: string) => Client
 
   /** Hears why each server failed, even when another one connects. */
@@ -76,36 +78,49 @@ async function raceServers(
   connection: RippleConnection,
   opts: RippleConnectionOptions
 ): Promise<Client> {
-  const { servers, makeClient, onServerError, startAfter } = opts
+  const { getServers, makeClient, onServerError, startAfter } = opts
   await startAfter
-  if (servers.length === 0) throw new Error('No XRP servers')
 
   const checkOpen = (): void => {
     if (connection.isClosed) throw new Error('The XRP connection was closed')
   }
-  const attempts = servers.map(server => async () => {
+  const checkListed = (server: string): void => {
+    if (!getServers().includes(server)) throw new Error(LEFT_LIST)
+  }
+  const makeAttempt = (server: string) => async () => {
     checkOpen()
+    checkListed(server)
     // The race goes on to the next server when the newest one loses:
     if (connection.client != null) throw new Error(LOST_RACE)
-    return await tryServer(connection, () => makeClient(server)).catch(
-      error => {
-        // A server we stopped, or that lost the race, did not fail:
-        if (!connection.isClosed && connection.client == null) {
-          onServerError?.(server, error)
-        }
-        throw error
+    return await tryServer(
+      connection,
+      () => makeClient(server),
+      () => checkListed(server)
+    ).catch(error => {
+      // A server we stopped, or that lost the race, did not fail:
+      if (!connection.isClosed && connection.client == null) {
+        onServerError?.(server, error)
       }
-    )
-  })
-  const client: Client = await asyncStaggeredRace(
-    attempts,
-    CONNECT_TIMEOUT_MS
-  ).catch(error => {
-    checkOpen()
-    throw error
-  })
-  checkOpen()
-  return client
+      throw error
+    })
+  }
+
+  while (true) {
+    const servers = getServers()
+    if (servers.length === 0) throw new Error('No XRP servers')
+    try {
+      const client: Client = await asyncStaggeredRace(
+        servers.map(makeAttempt),
+        CONNECT_TIMEOUT_MS
+      )
+      checkOpen()
+      return client
+    } catch (error: unknown) {
+      checkOpen()
+      // Go on at once if the list has gained a server since:
+      if (getServers().every(server => servers.includes(server))) throw error
+    }
+  }
 }
 
 /**
@@ -114,7 +129,8 @@ async function raceServers(
  */
 async function tryServer(
   connection: RippleConnection,
-  makeClient: () => Client
+  makeClient: () => Client,
+  checkListed: () => void
 ): Promise<Client> {
   const { candidates } = connection
   // Nothing may wait from the `isClosed` check in `raceServers` until the
@@ -135,6 +151,7 @@ async function tryServer(
 
   try {
     await Promise.race([connectClient(client), opening])
+    checkListed()
     // Whoever closes a candidate also removes it:
     if (!candidates.delete(client)) throw new Error(LOST_RACE)
     connection.client = client
