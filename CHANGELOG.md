@@ -9,6 +9,7 @@
 - fixed: (XRP) Spending from a wallet that has not connected yet fails with an error that says so
 - fixed: (XRP) Stopping a wallet that never connected no longer throws or leaves a connection open
 - fixed: (XRP) Use the default network fee while no server can be reached
+- fixed: (XRP) Use the server list from the info server
 
 ## 4.111.1 (2026-12-26)
 
